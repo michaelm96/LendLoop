@@ -1,0 +1,367 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { anyApi } from "convex/server";
+import { ConvexError } from "convex/values";
+import { api } from "../../convex/_generated/api";
+import { encodeLogValue, log } from "../../convex/lib/log";
+import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
+
+const probe = anyApi.testProbe;
+const makeProbeT = () => makeT({ "../../convex/testProbe.ts": () => import("./probe") });
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const TABLES = ["users", "tools", "loans", "outbox", "reminders", "automationEvents", "auditEvents", "usedNonces"] as const;
+
+type Line = Record<string, unknown>;
+function captureLogs() {
+  const lines: Line[] = [];
+  const grab =
+    (method: string) =>
+    (...a: unknown[]) => {
+      for (const x of a) {
+        if (typeof x !== "string") continue;
+        try {
+          const o = JSON.parse(x);
+          if (o && typeof o === "object" && "event" in o) lines.push({ ...o, _method: method });
+        } catch {
+          /* not one of ours */
+        }
+      }
+    };
+  vi.spyOn(console, "log").mockImplementation(grab("log"));
+  vi.spyOn(console, "warn").mockImplementation(grab("warn"));
+  vi.spyOn(console, "error").mockImplementation(grab("error"));
+  return lines;
+}
+
+async function snapshot(t: T) {
+  return t.run(async (ctx) => {
+    const out: Record<string, unknown[]> = {};
+    for (const n of TABLES) out[n] = await ctx.db.query(n).collect();
+    return out;
+  });
+}
+
+async function convexErrorOf(p: Promise<unknown>): Promise<ConvexError<{ code: string }>> {
+  const e = await p.then(
+    () => {
+      throw new Error("expected rejection");
+    },
+    (err: unknown) => err,
+  );
+  expect(e).toBeInstanceOf(ConvexError);
+  return e as ConvexError<{ code: string }>;
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("query wrappers", () => {
+  it("anonymous me throws UNAUTHENTICATED", async () => {
+    const t = makeT();
+    const logs = captureLogs();
+    const err = await convexErrorOf(t.query(api.users.me, {}));
+    expect(err.data).toEqual({ code: "UNAUTHENTICATED" });
+    expect(Object.keys(err.data)).toEqual(["code"]);
+    const deny = logs.find((l) => l.event === "authz.deny");
+    expect(deny).toMatchObject({ level: "warn", _method: "warn", decision: "deny", code: "UNAUTHENTICATED", fn: "users:me" });
+    expect(deny!.requestId).toMatch(UUID);
+    expect(await auditRows(t)).toHaveLength(0);
+  });
+
+  it("identity without users row → NOT_PROVISIONED", async () => {
+    const t = makeT();
+    const err = await convexErrorOf(t.withIdentity({ subject: "user_ghost", name: "Ghost" }).query(api.users.me, {}));
+    expect(err.data).toEqual({ code: "NOT_PROVISIONED" });
+    expect(await t.run((ctx) => ctx.db.query("users").collect())).toHaveLength(0);
+  });
+
+  it("query deny returns only the code; the reason goes to the log line", async () => {
+    const t = makeProbeT();
+    const users = await seedUsers(t);
+    const logs = captureLogs();
+    const err = await convexErrorOf(as(t, "owner").query(probe.userReadDenies, {}));
+    expect(err.data).toEqual({ code: "NOT_FOUND" });
+    expect(`${err.message} ${JSON.stringify(err.data)}`).not.toContain("secret detail");
+    expect(logs.find((l) => l.event === "authz.deny")).toMatchObject({
+      actorId: users.owner,
+      code: "NOT_FOUND",
+      reason: "secret detail tool 123 owned by someone else",
+      fn: "testProbe:userReadDenies",
+    });
+  });
+
+  it("query allow is logged with actor, fn and requestId", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const logs = captureLogs();
+    await as(t, "owner").query(api.users.me, {});
+    const allow = logs.find((l) => l.event === "authz.allow");
+    expect(allow).toMatchObject({ level: "info", _method: "log", decision: "allow", actorId: users.owner, fn: "users:me" });
+    expect(allow!.requestId).toMatch(UUID);
+  });
+
+  it("adminQuery: anonymous UNAUTHENTICATED, non-admin FORBIDDEN, admin allowed; each decision logged", async () => {
+    const t = makeProbeT();
+    const users = await seedUsers(t);
+    const logs = captureLogs();
+    expect((await convexErrorOf(t.query(probe.adminRead, {}))).data).toEqual({ code: "UNAUTHENTICATED" });
+    for (const who of ["owner", "other"] as const) {
+      const err = await convexErrorOf(as(t, who).query(probe.adminRead, {}));
+      expect(err.data).toEqual({ code: "FORBIDDEN" });
+      expect(Object.keys(err.data)).toEqual(["code"]);
+    }
+    expect(await as(t, "admin").query(probe.adminRead, {})).toMatchObject({ role: "admin" });
+    expect(logs.filter((l) => l.fn === "probe.adminRead").map((l) => [l.decision, l.code, l.actorId])).toEqual([
+      ["deny", "UNAUTHENTICATED", undefined],
+      ["deny", "FORBIDDEN", users.owner],
+      ["deny", "FORBIDDEN", users.other],
+      ["allow", undefined, users.admin],
+    ]);
+    expect(await auditRows(t)).toHaveLength(3); // only the three user.first_seen rows: queries never write
+  });
+
+  it("role comes from the users table, never from token claims (ASVS 8.3.2)", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const forged = t.withIdentity({ ...IDENTITIES.owner, role: "admin" });
+    expect((await convexErrorOf(forged.query(probe.adminRead, {}))).data).toEqual({ code: "FORBIDDEN" });
+    expect(await forged.mutation(probe.adminOnly, { conflict: false })).toEqual({ ok: false, code: "FORBIDDEN" });
+  });
+
+  it("revoked admin is refused on the very next call", async () => {
+    const t = makeProbeT();
+    const users = await seedUsers(t);
+    await as(t, "admin").query(probe.adminRead, {});
+    await t.run((ctx) => ctx.db.patch(users.admin, { role: "user" }));
+    expect((await convexErrorOf(as(t, "admin").query(probe.adminRead, {}))).data).toEqual({ code: "FORBIDDEN" });
+    expect(await as(t, "admin").mutation(probe.adminOnly, { conflict: false })).toEqual({ ok: false, code: "FORBIDDEN" });
+  });
+});
+
+describe("mutation wrappers", () => {
+  it("allow runs check then run, commits run's writes and an allow audit row", async () => {
+    vi.setSystemTime(Date.UTC(2026, 11, 10, 23, 59));
+    try {
+      const t = makeProbeT();
+      const users = await seedUsers(t);
+      const res = await as(t, "owner").mutation(probe.allow, { targetId: "t-1" });
+      expect(res).toMatchObject({ ok: true, data: { today: "2026-12-10" } });
+      const tools = await t.run((ctx) => ctx.db.query("tools").collect());
+      expect(tools.map((x) => [x._id, x.ownerId])).toEqual([[res.data.id, users.owner]]);
+      const rows = (await auditRows(t)).filter((r) => r.action === "probe.allow");
+      expect(rows).toHaveLength(1);
+      const { requestId, at, ...rest } = rows[0];
+      expect(requestId).toMatch(UUID);
+      expect(at - Date.UTC(2026, 11, 10, 23, 59)).toBeGreaterThanOrEqual(0);
+      expect(at - Date.UTC(2026, 11, 10, 23, 59)).toBeLessThan(1000);
+      expect(rest).toEqual({
+        _id: expect.any(String),
+        _creationTime: expect.any(Number),
+        actor: "user",
+        actorId: users.owner,
+        action: "probe.allow",
+        targetType: "tools",
+        targetId: "t-1",
+        decision: "allow",
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("check receives a reader with no write methods at runtime", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const res = await as(t, "owner").mutation(probe.allow, { targetId: "t-1" });
+    expect(res.data.writerMethodsOnCheckDb).toEqual([]);
+  });
+
+  it("check cannot write even by casting its db; the transaction rolls back", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const before = await snapshot(t);
+    await expect(as(t, "owner").mutation(probe.checkWrites, {})).rejects.toThrow();
+    expect(await snapshot(t)).toEqual(before);
+  });
+
+  it("check deny writes only the deny audit row and returns ok:false", async () => {
+    const t = makeProbeT();
+    const users = await seedUsers(t);
+    const before = await snapshot(t);
+    const res = await as(t, "owner").mutation(probe.checkDenies, { code: "NOT_FOUND", reason: "tool t-9 not owned" });
+    expect(res).toEqual({ ok: false, code: "NOT_FOUND" });
+    const after = await snapshot(t);
+    for (const n of TABLES) if (n !== "auditEvents") expect(after[n]).toEqual(before[n]);
+    expect(after.auditEvents.slice(0, before.auditEvents.length)).toEqual(before.auditEvents);
+    const added = after.auditEvents.slice(before.auditEvents.length);
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({
+      actor: "user",
+      actorId: users.owner,
+      action: "probe.checkDenies",
+      targetType: "unresolved",
+      decision: "deny",
+      reason: "tool t-9 not owned",
+    });
+    expect(added[0]).not.toHaveProperty("targetId");
+  });
+
+  it("deny log line carries the same requestId as the audit row; every call gets a fresh one", async () => {
+    const t = makeProbeT();
+    const users = await seedUsers(t);
+    const logs = captureLogs();
+    await as(t, "owner").mutation(probe.checkDenies, { code: "CONFLICT", reason: "r1" });
+    await as(t, "owner").mutation(probe.checkDenies, { code: "CONFLICT", reason: "r2" });
+    const rows = (await auditRows(t)).filter((r) => r.action === "probe.checkDenies");
+    const lines = logs.filter((l) => l.event === "authz.deny");
+    expect(lines).toHaveLength(2);
+    expect(lines.map((l) => l.requestId)).toEqual(rows.map((r) => r.requestId));
+    expect(rows[0].requestId).not.toEqual(rows[1].requestId);
+    expect(lines[0]).toMatchObject({
+      level: "warn",
+      _method: "warn",
+      fn: "probe.checkDenies",
+      actorId: users.owner,
+      decision: "deny",
+      code: "CONFLICT",
+      reason: "r1",
+    });
+  });
+
+  it("anonymous mutation returns UNAUTHENTICATED, is logged, and writes no audit row", async () => {
+    const t = makeProbeT();
+    const logs = captureLogs();
+    expect(await t.mutation(probe.allow, { targetId: "t-1" })).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect(await snapshot(t)).toEqual(Object.fromEntries(TABLES.map((n) => [n, []])));
+    expect(logs.find((l) => l.event === "authz.deny")).toMatchObject({ code: "UNAUTHENTICATED", fn: "probe.allow" });
+  });
+
+  it("identity without users row: NOT_PROVISIONED deny row has no actorId", async () => {
+    const t = makeProbeT();
+    const res = await t.withIdentity({ subject: "user_ghost" }).mutation(probe.allow, { targetId: "t-1" });
+    expect(res).toEqual({ ok: false, code: "NOT_PROVISIONED" });
+    const rows = await auditRows(t);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ action: "probe.allow", decision: "deny", actor: "user", targetType: "unresolved" });
+    expect(rows[0]).not.toHaveProperty("actorId");
+    expect(rows[0].reason).toBeTruthy();
+    expect(await t.run((ctx) => ctx.db.query("tools").collect())).toHaveLength(0);
+  });
+
+  it("suspended caller: ACCOUNT_SUSPENDED deny row names the suspended actor; check and run never execute", async () => {
+    const t = makeProbeT();
+    const users = await seedUsers(t);
+    await t.run((ctx) => ctx.db.patch(users.owner, { suspendedAt: 1, suspendedBy: users.admin, suspensionReason: "spam" }));
+    const res = await as(t, "owner").mutation(probe.allow, { targetId: "t-1" });
+    expect(res).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
+    const rows = (await auditRows(t)).filter((r) => r.action === "probe.allow");
+    expect(rows).toEqual([expect.objectContaining({ decision: "deny", actorId: users.owner, reason: "account suspended" })]);
+    expect(await t.run((ctx) => ctx.db.query("tools").collect())).toHaveLength(0);
+  });
+
+  it("a non-AppError from check propagates, and nothing is written (no audit row either)", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const before = await snapshot(t);
+    await expect(as(t, "owner").mutation(probe.checkCrashes, {})).rejects.toThrow();
+    expect(await snapshot(t)).toEqual(before);
+  });
+
+  it("an AppError thrown by run is not a deny: it propagates and rolls back run's writes", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const before = await snapshot(t);
+    for (const appError of [true, false]) {
+      const p = as(t, "owner").mutation(probe.runThrows, { appError });
+      await expect(p).rejects.toThrow();
+      await expect(p).rejects.not.toBeInstanceOf(ConvexError);
+      expect(await snapshot(t)).toEqual(before);
+    }
+  });
+
+  it("adminMutation: assertAdmin runs before check; non-admin gets FORBIDDEN with a deny row", async () => {
+    const t = makeProbeT();
+    const users = await seedUsers(t);
+    expect(await t.mutation(probe.adminOnly, { conflict: false })).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect(await as(t, "owner").mutation(probe.adminOnly, { conflict: true })).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await as(t, "other").mutation(probe.adminOnly, { conflict: false })).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await as(t, "admin").mutation(probe.adminOnly, { conflict: true })).toEqual({ ok: false, code: "CONFLICT" });
+    expect(await as(t, "admin").mutation(probe.adminOnly, { conflict: false })).toEqual({ ok: true, data: { role: "admin" } });
+    const rows = (await auditRows(t)).filter((r) => r.action === "probe.adminOnly");
+    expect(rows.map((r) => [r.decision, r.actorId, r.targetType, r.targetId])).toEqual([
+      ["deny", users.owner, "unresolved", undefined],
+      ["deny", users.other, "unresolved", undefined],
+      ["deny", users.admin, "unresolved", undefined],
+      ["allow", users.admin, "users", "probe-target"],
+    ]);
+    expect(rows.slice(0, 2).every((r) => typeof r.reason === "string" && r.reason.length > 0)).toBe(true);
+  });
+
+  // Task 6 turns these into real tests once tools.update / tools.create exist.
+  it.todo("deny writes audit row with decision deny and returns ok:false");
+  it.todo("anonymous mutation writes no audit row");
+});
+
+describe("log encoder", () => {
+  it('encodeLogValue("a\\nb\\u0000") escapes control characters', () => {
+    expect(encodeLogValue("a\nb\u0000")).toBe("a\\u000ab\\u0000");
+  });
+
+  it("escapes every C0, DEL, C1, line/paragraph separator and bidi control; leaves printable unicode", () => {
+    expect(encodeLogValue("\t\u001f\u007f\u0080\u0085\u009f")).toBe("\\u0009\\u001f\\u007f\\u0080\\u0085\\u009f");
+    expect(encodeLogValue("x\u2028y\u2029z")).toBe("x\\u2028y\\u2029z");
+    expect(encodeLogValue("\u200e\u200f\u202a\u202e\u2066\u2069")).toBe("\\u200e\\u200f\\u202a\\u202e\\u2066\\u2069");
+    expect(encodeLogValue("café 😀 Ünïcödé")).toBe("café 😀 Ünïcödé");
+  });
+
+  it("truncates strings over 500 code points without splitting surrogate pairs", () => {
+    expect(encodeLogValue("a".repeat(500))).toBe("a".repeat(500));
+    expect(encodeLogValue("a".repeat(501))).toBe("a".repeat(500) + "…");
+    const out = encodeLogValue("😀".repeat(501)) as string;
+    expect(out).toBe("😀".repeat(500) + "…");
+    expect(out).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+  });
+
+  it("encodes nested keys and values and never throws on odd values", () => {
+    const cyclic: Record<string, unknown> = { a: 1 };
+    cyclic.self = cyclic;
+    expect(encodeLogValue({ "k\n": ["v\r", { deep: "\u0000" }], n: 1, b: true, nil: null })).toEqual({
+      "k\\u000a": ["v\\u000d", { deep: "\\u0000" }],
+      n: 1,
+      b: true,
+      nil: null,
+    });
+    expect(encodeLogValue(BigInt(10))).toBe("10");
+    expect(encodeLogValue(new Error("bad\nthing"))).toBe("Error: bad\\u000athing");
+    expect(() => JSON.stringify(encodeLogValue(cyclic))).not.toThrow();
+  });
+
+  it("log writes exactly one JSON line per call; fields cannot spoof at, level or event", () => {
+    const logs = captureLogs();
+    const raw: string[] = [];
+    vi.mocked(console.error).mockImplementation((x: string) => raw.push(x));
+    log("error", "evt\nx", { level: "info", event: "fake", at: "1970", msg: "line1\nline2" });
+    expect(raw).toHaveLength(1);
+    expect(raw[0]).not.toMatch(/[\n\r]/);
+    const o = JSON.parse(raw[0]);
+    expect(o).toMatchObject({ level: "error", event: "evt\\u000ax", msg: "line1\\u000aline2" });
+    expect(new Date(o.at).toISOString()).toBe(o.at);
+    log("warn", "w", {});
+    log("info", "i", {});
+    expect(logs.map((l) => [l.event, l._method])).toEqual([
+      ["w", "warn"],
+      ["i", "log"],
+    ]);
+  });
+
+  it("log never throws, even when a field getter throws", () => {
+    captureLogs();
+    const evil = Object.defineProperty({}, "boom", {
+      enumerable: true,
+      get() {
+        throw new Error("getter");
+      },
+    });
+    expect(() => log("warn", "authz.deny", { evil })).not.toThrow();
+  });
+});

@@ -1,0 +1,15 @@
+# Authorization matrix
+
+<!-- Generated from tests/authz/matrix.ts. Do not edit by hand. Regenerate with: UPDATE_DOCS=1 npx vitest run tests/convex/authz-matrix.test.ts -->
+
+Every cell below is asserted by `tests/convex/authz-matrix.test.ts` (ASVS 8.1.1, 8.1.2). Enforcement lives in the wrappers in `convex/lib/functions.ts` and the helpers in `convex/lib/authz.ts`.
+
+- **Anonymous**: no identity. **Owner**: a signed-in user who owns the object or is the relevant party. **Other user**: a signed-in user who is not. **Admin**: `role: "admin"` in the `users` table.
+- Roles and suspension are read from the `users` table on every call, never from token claims (ASVS 8.3.2).
+- Every `userQuery`, `userMutation`, `adminQuery` and `adminMutation` also denies an identity with no `users` row (`NOT_PROVISIONED`) and a suspended caller (`ACCOUNT_SUSPENDED`). Only `users.ensure` works without a row and while suspended.
+- Mutations return `{ ok: false, code }` on deny and write an audit row (except `UNAUTHENTICATED`, which is logged only). Queries throw `ConvexError({ code })` and log the decision. Callers only ever see the code.
+
+| Function | Kind | Rule | Anonymous | Owner | Other user | Admin |
+|---|---|---|---|---|---|---|
+| `users.ensure` | mutation | Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName, email, lastSeenAt. Never sets role, trustedLender or suspension fields. Works while suspended. Returns null. | deny:UNAUTHENTICATED | allow | allow | allow |
+| `users.me` | query | Provisioned, non-suspended caller. Reads only the caller's own row. Returns displayName, role, trustedLender, todayUtc (never email). | deny:UNAUTHENTICATED | allow | allow | allow |

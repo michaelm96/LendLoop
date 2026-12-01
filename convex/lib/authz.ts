@@ -1,0 +1,44 @@
+// The only place that resolves the caller (spec §6.3). Role and suspension come from the users table on
+// every call, never from token claims (ASVS 8.3.2).
+import type { Auth } from "convex/server";
+import type { DatabaseReader } from "../_generated/server";
+import type { Doc, Id } from "../_generated/dataModel";
+import { AppError } from "./errors";
+
+// Carries the suspended row's id so the deny audit row can name the actor. Callers still see only the code.
+export class SuspendedCallerError extends AppError {
+  actorId: Id<"users">;
+  constructor(actorId: Id<"users">) {
+    super("ACCOUNT_SUSPENDED", "account suspended");
+    this.actorId = actorId;
+  }
+}
+
+export async function getCaller(ctx: { auth: Auth; db: DatabaseReader }): Promise<Doc<"users">> {
+  const identity = await ctx.auth.getUserIdentity();
+  if (identity === null) throw new AppError("UNAUTHENTICATED", "no identity");
+  const user = await ctx.db
+    .query("users")
+    .withIndex("by_token", (q) => q.eq("tokenIdentifier", identity.tokenIdentifier))
+    .unique();
+  if (user === null) throw new AppError("NOT_PROVISIONED", "identity has no users row");
+  if (user.suspendedAt !== undefined) throw new SuspendedCallerError(user._id);
+  return user;
+}
+
+export function assertAdmin(u: Doc<"users">): void {
+  if (u.role !== "admin") throw new AppError("FORBIDDEN", "admin role required");
+}
+
+// NOT_FOUND (not FORBIDDEN) so a caller can't tell someone else's tool from a missing one.
+export function assertToolOwner(u: Doc<"users">, t: Doc<"tools"> | null): asserts t is Doc<"tools"> {
+  if (t === null || t.removedAt !== undefined || t.ownerId !== u._id) {
+    throw new AppError("NOT_FOUND", t === null ? "tool not found" : `tool ${t._id} removed or not owned by caller`);
+  }
+}
+
+export function assertLoanParty(u: Doc<"users">, l: Doc<"loans"> | null): asserts l is Doc<"loans"> {
+  if (l === null || (l.lenderId !== u._id && l.borrowerId !== u._id)) {
+    throw new AppError("NOT_FOUND", l === null ? "loan not found" : `caller is not a party to loan ${l._id}`);
+  }
+}

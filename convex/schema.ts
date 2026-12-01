@@ -1,0 +1,119 @@
+import { defineSchema, defineTable } from "convex/server";
+import { v, type Infer } from "convex/values";
+import { vCategory, vCondition, vLoanStatus } from "./lib/domain";
+
+export const vNotificationKind = v.union(
+  v.literal("request_created"),
+  v.literal("request_approved"),
+  v.literal("request_declined"),
+  v.literal("request_auto_declined"),
+  v.literal("request_cancelled"),
+  v.literal("loan_cancelled"),
+  v.literal("loan_cancelled_by_admin"),
+  v.literal("overdue_escalation"),
+);
+export type NotificationKind = Infer<typeof vNotificationKind>;
+
+export default defineSchema({
+  users: defineTable({
+    tokenIdentifier: v.string(),
+    clerkUserId: v.string(), // = identity.subject
+    role: v.union(v.literal("user"), v.literal("admin")),
+    trustedLender: v.boolean(),
+    displayName: v.optional(v.string()), // optional: anonymization wipes it (spec §6.8)
+    email: v.optional(v.string()), // PII: only ever sent to n8n as a recipient, never in a DTO
+    createdAt: v.number(),
+    lastSeenAt: v.number(),
+    anonymizedAt: v.optional(v.number()),
+    suspendedAt: v.optional(v.number()),
+    suspendedBy: v.optional(v.union(v.id("users"), v.literal("operator"))),
+    suspensionReason: v.optional(v.string()),
+  })
+    .index("by_token", ["tokenIdentifier"])
+    .index("by_email", ["email"])
+    .index("by_clerk_id", ["clerkUserId"]),
+
+  tools: defineTable({
+    ownerId: v.id("users"),
+    name: v.string(),
+    category: vCategory,
+    condition: vCondition,
+    description: v.string(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    removedAt: v.optional(v.number()),
+    removedBy: v.optional(v.id("users")),
+    removalReason: v.optional(v.string()),
+  })
+    .index("by_owner", ["ownerId"])
+    .index("by_category", ["category"])
+    .index("by_removed", ["removedAt"]),
+
+  loans: defineTable({
+    toolId: v.id("tools"),
+    lenderId: v.id("users"), // denormalized at request time
+    borrowerId: v.id("users"),
+    startDate: v.string(), // YYYY-MM-DD, UTC
+    endDate: v.string(),
+    status: vLoanStatus,
+    decidedAt: v.optional(v.number()),
+    returnedAt: v.optional(v.number()),
+    version: v.number(), // increments on every transition; part of the outbox eventKey
+  })
+    .index("by_tool_status", ["toolId", "status"])
+    .index("by_borrower", ["borrowerId"])
+    .index("by_lender", ["lenderId"])
+    .index("by_status_end", ["status", "endDate"]),
+
+  // References only: the PII payload is built at delivery time (Layer 2).
+  outbox: defineTable({
+    eventKey: v.string(),
+    kind: vNotificationKind,
+    loanId: v.id("loans"),
+    recipientId: v.id("users"),
+    status: v.union(v.literal("pending"), v.literal("delivered"), v.literal("dead"), v.literal("skipped")),
+    attempts: v.number(),
+    nextAttemptAt: v.number(),
+    lastError: v.optional(v.string()),
+  })
+    .index("by_eventKey", ["eventKey"])
+    .index("by_status_next", ["status", "nextAttemptAt"]),
+
+  reminders: defineTable({
+    loanId: v.id("loans"),
+    forDate: v.string(),
+    status: v.union(v.literal("sent"), v.literal("failed")),
+    executionId: v.string(),
+    recordedAt: v.number(),
+  }).index("by_loan_date", ["loanId", "forDate"]),
+
+  automationEvents: defineTable({
+    loanId: v.optional(v.id("loans")),
+    kind: v.string(),
+    source: v.union(v.literal("convex"), v.literal("n8n")),
+    detail: v.string(), // non-PII
+    at: v.number(),
+  })
+    .index("by_loan", ["loanId"])
+    .index("by_at", ["at"]),
+
+  // Append-only: nothing but the retention job may update or delete rows.
+  auditEvents: defineTable({
+    at: v.number(),
+    requestId: v.string(),
+    actorId: v.optional(v.id("users")),
+    actor: v.union(v.literal("user"), v.literal("operator"), v.literal("system")),
+    action: v.string(),
+    targetType: v.string(),
+    targetId: v.optional(v.string()),
+    decision: v.union(v.literal("allow"), v.literal("deny")),
+    reason: v.optional(v.string()),
+  }).index("by_at", ["at"]),
+
+  usedNonces: defineTable({
+    nonce: v.string(),
+    expiresAt: v.number(),
+  })
+    .index("by_nonce", ["nonce"])
+    .index("by_expires", ["expiresAt"]),
+});
