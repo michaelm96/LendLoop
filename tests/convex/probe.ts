@@ -77,6 +77,16 @@ export const checkCrashes = userMutation({
   run: async () => null,
 });
 
+// A thrown non-Error value: the unexpected-error log line must still name it without its contents.
+export const checkThrowsValue = userMutation({
+  action: "probe.checkThrowsValue",
+  args: {},
+  check: async (): Promise<{ audit: { targetType: string } }> => {
+    throw "S3CRET-value";
+  },
+  run: async () => null,
+});
+
 export const runThrows = userMutation({
   action: "probe.runThrows",
   args: { appError: v.boolean() },

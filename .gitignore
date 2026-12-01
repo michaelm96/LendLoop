@@ -1,12 +1,12 @@
-.env
-.env.local
+.env*
+!.env*.example
 node_modules/
 .next/
 playwright-report/
 test-results/
+.superpowers/
 
 # next.js
-/.next/
 /out/
 /build
 /coverage
@@ -16,10 +16,7 @@ npm-debug.log*
 *.tsbuildinfo
 next-env.d.ts
 
-# tests
 # E2E sessions, TOTP secrets and per-run user ids (never commit)
 playwright/.auth/
 
-# keep the example env template
-!.env.local.example
 .vitest/

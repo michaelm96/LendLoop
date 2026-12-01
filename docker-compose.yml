@@ -1,6 +1,6 @@
 services:
   convex-backend:
-    image: ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4 # latest
+    image: ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4 # convex-backend latest as of 2026-12-01, pinned by digest
     stop_grace_period: 10s
     stop_signal: SIGINT
     ports:
@@ -23,7 +23,7 @@ services:
       start_period: 10s
 
   convex-dashboard:
-    image: ghcr.io/convex/convex-dashboard@sha256:50be3198ade5c010e4981e3c247645a79d01cfc8b2b386a312ce692b389f80af # latest
+    image: ghcr.io/convex/convex-dashboard@sha256:50be3198ade5c010e4981e3c247645a79d01cfc8b2b386a312ce692b389f80af # convex-dashboard latest as of 2026-12-01, pinned by digest
     stop_grace_period: 10s
     stop_signal: SIGINT
     ports:

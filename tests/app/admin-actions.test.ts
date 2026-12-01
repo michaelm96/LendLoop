@@ -32,7 +32,9 @@ const fnName = (mock: { mock: { calls: unknown[][] } }, i = 0) =>
   getFunctionName(mock.mock.calls[i][0] as Parameters<typeof getFunctionName>[0]);
 
 let errSpy: ReturnType<typeof vi.spyOn>;
+let infoSpy: ReturnType<typeof vi.spyOn>;
 const logLines = () => errSpy.mock.calls.map((c: unknown[]) => String(c[0]));
+const infoLines = () => infoSpy.mock.calls.map((c: unknown[]) => String(c[0]));
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -55,9 +57,13 @@ beforeEach(() => {
     return {};
   });
   errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  infoSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 });
 
-afterEach(() => errSpy.mockRestore());
+afterEach(() => {
+  errSpy.mockRestore();
+  infoSpy.mockRestore();
+});
 
 const expectNoClerk = () => {
   expect(h.banUser).not.toHaveBeenCalled();
@@ -65,6 +71,33 @@ const expectNoClerk = () => {
 };
 
 const DENIALS = ["FORBIDDEN", "ACCOUNT_SUSPENDED", "NOT_FOUND", "CONFLICT", "INVALID_INPUT", "UNAUTHENTICATED", "NOT_PROVISIONED"];
+
+// Final review M4: a completed Clerk call leaves one info line naming the operation and the Convex user id only.
+describe("Clerk success log lines", () => {
+  it.each([
+    ["suspendUserAction", () => suspendUserAction(USER_ID, REASON), "clerk.ban.done", "ban"],
+    ["unsuspendUserAction", () => unsuspendUserAction(USER_ID), "clerk.unban.done", "unban"],
+    ["retryClerkBanAction", () => retryClerkBanAction(USER_ID), "clerk.ban.done", "ban"],
+  ] as const)("%s: one success line with op and userId, and no PII", async (_name, call, event, op) => {
+    await expect(call()).resolves.toEqual({ ok: true, clerk: "done" });
+    const lines = infoLines();
+    expect(lines).toHaveLength(1);
+    const line = JSON.parse(lines[0]);
+    expect(line).toEqual({ at: expect.any(String), level: "info", event, op, userId: USER_ID });
+    expect(lines[0]).not.toContain(CLERK_ID);
+    expect(lines[0]).not.toContain(REASON);
+    expect(lines[0]).not.toContain(TOKEN);
+    expect(logLines()).toEqual([]);
+  });
+
+  it("no success line when Convex refuses or Clerk fails", async () => {
+    h.fetchMutation.mockResolvedValueOnce({ ok: false, code: "CONFLICT" });
+    await suspendUserAction(USER_ID, REASON);
+    h.banUser.mockRejectedValueOnce(new Error(CLERK_ERR));
+    await suspendUserAction(USER_ID, REASON);
+    expect(infoLines()).toEqual([]);
+  });
+});
 
 describe("suspendUserAction", () => {
   it("Convex ok: calls suspendUser with the caller's token, then bans the Convex-returned clerkUserId", async () => {

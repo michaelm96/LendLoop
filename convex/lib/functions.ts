@@ -5,7 +5,7 @@ import { ConvexError, type ObjectType, type PropertyValidators } from "convex/va
 import { internalMutation, mutation, query, type DatabaseReader, type DatabaseWriter } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
-import { SuspendedCallerError, assertAdmin, getCaller, isActiveSession } from "./authz";
+import { PendingSessionError, SuspendedCallerError, assertAdmin, getCaller, isActiveSession } from "./authz";
 import { todayUtc } from "./dates";
 import { AppError, type Result } from "./errors";
 import { log } from "./log";
@@ -49,13 +49,20 @@ function readOnly(db: DatabaseWriter): DatabaseReader {
 
 const actorOf = (e: AppError, user: Doc<"users"> | undefined) =>
   user?._id ?? (e instanceof SuspendedCallerError ? e.actorId : undefined);
+const subjectOf = (e: AppError) => (e instanceof PendingSessionError ? e.subject : undefined);
 
 // Only wrapper-made ConvexErrors may reach a client: Convex never redacts a ConvexError's data.
 // Other errors pass through unchanged (Convex redacts their message). Callers always rethrow the
-// result, so a mutation still rolls back.
+// result, so a mutation still rolls back. One log line per call, with names only: never a message or a data value.
 function masked(e: unknown, requestId: string, fn: string): unknown {
-  if (!(e instanceof ConvexError)) return e;
-  log("error", "wrapper.foreign_convex_error", { requestId, fn });
+  const errorName = e instanceof Error ? e.name : typeof e;
+  if (!(e instanceof ConvexError)) {
+    log("error", "wrapper.unexpected_error", { requestId, fn, errorName });
+    return e;
+  }
+  const data: unknown = e.data;
+  const dataKeys = data !== null && typeof data === "object" && !Array.isArray(data) ? Object.keys(data) : undefined;
+  log("error", "wrapper.foreign_convex_error", { requestId, fn, errorName, dataKeys });
   return new Error("internal error");
 }
 
@@ -88,7 +95,7 @@ function decidedQuery<A extends PropertyValidators, R>(
         return out;
       } catch (e) {
         if (!(e instanceof AppError)) throw masked(e, requestId, fn);
-        log("warn", "authz.deny", { requestId, fn, actorId: actorOf(e, user), decision: "deny", code: e.code, reason: e.reason });
+        log("warn", "authz.deny", { requestId, fn, actorId: actorOf(e, user), subject: subjectOf(e), decision: "deny", code: e.code, reason: e.reason });
         throw new ConvexError({ code: e.code });
       }
     },
@@ -137,7 +144,7 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
       } catch (e) {
         if (!(e instanceof AppError)) throw masked(e, requestId, def.action);
         const actorId = actorOf(e, user);
-        log("warn", "authz.deny", { requestId, fn: def.action, actorId, decision: "deny", code: e.code, reason: e.reason });
+        log("warn", "authz.deny", { requestId, fn: def.action, actorId, subject: subjectOf(e), decision: "deny", code: e.code, reason: e.reason });
         // Audit rows only for callers with a users row. UNAUTHENTICATED and NOT_PROVISIONED are log-only,
         // which bounds audit-table growth until rate limits exist (spec §6.3).
         if (actorId !== undefined) {
@@ -204,7 +211,7 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
         return { ok: false, code: "UNAUTHENTICATED" };
       }
       if (!isActiveSession(identity)) {
-        log("warn", "authz.deny", { requestId, fn: def.action, decision: "deny", code: "UNAUTHENTICATED", reason: "session_pending" });
+        log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "UNAUTHENTICATED", reason: "session_pending" });
         return { ok: false, code: "UNAUTHENTICATED" };
       }
       let data: R;

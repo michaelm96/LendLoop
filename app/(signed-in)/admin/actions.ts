@@ -35,6 +35,7 @@ async function convexThenClerk(userId: unknown, op: "ban" | "unban", convex: Con
   try {
     const { users } = await clerkClient();
     await (op === "ban" ? users.banUser(r.data.clerkUserId) : users.unbanUser(r.data.clerkUserId));
+    log("info", op === "ban" ? "clerk.ban.done" : "clerk.unban.done", { op, userId }); // the Convex id only, no PII
     return { ok: true, clerk: "done" };
   } catch (e) {
     // The Convex change stands: the user is already locked out of (or back into) LendLoop. No PII in the line.

@@ -264,7 +264,12 @@ test("unknown extra fields are rejected by the validator", async ({ as }) => {
   // Mass assignment: the owner's own create call, with an ownerId pointing at someone else.
   const injected = { name, ...toolFields, ownerId: owner };
   // With REDACT_LOGS_TO_CLIENT the client sees only a generic error; what matters is that nothing was written.
-  expect(await deniedCode(lender.mutation(api.tools.create, injected as never))).toBe("non-ConvexError:Error");
+  const create = lender.mutation(api.tools.create, injected as never);
+  expect(await deniedCode(create)).toBe("non-ConvexError:Error");
+  // The redaction itself: the message names neither the field, the validator nor any server detail.
+  const message = await create.then(() => "no-throw", (e: unknown) => (e instanceof Error ? e.message : String(e)));
+  expect(message).not.toBe("no-throw");
+  expect(message).not.toMatch(/ownerId|validator|secret/i);
   expect((await lender.query(api.tools.mine, {})).some((t) => t.name === name)).toBe(false);
   expect((await borrower.query(api.tools.mine, {})).some((t) => t.name === name)).toBe(false);
 

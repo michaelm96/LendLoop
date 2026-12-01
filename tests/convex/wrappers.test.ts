@@ -3,6 +3,7 @@ import { anyApi } from "convex/server";
 import { ConvexError } from "convex/values";
 import { api } from "../../convex/_generated/api";
 import { encodeLogValue, log } from "../../convex/lib/log";
+import { FORBIDDEN } from "../../convex/lib/validation";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 
 const probe = anyApi.testProbe;
@@ -375,6 +376,66 @@ async function expectMasked(p: Promise<unknown>, secret: string) {
   expect(`${String(e)} ${JSON.stringify((e as { data?: unknown }).data ?? null)}`).not.toContain(secret);
 }
 
+// Every non-AppError reaching a wrapper logs exactly one line (final review M4): wrapper.foreign_convex_error for a
+// ConvexError (with its data's key names), wrapper.unexpected_error for anything else. Names only, never values.
+describe("unexpected error log lines", () => {
+  const LINE_KEYS = ["_method", "at", "errorName", "event", "fn", "level", "requestId"];
+  const linesFor = (logs: Line[], fn: string) => logs.filter((l) => String(l.event).startsWith("wrapper.") && l.fn === fn);
+
+  it.each([
+    ["a TypeError from check", "checkCrashes", {}, "TypeError"],
+    ["an Error from run", "runThrows", { appError: false }, "Error"],
+    ["an AppError from run (a bug, not a deny)", "runThrows", { appError: true }, "AppError"],
+    ["a thrown non-Error value", "checkThrowsValue", {}, "string"],
+  ])("%s: one wrapper.unexpected_error line with requestId, fn and errorName only", async (_label, name, args, errorName) => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const logs = captureLogs();
+    await expect(as(t, "owner").mutation(probe[name], args)).rejects.toBeDefined();
+    const lines = linesFor(logs, `probe.${name}`);
+    expect(lines).toEqual([expect.objectContaining({ event: "wrapper.unexpected_error", level: "error", _method: "error", errorName })]);
+    expect(Object.keys(lines[0]).sort()).toEqual(LINE_KEYS);
+    expect(lines[0].requestId).toMatch(UUID);
+    expect(JSON.stringify(logs)).not.toMatch(/probe bug|must not deny|S3CRET/);
+  });
+
+  it("a foreign ConvexError with object data: one foreign_convex_error line with its key names, never its values", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const logs = captureLogs();
+    await expect(as(t, "owner").mutation(probe.checkForeign, {})).rejects.toBeDefined();
+    await expect(as(t, "owner").query(probe.queryForeign, {})).rejects.toBeDefined();
+    await expect(t.query(probe.publicForeign, {})).rejects.toBeDefined();
+    await expect(as(t, "owner").mutation(probe.identityForeign, {})).rejects.toBeDefined();
+    for (const fn of ["probe.checkForeign", "testProbe:queryForeign", "testProbe:publicForeign", "probe.identityForeign"]) {
+      const lines = linesFor(logs, fn);
+      expect(lines).toEqual([expect.objectContaining({ event: "wrapper.foreign_convex_error", errorName: "ConvexError", dataKeys: ["secret"] })]);
+      expect(Object.keys(lines[0]).sort()).toEqual([...LINE_KEYS, "dataKeys"].sort());
+    }
+    expect(JSON.stringify(logs)).not.toContain("S3CRET");
+  });
+
+  it("a foreign ConvexError with string data: no dataKeys (a string's indices are not keys), and no value", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const logs = captureLogs();
+    await expect(as(t, "owner").mutation(probe.runForeign, {})).rejects.toBeDefined();
+    const lines = linesFor(logs, "probe.runForeign");
+    expect(lines).toEqual([expect.objectContaining({ event: "wrapper.foreign_convex_error", errorName: "ConvexError" })]);
+    expect(lines[0]).not.toHaveProperty("dataKeys");
+    expect(JSON.stringify(logs)).not.toContain("S3CRET");
+  });
+
+  it("an AppError deny is a decision, not an unexpected error: no wrapper line", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const logs = captureLogs();
+    await as(t, "owner").mutation(probe.checkDenies, { code: "CONFLICT", reason: "r" });
+    await expect(as(t, "owner").query(probe.userReadDenies, {})).rejects.toBeDefined();
+    expect(logs.filter((l) => String(l.event).startsWith("wrapper."))).toEqual([]);
+  });
+});
+
 describe("foreign ConvexError masking", () => {
   const foreignLine = (logs: Line[], fn: string) =>
     logs.find((l) => l.event === "wrapper.foreign_convex_error" && l.fn === fn);
@@ -469,6 +530,30 @@ describe("log encoder", () => {
     expect(encodeLogValue("café 😀 Ünïcödé")).toBe("café 😀 Ünïcödé");
   });
 
+  // Final review M5: the encoder escapes everything validation forbids (one shared set), plus the backslash itself,
+  // so an escape sequence typed by a user can't pass for an escaped character.
+  it("escapes U+061C, U+200B, U+FEFF and the rest of validation's forbidden set", () => {
+    const cp = (n: number) => String.fromCodePoint(n);
+    expect(encodeLogValue(`a${cp(0x061c)}b${cp(0x200b)}c${cp(0xfeff)}d${cp(0x2060)}`)).toBe("a\\u061cb\\u200bc\\ufeffd\\u2060");
+    const missed: string[] = [];
+    for (let n = 0; n <= 0xffff; n++) {
+      if (n >= 0xd800 && n <= 0xdfff) continue; // lone surrogates: validation rejects them separately
+      const c = cp(n);
+      const want = "\\u" + n.toString(16).padStart(4, "0");
+      if (FORBIDDEN.test(c) && encodeLogValue(c) !== want) missed.push(n.toString(16));
+    }
+    expect(missed).toEqual([]);
+  });
+
+  it("escapes the backslash, so the encoding round-trips unambiguously", () => {
+    const decode = (s: string) => s.replace(/\\(\\|u([0-9a-f]{4}))/g, (_m, _e: string, hex?: string) => (hex ? String.fromCharCode(parseInt(hex, 16)) : "\\"));
+    expect(encodeLogValue("\\")).toBe("\\\\");
+    expect(encodeLogValue("\\u000a")).not.toBe(encodeLogValue("\n")); // typed text vs a real newline
+    for (const s of ["\\u000a", "\n", "\\\n", "a\\", "\\\\u0000", "\\" + String.fromCodePoint(0x202e), "plain"]) {
+      expect(decode(encodeLogValue(s) as string)).toBe(s);
+    }
+  });
+
   it("truncates strings over 500 code points without splitting surrogate pairs", () => {
     expect(encodeLogValue("a".repeat(500))).toBe("a".repeat(500));
     expect(encodeLogValue("a".repeat(501))).toBe("a".repeat(500) + "…");
@@ -554,6 +639,46 @@ describe("session status: only an active (MFA-complete) session reaches the API"
     const before = await snapshot(t);
     captureLogs();
     expect(await t.withIdentity(session(sts)).mutation(api.tools.create, tool)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect(await snapshot(t)).toEqual(before);
+  });
+
+  it("the pending-session deny log names the subject, in getCaller (query and mutation) and in users.ensure", async () => {
+    const t = makeT();
+    await seedUsers(t);
+    const logs = captureLogs();
+    const pending = t.withIdentity(session("pending"));
+    await convexErrorOf(pending.query(api.users.me, {}));
+    await pending.mutation(api.tools.create, tool);
+    await pending.mutation(api.users.ensure, {});
+    expect(logs.filter((l) => l.event === "authz.deny").map((l) => [l.fn, l.reason, l.subject])).toEqual([
+      ["users:me", "session_pending", IDENTITIES.owner.subject],
+      ["tools.create", "session_pending", IDENTITIES.owner.subject],
+      ["users.ensure", "session_pending", IDENTITIES.owner.subject],
+    ]);
+    // No identity, no subject.
+    await convexErrorOf(t.query(api.users.me, {}));
+    expect(logs.at(-1)).toMatchObject({ event: "authz.deny", reason: "no identity" });
+    expect(logs.at(-1)).not.toHaveProperty("subject");
+  });
+
+  // Ordering pins (final review M11): the session check comes before the users-row lookup.
+  it("a pending session with no users row → UNAUTHENTICATED, not NOT_PROVISIONED", async () => {
+    const t = makeT();
+    captureLogs();
+    const ghost = t.withIdentity({ subject: "user_ghost", name: "Ghost", sts: "pending" });
+    expect((await convexErrorOf(ghost.query(api.users.me, {}))).data).toEqual({ code: "UNAUTHENTICATED" });
+    expect(await ghost.mutation(api.tools.create, tool)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect(await snapshot(t)).toEqual(Object.fromEntries(TABLES.map((n) => [n, []])));
+  });
+
+  it("a pending session for a suspended user → UNAUTHENTICATED (not ACCOUNT_SUSPENDED), with no audit row", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    await t.run((ctx) => ctx.db.patch(users.owner, { suspendedAt: 1, suspendedBy: users.admin, suspensionReason: "spam" }));
+    const before = await snapshot(t);
+    captureLogs();
+    expect((await convexErrorOf(t.withIdentity(session("pending")).query(api.users.me, {}))).data).toEqual({ code: "UNAUTHENTICATED" });
+    expect(await t.withIdentity(session("pending")).mutation(api.tools.create, tool)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
     expect(await snapshot(t)).toEqual(before);
   });
 

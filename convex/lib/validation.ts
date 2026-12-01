@@ -3,7 +3,8 @@ import { addDays, daysBetween, isIsoDate } from "./dates";
 import { AppError } from "./errors";
 
 // C0 (except \t \n), DEL, C1, bidi controls, zero-width/format chars, line/para separators, word joiner, BOM.
-const FORBIDDEN = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/;
+// The log encoder (lib/log.ts) escapes this same set, so a character stored text may not hold can't reach a log raw.
+export const FORBIDDEN =/[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/;
 
 // Lone surrogates survive NFC and would make persistence throw a non-AppError.
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;

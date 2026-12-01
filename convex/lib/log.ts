@@ -1,6 +1,10 @@
+import { FORBIDDEN } from "./validation";
+
 // The single log encoder (ASVS 16.4.1): every logged string passes through here, so log lines can't be forged.
-// C0, DEL, C1, line/paragraph separators and bidi controls are escaped as \uXXXX.
-const UNSAFE = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
+// Every C0 control (\t and \n too) and everything stored text may not hold (validation's FORBIDDEN: DEL, C1, bidi,
+// zero-width and format characters, line/paragraph separators, BOM) is escaped as \uXXXX. The backslash itself
+// becomes \\, so a typed "\u000a" can't pass for an escaped newline.
+const UNSAFE = new RegExp(String.raw`[\\\u0000-\u001f]|` + FORBIDDEN.source, "g");
 const MAX_CODE_POINTS = 500;
 const MAX_DEPTH = 5;
 
@@ -10,7 +14,7 @@ function encodeString(s: string): string {
     const cps = [...s];
     if (cps.length > MAX_CODE_POINTS) s = cps.slice(0, MAX_CODE_POINTS).join("") + "…";
   }
-  return s.replace(UNSAFE, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  return s.replace(UNSAFE, (c) => (c === "\\" ? "\\\\" : "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0")));
 }
 
 function encode(v: unknown, depth: number): unknown {

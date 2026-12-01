@@ -38,6 +38,7 @@ Plan: same file, Tasks 3–11
 - [ ] README: manual check steps for Google sign-in two-factor enforcement (owner kept Google sign-in, 2026-12-02; it can't be covered by automated tests)
 - [ ] `docs/security/`: ASVS matrix (all 345 requirements), data classification, crypto inventory, logging inventory, secrets and rotation, sessions, risky components
 - [ ] Talking points for the application email's security/privacy note. The owner writes the email.
+- [ ] Clear-Site-Data on sign-out (ASVS 14.3.1, L1; spec §6.7)
 
 ## Layer 4: L3 hardening (plan to be written after Layer 3)
 - [ ] Admin step-up (Clerk reverification plus a signed single-use assertion), V9 abuse tests
@@ -50,10 +51,10 @@ Plan: same file, Tasks 3–11
 ## Review
 ### Layers 0–1 (closed 2026-12-02)
 Changes from the plan, and why:
-- **Account suspension added** (admin and operator): the Convex `suspendedAt` flag is authoritative, with a Clerk ban as a manual second layer (P17: a pre-ban token stays valid up to 60 s). It covers admin session termination (7.4.5), so that item left Layer 4.
+- **Account suspension added** (admin and operator): the Convex `suspendedAt` flag is authoritative, with a Clerk ban as the second layer (P17: a pre-ban token stays valid up to 60 s). On the admin path the ban is automatic (the server action bans once Convex says ok, with a retry button if Clerk fails); only the operator CLI path leaves it as a manual step. It covers admin session termination (7.4.5), so that item left Layer 4.
 - **Google sign-in kept** (owner decision). Automated tests can't cover it, so the README gives a manual MFA-enforcement check.
 - **MFA enforced at the Convex API layer**: a session without completed MFA is rejected there, not only in the UI (fix `efff5d7`).
-- **`operatorMutation`** wrapper for CLI-only commands (`setRole`, `suspendUser`, `unsuspendUser`, `anonymizeUser`): audited, internal, addressed by email with loud failure on ambiguity.
+- **`operatorMutation`** wrapper for CLI-only commands (`setRole`, `suspendUser`, `unsuspendUser`, `anonymizeUser`, `closeLoan`): audited, internal, addressed by email with loud failure on ambiguity.
 - **Auto-decline audit**: declines done automatically by cascades (suspension, anonymization) write audit rows like manual actions.
 - **Core rulings**: audited `check`/`run` wrappers with an authorization matrix harness; roles read from the table on every call (8.3.2); UTC dates and central input validation; Clerk email codes turned off and Client Trust handled in E2E setup (P8, P9).
 - Spike grew from P1–P16 to P17 (Clerk ban).

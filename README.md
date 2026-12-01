@@ -52,7 +52,9 @@ npx convex dev
    The `aud` claim is managed by the integration.
 3. **Multi-factor**: enable **Authenticator application** and **Backup codes**, and turn **ON "Require multi-factor authentication"**. This is free on development instances and paid in production.
 4. **User & authentication → Email**: under **Sign-in with email**, turn **OFF** "Email verification code" and "Email verification link". Keep password sign-in on.
-5. Google sign-in stays enabled (owner decision). Automated tests cannot cover it, so check by hand that MFA is enforced for Google users:
+5. **User & authentication → Password**: minimum length **15** characters and **Reject compromised passwords** on. This policy is the evidence for ASVS V6.2.
+6. **Attack protection → Bot protection**: on.
+7. Google sign-in stays enabled (owner decision). Automated tests cannot cover it, so check by hand that MFA is enforced for Google users:
    1. Sign in with Google on the hosted sign-in page.
    2. You must land on "Two-step verification setup".
    3. Cancel.
@@ -69,6 +71,8 @@ npx convex run internal/admin:setRole '{"email":"<your exact stored email>","rol
 ```
 
 `REDACT_LOGS_TO_CLIENT=true` is set, so a failed `npx convex run` prints only "Server Error". Read the real error code with `npx convex logs`.
+
+`setRole` and the other email-addressed operator commands match the email exactly as Clerk stored it, case included: copy it from the Clerk dashboard. If it doesn't match, the command prints only "Server Error".
 
 Other operator commands (internal; only the deployment admin key can run them), used as `npx convex run internal/admin:<name> '<args>'`:
 
