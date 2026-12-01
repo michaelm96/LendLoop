@@ -94,6 +94,7 @@ export type AdminUserDto = {
   trustedLender: boolean;
   anonymized: boolean;
   suspended: boolean;
+  suspendedByOperator: boolean; // only the operator lifts it, so the admin UI offers no Unsuspend
 };
 
 // Anonymization wins over any lingering name (spec §6.8); a row never named shows as "Neighbor".
@@ -121,5 +122,6 @@ export function toAdminUser(u: Doc<"users">): AdminUserDto {
     trustedLender: u.trustedLender,
     anonymized: u.anonymizedAt !== undefined,
     suspended: u.suspendedAt !== undefined,
+    suspendedByOperator: u.suspendedAt !== undefined && u.suspendedBy === "operator",
   };
 }

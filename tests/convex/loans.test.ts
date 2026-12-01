@@ -392,7 +392,7 @@ describe("loans.request", () => {
   });
 
   it("the borrower's own approved loan blocks a re-request over its dates too (CONFLICT)", async () => {
-    const { t, ids, toolId, seed } = await setup();
+    const { t, toolId, seed } = await setup();
     const held = await seed("approved", "2026-12-12", "2026-12-15");
     expect(await act(t, "borrower").mutation(api.loans.request, REQ(toolId, "2026-12-12", "2026-12-15"))).toEqual({ ok: false, code: "CONFLICT" });
     expect((await allLoans(t)).map((l) => l._id)).toEqual([held]);

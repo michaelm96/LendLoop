@@ -551,8 +551,10 @@ describe("admin.listUsers", () => {
   it("listUsers shows suspended", async () => {
     const { t, ids } = await setup();
     await patchUser(t, ids.sus, suspension(ids.admin));
+    await patchUser(t, ids.admin2, suspension("operator"));
     await patchUser(t, ids.b2, { anonymizedAt: 5, displayName: undefined, email: undefined });
     await patchUser(t, ids.owner, { trustedLender: true });
+    await patchUser(t, ids.other, { suspendedBy: "operator" }); // a stray suspendedBy without suspendedAt is no suspension
     const res = await act(t, "admin").query(api.admin.listUsers, PAGE);
     const row = (p: P, over: Record<string, unknown> = {}) => ({
       id: ids[p],
@@ -561,12 +563,13 @@ describe("admin.listUsers", () => {
       trustedLender: false,
       anonymized: false,
       suspended: false,
+      suspendedByOperator: false,
       ...over,
     });
     expect(res.page).toEqual([
       row("sus", { suspended: true }),
       row("b2", { displayName: "deleted user", anonymized: true }),
-      row("admin2", { role: "admin" }),
+      row("admin2", { role: "admin", suspended: true, suspendedByOperator: true }),
       row("admin", { role: "admin" }),
       row("other"),
       row("owner", { trustedLender: true }),
@@ -768,6 +771,60 @@ describe("admin suspension (spec 4.8)", () => {
     expect(await suspend(t, "admin", ids.owner, "fraud")).toEqual({ ok: true, data: { clerkUserId: PEOPLE.owner.subject, declined: 0, cancelled: 1 } });
     expect(await getLoan(t, loanId)).toMatchObject({ status: "cancelled", version: 3 });
     expect(byKey(await outbox(t))).toEqual(byKey([outRow(loanId, 2, "request_approved", ids.owner), outRow(loanId, 3, "loan_cancelled", ids.other)]));
+  });
+
+  // Only the operator lifts its own suspensions (spec §4.8): an admin could otherwise undo an operator's action.
+  it("an admin cannot lift an operator's suspension of a plain user: FORBIDDEN, nothing changes, a deny row", async () => {
+    const { t, ids } = await setup();
+    await patchUser(t, ids.owner, suspension("operator"));
+    const before = await state(t);
+    expect(await unsuspend(t, "admin", ids.owner)).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await state(t)).toEqual(before);
+    expect(await rowsFor(t, "admin.users.unsuspend")).toEqual([denyRow(ids.admin, "admin.users.unsuspend")]);
+    expect(await lastDenyReason(t, "admin.users.unsuspend")).toMatch(/suspended by the operator/);
+    // The operator still can, and an admin-imposed suspension stays liftable by any admin (control).
+    expect(await t.mutation(op.unsuspendUser, { email: PEOPLE.owner.email })).toMatchObject({ userId: ids.owner });
+    await suspend(t, "admin", ids.owner);
+    expect(await unsuspend(t, "admin2", ids.owner)).toMatchObject({ ok: true });
+  });
+
+  it("confirmSuspended on an admin is FORBIDDEN, suspended or not", async () => {
+    const { t, ids } = await setup();
+    const logs = captureLogs();
+    expect(await convexCode(act(t, "admin").query(api.admin.confirmSuspended, { userId: ids.admin2 }))).toEqual({ code: "FORBIDDEN" });
+    await patchUser(t, ids.admin2, suspension("operator"));
+    expect(await convexCode(act(t, "admin").query(api.admin.confirmSuspended, { userId: ids.admin2 }))).toEqual({ code: "FORBIDDEN" });
+    expect(logs.filter((l) => l.fn === "admin.users.confirmSuspended").map((l) => [l.code, l.reason])).toEqual([
+      ["FORBIDDEN", `target ${ids.admin2} is an admin`],
+      ["FORBIDDEN", `target ${ids.admin2} is an admin`],
+    ]);
+  });
+
+  // An anonymized row is no account (spec §6.8): admins can't flag, suspend, unsuspend or read it.
+  type AnonCase = { fn: string; action: string; call: (t: T, userId: Id<"users">) => Promise<unknown>; suspended: boolean };
+  const ANON: AnonCase[] = [
+    { fn: "setTrustedLender", action: "admin.users.setTrusted", call: (t, userId) => act(t, "admin").mutation(api.admin.setTrustedLender, { userId, trusted: true }), suspended: false },
+    { fn: "suspendUser", action: "admin.users.suspend", call: (t, userId) => suspend(t, "admin", userId), suspended: false },
+    { fn: "unsuspendUser", action: "admin.users.unsuspend", call: (t, userId) => unsuspend(t, "admin", userId), suspended: true },
+    { fn: "confirmSuspended", action: "admin.users.confirmSuspended", call: (t, userId) => act(t, "admin").query(api.admin.confirmSuspended, { userId }), suspended: true },
+  ];
+  it.each(ANON)("$fn on an anonymized user is CONFLICT and changes nothing", async ({ action, call, suspended }) => {
+    const { t, ids } = await setup();
+    // Otherwise a valid target: the only reason left to refuse is the anonymization.
+    if (suspended) await patchUser(t, ids.owner, suspension(ids.admin));
+    await t.mutation(op.anonymizeUser, { userId: ids.owner });
+    const before = { state: await state(t), audit: await auditRows(t) };
+    const logs = captureLogs();
+    const p = call(t, ids.owner);
+    if (action === "admin.users.confirmSuspended") {
+      expect(await convexCode(p)).toEqual({ code: "CONFLICT" });
+      expect(await auditRows(t)).toEqual(before.audit);
+    } else {
+      expect(await p).toEqual({ ok: false, code: "CONFLICT" });
+      expect((await auditRows(t)).slice(before.audit.length)).toEqual([denyRow(ids.admin, action)]);
+    }
+    expect(await state(t)).toEqual(before.state);
+    expect(logs.find((l) => l.fn === action)).toMatchObject({ code: "CONFLICT", reason: `user ${ids.owner} is anonymized` });
   });
 
   it("confirmSuspended follows the suspension; a missing user is NOT_FOUND", async () => {
@@ -1134,6 +1191,7 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
       trustedLender: false,
       anonymized: true,
       suspended: false,
+      suspendedByOperator: false,
     });
     expect(await rowsFor(t, "operator.users.anonymize")).toEqual([
       operatorRow("operator.users.anonymize", ids.owner, "role user -> user, trustedLender true -> false"),

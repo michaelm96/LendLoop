@@ -11,9 +11,11 @@ import { AppError } from "./lib/errors";
 import { adminMutation, adminQuery } from "./lib/functions";
 import { cleanReason } from "./lib/validation";
 
+// An anonymized row is no account until its owner signs in again (spec §6.8), so admins can't act on it.
 async function targetUser(db: DatabaseReader, userId: Id<"users">): Promise<Doc<"users">> {
   const u = await db.get(userId);
   if (u === null) throw new AppError("NOT_FOUND", `user ${userId} not found`);
+  if (u.anonymizedAt !== undefined) throw new AppError("CONFLICT", `user ${userId} is anonymized`);
   return u;
 }
 
@@ -97,6 +99,8 @@ export const unsuspendUser = adminMutation({
     const target = await targetUser(db, userId);
     assertNotAdmin(target);
     if (target.suspendedAt === undefined) throw new AppError("CONFLICT", `user ${userId} is not suspended`);
+    // Only the operator lifts its own suspensions, so an admin can't undo an operator's action.
+    if (target.suspendedBy === "operator") throw new AppError("FORBIDDEN", `user ${userId} was suspended by the operator`);
     return { audit: userAudit(userId), clerkUserId: target.clerkUserId };
   },
   run: async ({ db }, { userId }, { clerkUserId }) => {
@@ -111,6 +115,7 @@ export const confirmSuspended = adminQuery({
   args: { userId: v.id("users") },
   handler: async ({ db }, { userId }) => {
     const u = await targetUser(db, userId);
+    assertNotAdmin(u); // admins never ban admins (spec §4.8), so they never retry a ban on one either
     return { clerkUserId: u.clerkUserId, suspended: u.suspendedAt !== undefined };
   },
 });

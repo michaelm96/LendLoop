@@ -41,8 +41,9 @@ async function loanWith(t: T, fx: Fixtures, party: "lender" | "borrower", status
   );
 }
 const LOAN_NON_PARTY = "Non-parties, an admin included, get NOT_FOUND so the loan's existence is not revealed.";
-// A user outside the fixtures with a suspension in place: the target an admin may unsuspend.
-const suspendedOutsider = (t: T) =>
+// A user outside the fixtures with an admin-imposed suspension in place: the target an admin may unsuspend (an
+// operator-imposed one is FORBIDDEN to admins, see admin.test.ts).
+const suspendedOutsider = (t: T, by: Id<"users">) =>
   t.run((ctx) =>
     ctx.db.insert("users", {
       tokenIdentifier: "matrix|suspended",
@@ -52,7 +53,7 @@ const suspendedOutsider = (t: T) =>
       createdAt: 1,
       lastSeenAt: 1,
       suspendedAt: 1,
-      suspendedBy: "operator",
+      suspendedBy: by,
       suspensionReason: "matrix fixture",
     }),
   );
@@ -249,7 +250,7 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.listUsers",
     kind: "query",
-    rule: `${ADMIN_ONLY} All users, newest first; page size clamped to 1-50. Each row: display name ("deleted user" once anonymized), role, trustedLender, anonymized, suspended. Never email.`,
+    rule: `${ADMIN_ONLY} All users, newest first; page size clamped to 1-50. Each row: display name ("deleted user" once anonymized), role, trustedLender, anonymized, suspended, suspendedByOperator. Never email.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
@@ -259,7 +260,7 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.setTrustedLender",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} Sets or clears a user's trustedLender flag (missing user NOT_FOUND). The flag is a badge only and grants no permission.`,
+    rule: `${ADMIN_ONLY} Sets or clears a user's trustedLender flag (missing user NOT_FOUND, anonymized user CONFLICT). The flag is a badge only and grants no permission.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
@@ -269,7 +270,7 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.suspendUser",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND), must not be the caller and must have role user (FORBIDDEN: only the operator suspends an admin), and must not already be suspended (CONFLICT); reason 1-200 characters, cleaned (INVALID_INPUT). Sets suspendedAt, suspendedBy and suspensionReason, so the target is denied ACCOUNT_SUSPENDED on their next call. In the same transaction ${USER_CASCADE}; their listings are hidden by the owner filter, not removed; one loans.cascade_suspend audit row per closed loan. Returns clerkUserId (for the Clerk ban) and the counts.`,
+    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND) and not be anonymized (CONFLICT), must not be the caller and must have role user (FORBIDDEN: only the operator suspends an admin), and must not already be suspended (CONFLICT); reason 1-200 characters, cleaned (INVALID_INPUT). Sets suspendedAt, suspendedBy and suspensionReason, so the target is denied ACCOUNT_SUSPENDED on their next call. In the same transaction ${USER_CASCADE}; their listings are hidden by the owner filter, not removed; one loans.cascade_suspend audit row per closed loan. Returns clerkUserId (for the Clerk ban) and the counts.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
@@ -279,17 +280,17 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.unsuspendUser",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND), have role user (FORBIDDEN: an admin's suspension is lifted by the operator) and be suspended (CONFLICT). Clears the suspension: access and listings come back; loans closed by the suspension stay closed. Returns clerkUserId (for the Clerk unban).`,
+    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND), not be anonymized (CONFLICT), have role user (FORBIDDEN: an admin's suspension is lifted by the operator), be suspended (CONFLICT) and not have been suspended by the operator (FORBIDDEN: only the operator lifts its own suspensions). Clears the suspension: access and listings come back; loans closed by the suspension stay closed. Returns clerkUserId (for the Clerk unban).`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
     admin: "allow",
-    invoke: async (t, who) => caller(t, who).mutation(api.admin.unsuspendUser, { userId: await suspendedOutsider(t) }),
+    invoke: async (t, who, fx) => caller(t, who).mutation(api.admin.unsuspendUser, { userId: await suspendedOutsider(t, fx.users.admin) }),
   },
   {
     fn: "admin.confirmSuspended",
     kind: "query",
-    rule: `${ADMIN_ONLY} Returns the target's clerkUserId and whether Convex has them suspended (missing user NOT_FOUND), so a Clerk ban retry only bans a user who is still suspended.`,
+    rule: `${ADMIN_ONLY} Returns the target's clerkUserId and whether Convex has them suspended (missing user NOT_FOUND, anonymized user CONFLICT, admin target FORBIDDEN), so a Clerk ban retry only bans a user who is still suspended.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",

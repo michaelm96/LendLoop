@@ -114,10 +114,10 @@ function UserRow({ u }: { u: AdminUserDto }) {
           Trusted Lender: {u.displayName}
         </label>
       </td>
-      <td>{u.anonymized ? "Deleted" : u.suspended ? "Suspended" : "Active"}</td>
+      <td>{u.anonymized ? "Deleted" : u.suspendedByOperator ? "Suspended by operator" : u.suspended ? "Suspended" : "Active"}</td>
       <td className="space-y-2">
-        {/* Only the operator acts on admins (spec §4.8), so their rows get no suspension controls. */}
-        {u.role === "user" && !u.anonymized && u.suspended && (
+        {/* Only the operator acts on admins and lifts its own suspensions (spec §4.8), so those get no control. */}
+        {u.role === "user" && !u.anonymized && u.suspended && !u.suspendedByOperator && (
           <button type="button" disabled={pending} className={btn} onClick={() => suspension("unban", () => unsuspendUserAction(u.id), "User unsuspended.")}>
             Unsuspend{sr}
           </button>
