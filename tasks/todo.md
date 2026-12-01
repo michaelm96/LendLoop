@@ -6,7 +6,7 @@
 
 ## Layer 0: Infrastructure and feasibility spike
 Plan: `docs/superpowers/plans/2026-12-01-lendloop-layer0-1.md`, Tasks 1–2
-- [ ] Task 1: pinned docker-compose (self-hosted Convex, n8n with runners, Postgres, Mailpit), ports bound to localhost only
+- [x] Task 1: pinned docker-compose (self-hosted Convex, n8n with runners, Postgres, Mailpit), ports bound to localhost only
 - [ ] Task 2: spike probes P1–P16, then `docs/spike/layer0-results.md`, then the gate (PROCEED or STOP)
 
 ## Layer 1: Core app
