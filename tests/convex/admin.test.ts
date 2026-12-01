@@ -823,16 +823,27 @@ describe("operator: setRole (spec 4.9)", () => {
   });
 });
 
-// Both email-addressed operator commands: by_email is not unique, so ambiguity must fail loudly (ruling 5).
-const LOOKUPS = [
-  { fn: "setRole", call: (t: T, email: string) => t.mutation(op.setRole, { email, role: "admin" }) },
-  { fn: "suspendUser", call: (t: T, email: string) => t.mutation(op.suspendUser, { email, reason: "abuse" }) },
-] as const;
-describe.each(LOOKUPS)("operator $fn email lookup", ({ call }) => {
+// Every email-addressed operator command: by_email is not unique, so ambiguity must fail loudly (ruling 5).
+// prep puts each matching row in a state where the command could succeed (unsuspend needs a suspension), so the only
+// CONFLICT left in the ambiguity test is the ambiguity itself.
+type Lookup = { fn: string; prep: (t: T, ids: Id<"users">[]) => Promise<unknown>; call: (t: T, email: string) => Promise<unknown> };
+const noPrep = async () => null;
+const LOOKUPS: Lookup[] = [
+  { fn: "setRole", prep: noPrep, call: (t, email) => t.mutation(op.setRole, { email, role: "admin" }) },
+  { fn: "suspendUser", prep: noPrep, call: (t, email) => t.mutation(op.suspendUser, { email, reason: "abuse" }) },
+  {
+    fn: "unsuspendUser",
+    prep: (t, ids) => Promise.all(ids.map((id) => patchUser(t, id, suspension("operator")))),
+    call: (t, email) => t.mutation(op.unsuspendUser, { email }),
+  },
+];
+describe.each(LOOKUPS)("operator $fn email lookup", ({ prep, call }) => {
   const DUP = "dup@example.test";
   async function dups(t: T) {
     for (const s of ["user_dup1", "user_dup2"]) await t.withIdentity({ subject: s, name: s, email: DUP }).mutation(api.users.ensure, {});
-    return [await idBySubject(t, "user_dup1"), await idBySubject(t, "user_dup2")] as const;
+    const ids = [await idBySubject(t, "user_dup1"), await idBySubject(t, "user_dup2")] as const;
+    await prep(t, [...ids]);
+    return ids;
   }
 
   it("no match is NOT_FOUND (exact match only) and writes nothing", async () => {
@@ -909,6 +920,49 @@ describe("operator: suspendUser (spec 4.8)", () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+describe("operator: unsuspendUser (spec 4.8)", () => {
+  it("restores an operator-suspended admin: access and listings come back, closed loans stay closed", async () => {
+    const { t, ids } = await setup();
+    const toolId = await seedTool(t, ids.admin2, { name: "Admin saw" });
+    const loanId = await seedLoan(t, toolId, ids.other, "requested", 3, 5);
+    await t.mutation(op.suspendUser, { email: PEOPLE.admin2.email, reason: "compromised" });
+    const closed = { loan: await getLoan(t, loanId), outbox: await outbox(t) };
+    expect(closed.loan).toMatchObject({ status: "declined", version: 2 });
+    expect(await browseNames(t)).not.toContain("Admin saw");
+
+    expect(await t.mutation(op.unsuspendUser, { email: PEOPLE.admin2.email })).toEqual({ userId: ids.admin2, clerkUserId: PEOPLE.admin2.subject });
+    const u = await getUser(t, ids.admin2);
+    for (const k of ["suspendedAt", "suspendedBy", "suspensionReason"]) expect(u).not.toHaveProperty(k);
+    expect(u).toMatchObject({ role: "admin" });
+    expect(await rowsFor(t, "operator.users.unsuspend")).toEqual([operatorRow("operator.users.unsuspend", ids.admin2)]);
+    expect((await act(t, "admin2").query(api.admin.listLoans, PAGE)).page.map((r) => r.id)).toEqual([loanId]);
+    expect(await browseNames(t)).toContain("Admin saw");
+    expect(await getLoan(t, loanId)).toEqual(closed.loan);
+    expect(await outbox(t)).toEqual(closed.outbox);
+  });
+
+  it("also lifts a suspension an admin imposed on a plain user", async () => {
+    const { t, ids } = await setup();
+    await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.owner, reason: "spam" });
+    expect(await t.mutation(op.unsuspendUser, { email: PEOPLE.owner.email })).toEqual({ userId: ids.owner, clerkUserId: PEOPLE.owner.subject });
+    expect(await act(t, "owner").query(api.users.me, {})).toMatchObject({ role: "user" });
+  });
+
+  it("a user who is not suspended is CONFLICT, and so is a double unsuspend; nothing changes", async () => {
+    const { t, ids } = await setup();
+    const unsuspend = () => t.mutation(op.unsuspendUser, { email: PEOPLE.owner.email });
+    let before = { state: await state(t), audit: await auditRows(t) };
+    expect(await convexCode(unsuspend())).toEqual({ code: "CONFLICT" });
+    expect({ state: await state(t), audit: await auditRows(t) }).toEqual(before);
+    await patchUser(t, ids.owner, suspension(ids.admin));
+    expect(await unsuspend()).toEqual({ userId: ids.owner, clerkUserId: PEOPLE.owner.subject });
+    before = { state: await state(t), audit: await auditRows(t) };
+    expect(await convexCode(unsuspend())).toEqual({ code: "CONFLICT" });
+    expect({ state: await state(t), audit: await auditRows(t) }).toEqual(before);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
 describe("operator: anonymizeUser (spec 6.8)", () => {
   it("anonymizeUser wipes PII and shows deleted user", async () => {
     const { t, ids } = await setup();
@@ -918,7 +972,7 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     const u = await getUser(t, ids.owner);
     expect(u).not.toHaveProperty("email");
     expect(u).not.toHaveProperty("displayName");
-    expect(u).toMatchObject({ anonymizedAt: NOWISH, clerkUserId: PEOPLE.owner.subject, role: "user" });
+    expect(u).toMatchObject({ anonymizedAt: NOWISH, clerkUserId: PEOPLE.owner.subject, role: "user", trustedLender: false });
     expect((await act(t, "other").query(api.loans.incoming, PAGE)).page).toEqual([
       expect.objectContaining({ id: loanId, counterparty: { displayName: "deleted user", trustedLender: false } }),
     ]);
@@ -929,11 +983,13 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
       id: ids.owner,
       displayName: "deleted user",
       role: "user",
-      trustedLender: true,
+      trustedLender: false,
       anonymized: true,
       suspended: false,
     });
-    expect(await rowsFor(t, "operator.users.anonymize")).toEqual([operatorRow("operator.users.anonymize", ids.owner)]);
+    expect(await rowsFor(t, "operator.users.anonymize")).toEqual([
+      operatorRow("operator.users.anonymize", ids.owner, "role user -> user, trustedLender true -> false"),
+    ]);
     // The wiped email no longer resolves for the email-addressed commands.
     expect(await convexCode(t.mutation(op.setRole, { email: PEOPLE.owner.email, role: "admin" }))).toEqual({ code: "NOT_FOUND" });
   });
@@ -943,7 +999,7 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     const m = await mixedSeed(t, ids);
     expect(await t.mutation(op.anonymizeUser, { userId: ids.owner })).toEqual({ declined: 2, cancelled: 3, removedTools: 2 });
     const allow = await rowsFor(t, "operator.users.anonymize");
-    expect(allow).toEqual([operatorRow("operator.users.anonymize", ids.owner)]);
+    expect(allow).toEqual([operatorRow("operator.users.anonymize", ids.owner, "role user -> user, trustedLender false -> false")]);
     await expectUserCascade(t, ids, m, "anonymize", { actor: "operator" }, allow[0].requestId);
     for (const id of [m.tools.uDrill, m.tools.uSaw]) {
       const tool = await getTool(t, id);
@@ -959,6 +1015,23 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     expect(await browseNames(t)).toEqual(["B tent", "O ladder"]);
     // Loans in progress stay open and closable by their lender.
     expect(await act(t, "other").mutation(api.loans.markReturned, { loanId: m.loans.borProg })).toMatchObject({ ok: true });
+  });
+
+  it("anonymization drops privileges: a reactivated admin comes back as a plain, untrusted user (ASVS 8.2)", async () => {
+    const { t, ids } = await setup();
+    await patchUser(t, ids.admin2, { trustedLender: true });
+    expect(await act(t, "admin2").query(api.admin.listLoans, PAGE)).toMatchObject({ page: [] });
+    await t.mutation(op.anonymizeUser, { userId: ids.admin2 });
+    expect(await getUser(t, ids.admin2)).toMatchObject({ role: "user", trustedLender: false, anonymizedAt: NOWISH });
+    expect(await rowsFor(t, "operator.users.anonymize")).toEqual([
+      operatorRow("operator.users.anonymize", ids.admin2, "role admin -> user, trustedLender true -> false"),
+    ]);
+    expect(await act(t, "admin2").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    expect(await act(t, "admin2").query(api.users.me, {})).toMatchObject({ displayName: PEOPLE.admin2.name, role: "user", trustedLender: false });
+    expect(await convexCode(act(t, "admin2").query(api.admin.listLoans, PAGE))).toEqual({ code: "FORBIDDEN" });
+    const toolId = await seedTool(t, ids.owner);
+    expect(await act(t, "admin2").mutation(api.admin.removeListing, { toolId, reason: "spam" })).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await getTool(t, toolId)).not.toHaveProperty("removedAt");
   });
 
   it("anonymizing an already-anonymized user returns CONFLICT and changes nothing", async () => {

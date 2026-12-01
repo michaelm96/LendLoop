@@ -5,7 +5,7 @@
 import { v } from "convex/values";
 import type { DatabaseReader } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
-import { closeOpenActivity, suspendAccount } from "../lib/cascade";
+import { closeOpenActivity, suspendAccount, unsuspendAccount } from "../lib/cascade";
 import { AppError } from "../lib/errors";
 import { operatorMutation } from "../lib/functions";
 import { cleanReason } from "../lib/validation";
@@ -52,8 +52,24 @@ export const suspendUser = operatorMutation({
   },
 });
 
+// Lifts any suspension, an admin's included (admin.unsuspendUser refuses admins). The Clerk unban is a manual step.
+export const unsuspendUser = operatorMutation({
+  action: "operator.users.unsuspend",
+  args: { email: v.string() },
+  check: async ({ db }, { email }) => {
+    const target = await liveUserByEmail(db, email);
+    if (target.suspendedAt === undefined) throw new AppError("CONFLICT", `user ${target._id} is not suspended`);
+    return { audit: { targetType: "users", targetId: target._id }, target };
+  },
+  run: async ({ db }, _args, { target }) => {
+    await unsuspendAccount(db, target._id);
+    return { userId: target._id, clerkUserId: target.clerkUserId };
+  },
+});
+
 // Spec §6.8: close open activity, soft-remove listings, then wipe the personal fields. Loans and audit rows keep only
-// the id, so the user shows as "deleted user". Signing in again reactivates the row (users.ensure).
+// the id, so the user shows as "deleted user". Privileges drop too (least privilege, ASVS 8.2): signing in again
+// reactivates the row through users.ensure as a plain, untrusted user.
 export const anonymizeUser = operatorMutation({
   action: "operator.users.anonymize",
   args: { userId: v.id("users") },
@@ -61,11 +77,11 @@ export const anonymizeUser = operatorMutation({
     const u = await db.get(userId);
     if (u === null) throw new AppError("NOT_FOUND", `user ${userId} not found`);
     if (u.anonymizedAt !== undefined) throw new AppError("CONFLICT", `user ${userId} already anonymized`);
-    return { audit: { targetType: "users", targetId: userId } };
+    return { audit: { targetType: "users", targetId: userId, reason: `role ${u.role} -> user, trustedLender ${u.trustedLender} -> false` } };
   },
   run: async ({ db, now, today, requestId }, { userId }) => {
     const out = await closeOpenActivity(db, userId, { mode: "anonymize", now, today, requestId, actor: "operator" });
-    await db.patch(userId, { email: undefined, displayName: undefined, anonymizedAt: now });
+    await db.patch(userId, { email: undefined, displayName: undefined, anonymizedAt: now, role: "user", trustedLender: false });
     return out;
   },
 });

@@ -92,6 +92,12 @@ export async function closeOpenActivity(
   return { declined, cancelled, removedTools: live.length };
 }
 
+// Both unsuspend paths (admin and operator). Loans the suspension closed stay closed (spec §4.8); listings come back
+// through the owner filter.
+export async function unsuspendAccount(db: DatabaseWriter, userId: Id<"users">) {
+  await db.patch(userId, { suspendedAt: undefined, suspendedBy: undefined, suspensionReason: undefined });
+}
+
 // Both suspend paths (admin and operator). The caller's check has already refused admins (admin path only),
 // self-targets and a second suspension.
 export async function suspendAccount(db: DatabaseWriter, u: Doc<"users">, reason: string, c: Ctx) {

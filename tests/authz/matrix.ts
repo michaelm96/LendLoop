@@ -279,7 +279,7 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.unsuspendUser",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND), have role user (FORBIDDEN) and be suspended (CONFLICT). Clears the suspension: access and listings come back; loans closed by the suspension stay closed. Returns clerkUserId (for the Clerk unban).`,
+    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND), have role user (FORBIDDEN: an admin's suspension is lifted by the operator) and be suspended (CONFLICT). Clears the suspension: access and listings come back; loans closed by the suspension stay closed. Returns clerkUserId (for the Clerk unban).`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
@@ -312,7 +312,11 @@ export const OPERATOR_FUNCTIONS: OperatorFn[] = [
     rule: `Suspends the one non-anonymized user with exactly that email (NOT_FOUND or CONFLICT as for setRole), admins included. Already suspended CONFLICT; reason 1-200 characters, cleaned (INVALID_INPUT). In the same transaction ${USER_CASCADE}; their listings are hidden. One loans.cascade_suspend audit row per closed loan. Returns userId and clerkUserId; the Clerk ban is a manual step.`,
   },
   {
+    fn: "internal.admin.unsuspendUser",
+    rule: "Lifts the suspension of the one non-anonymized user with exactly that email (NOT_FOUND or CONFLICT as for setRole), admins included; not suspended CONFLICT. Access and listings come back; loans the suspension closed stay closed. Returns userId and clerkUserId; the Clerk unban is a manual step.",
+  },
+  {
     fn: "internal.admin.anonymizeUser",
-    rule: `Missing user NOT_FOUND, already anonymized CONFLICT. In one transaction ${USER_CASCADE}; their live listings are soft-removed with reason account_anonymized; then email and displayName are cleared and anonymizedAt is set. One audit row per closed loan (loans.cascade_anonymize) and per removed listing (tools.cascade_anonymize). The user's next call is NOT_PROVISIONED until users.ensure reactivates them.`,
+    rule: `Missing user NOT_FOUND, already anonymized CONFLICT. In one transaction ${USER_CASCADE}; their live listings are soft-removed with reason account_anonymized; then email and displayName are cleared, role is reset to user and trustedLender to false (least privilege: a reactivated row comes back unprivileged), and anonymizedAt is set; the allow row records the privilege change. One audit row per closed loan (loans.cascade_anonymize) and per removed listing (tools.cascade_anonymize). The user's next call is NOT_PROVISIONED until users.ensure reactivates them.`,
   },
 ];

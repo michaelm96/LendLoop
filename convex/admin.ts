@@ -4,7 +4,7 @@ import { paginationOptsValidator, type PaginationResult } from "convex/server";
 import { v } from "convex/values";
 import type { DatabaseReader } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
-import { closeToolLoans, suspendAccount } from "./lib/cascade";
+import { closeToolLoans, suspendAccount, unsuspendAccount } from "./lib/cascade";
 import { clampPage, vLoanStatus } from "./lib/domain";
 import { toAdminLoan, toAdminUser, type AdminLoanDto, type AdminUserDto } from "./lib/dto";
 import { AppError } from "./lib/errors";
@@ -17,7 +17,7 @@ async function targetUser(db: DatabaseReader, userId: Id<"users">): Promise<Doc<
   return u;
 }
 
-// Only the operator acts on an admin's suspension (spec §4.8), so admins can't lock each other out.
+// Only the operator suspends or unsuspends an admin (spec §4.8), so admins can't lock each other out.
 function assertNotAdmin(u: Doc<"users">): void {
   if (u.role !== "user") throw new AppError("FORBIDDEN", `target ${u._id} is an admin`);
 }
@@ -99,9 +99,8 @@ export const unsuspendUser = adminMutation({
     if (target.suspendedAt === undefined) throw new AppError("CONFLICT", `user ${userId} is not suspended`);
     return { audit: userAudit(userId), clerkUserId: target.clerkUserId };
   },
-  // Listings come back through the owner filter; loans the suspension closed stay closed (spec §4.8).
   run: async ({ db }, { userId }, { clerkUserId }) => {
-    await db.patch(userId, { suspendedAt: undefined, suspendedBy: undefined, suspensionReason: undefined });
+    await unsuspendAccount(db, userId);
     return { clerkUserId };
   },
 });
