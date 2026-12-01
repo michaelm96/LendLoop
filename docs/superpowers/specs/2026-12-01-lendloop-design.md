@@ -1,6 +1,6 @@
 # LendLoop — Design
 
-Date: 2026-12-01 · Status: draft, awaiting approval · Source spec: Fluence International take-home ("Build LendLoop"), https://remotive.com/remote-jobs/software-development/full-stack-developer-2091165
+Date: 2026-12-01 · Status: **approved by owner 2026-12-01** · Source spec: Fluence International take-home ("Build LendLoop"), https://remotive.com/remote-jobs/software-development/full-stack-developer-2091165
 
 ## 1. Intent
 
@@ -145,7 +145,7 @@ Every inbound edge validates its input and authenticates the caller.
 | `users` | `tokenIdentifier` (unique idx), `role: "user"\|"admin"`, `trustedLender: bool`, `displayName`, `email`, `createdAt`, `lastSeenAt`, `anonymizedAt?` | Upserted from the verified identity on the first authenticated mutation. `email` is PII and is only ever sent to n8n as a notification recipient, never returned to another user. Role lives **here**, not in Clerk metadata (ASVS 8.3.2: changes apply immediately). |
 | `tools` | `ownerId`, `name`, `category` (enum), `condition` (enum), `description`, `createdAt`, `updatedAt`, `removedAt?`, `removedBy?`, `removalReason?` | Indexes on owner and category. Length limits: name 1–80, description ≤ 500. Categories and conditions are fixed allow-lists. |
 | `loans` | `toolId`, `lenderId` (denormalized at request time), `borrowerId`, `startDate`, `endDate`, `status`, `decidedAt?`, `returnedAt?`, `version` | Indexes on tool+status, borrower, lender, status+endDate. `version` increments on every transition, which feeds the outbox idempotency key. |
-| `outbox` | `eventKey` (unique idx, `${loanId}:${version}`), `kind`, `payload` (minimal, §6.7), `status: pending\|delivered\|dead`, `attempts`, `nextAttemptAt`, `lastError?` | Written in the **same transaction** as the loan transition. Delivered by a scheduled internal action. |
+| `outbox` | `eventKey` (unique idx, `${loanId}:v${version}:${recipientId}`, or `${loanId}:escalation`), `kind`, `loanId`, `recipientId`, `status: pending\|delivered\|dead\|skipped`, `attempts`, `nextAttemptAt`, `lastError?` | Written in the **same transaction** as the loan transition. It stores **references only**. The minimal payload (§6.7) is built at delivery time, so no PII sits in the outbox, and anonymized or email-less recipients come out as `skipped`. Delivered by a scheduled internal action. (Refined during planning, 2026-12-01.) |
 | `reminders` | `loanId`, `forDate` (unique idx on the pair), `status: sent\|failed`, `executionId`, `recordedAt` | n8n write-back target, made idempotent by the unique pair. |
 | `automationEvents` | `loanId?`, `kind`, `source: convex\|n8n`, `detail` (non-PII), `at` | Feeds the "Reminder sent 2 days ago" display and the admin automation-health view. |
 | `auditEvents` | `at` (UTC), `requestId`, `actorId?`, `action`, `targetType`, `targetId?`, `decision: allow\|deny`, `reason?` | Append-only. No public or internal mutation can update or delete rows, except the retention job. |
@@ -239,7 +239,7 @@ It gets its own unit tests, including a tampered-signature case, an expired case
 
 ### 6.7 Data minimization (ASVS 14.x)
 
-- The public query returns `{name, category}` for available, non-removed tools, server-rendered by Next.js with a short cache. The browser never subscribes to raw tool documents on the public page.
+- The public query returns `{name, category}` for tools that are non-removed and **currently available**, which is how this design reads the posting's "available tools", server-rendered by Next.js with a short cache. The browser never subscribes to raw tool documents on the public page.
 - **Notification payload to n8n** carries only what's needed:
   - `eventId`
   - `kind`

@@ -1,0 +1,48 @@
+# LendLoop: roadmap
+
+**Spec:** `docs/superpowers/specs/2026-12-01-lendloop-design.md` (approved 2026-12-01)
+**Bar:** ASVS 5.0 Level 3 for everything our code controls. Every requirement is classified owned, inherited, gap or N/A. Never claim "L3 compliant".
+**Submit point:** end of Layer 3. Layer 4 is optional polish.
+
+## Layer 0: Infrastructure and feasibility spike
+Plan: `docs/superpowers/plans/2026-12-01-lendloop-layer0-1.md`, Tasks 1–2
+- [ ] Task 1: pinned docker-compose (self-hosted Convex, n8n with runners, Postgres, Mailpit), ports bound to localhost only
+- [ ] Task 2: spike probes P1–P16, then `docs/spike/layer0-results.md`, then the gate (PROCEED or STOP)
+
+## Layer 1: Core app
+Plan: same file, Tasks 3–11
+- [ ] Task 3: scaffold, Clerk and Convex wiring, baseline headers
+- [ ] Task 4: domain constants, UTC dates, input validation
+- [ ] Task 5: schema, audited check/run wrappers, `users.ensure`/`me`, authorization matrix harness
+- [ ] Task 6: tools (public list, browse, owner create/edit/delete)
+- [ ] Task 7: loan lifecycle and outbox enqueue
+- [ ] Task 8: admin functions, operator `setRole`, `anonymizeUser`
+- [ ] Task 9: UI
+- [ ] Task 10: E2E, API-level authorization checks, accessibility
+- [ ] Task 11: `npm run check`, README setup, close the layer
+
+## Layer 2: n8n automation (plan to be written after the spike)
+- [ ] Outbox delivery action with backoff (1 m, 5 m, 30 m, 2 h, 6 h), then `dead`, plus a cron sweeper for stuck rows
+- [ ] Signing protocol (raw body or envelope, per spike P11), separate keys per direction, key IDs, nonces, a ±300 s time window
+- [ ] HTTP routes: overdue loans, record reminder (idempotent per loan and date), automation errors
+- [ ] Workflows: request notification, daily overdue reminder (days 1–7) plus escalation, error workflow
+- [ ] Automation activity on each loan (bonus), admin automation-health view
+- [ ] Integration tests against compose; export workflows and scan them for secrets
+
+## Layer 3: Docs (submittable)
+- [ ] README: setup, env vars, architecture, security and data-minimization decisions
+- [ ] Production note
+- [ ] `docs/security/`: ASVS matrix (all 345 requirements), data classification, crypto inventory, logging inventory, secrets and rotation, sessions, risky components
+- [ ] Talking points for the application email's security/privacy note. The owner writes the email.
+
+## Layer 4: L3 hardening (plan to be written after Layer 3)
+- [ ] Admin step-up (Clerk reverification plus a signed single-use assertion), V9 abuse tests
+- [ ] Full nonce-based CSP with report URI, plus the full header set
+- [ ] Rate limits and human-timing limits (component or table-based, per spike P4)
+- [ ] Retention cron and inactive-user anonymization
+- [ ] Key rotation, admin session termination through the Clerk Backend API
+- [ ] Supply-chain CI (audit, osv-scanner, SBOM, gitleaks)
+- [ ] Optional: TLS between services inside compose (Caddy internal CA)
+
+## Review
+_(filled in at the end of each layer)_
