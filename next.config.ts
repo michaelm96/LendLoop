@@ -16,10 +16,13 @@ const nextConfig: NextConfig = {
           { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=()" },
         ],
       },
+      {
+        // Signed-in pages must never be cached (ASVS 14.3.2); proxy.ts sets it too.
+        source: "/(tools|listings|requests|incoming|admin)(.*)",
+        headers: [{ key: "Cache-Control", value: "no-store" }],
+      },
     ];
   },
-  cacheComponents: true,
-  partialPrefetching: true,
   turbopack: {
     rules: {
       "*.css": {
