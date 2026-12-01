@@ -4,3 +4,19 @@ node_modules/
 .next/
 playwright-report/
 test-results/
+
+# next.js
+/.next/
+/out/
+/build
+/coverage
+.DS_Store
+*.pem
+npm-debug.log*
+*.tsbuildinfo
+next-env.d.ts
+
+# tests
+
+# keep the example env template
+!.env.local.example

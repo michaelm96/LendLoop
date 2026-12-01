@@ -1,0 +1,22 @@
+import type { Metadata } from "next";
+import { ClerkProvider } from "@clerk/nextjs";
+import type { ReactNode } from "react";
+import ConvexClientProvider from "./ConvexClientProvider";
+import "./globals.css";
+
+export const metadata: Metadata = { title: "LendLoop", description: "Neighbourhood tool lending" };
+
+export default function RootLayout({ children }: { children: ReactNode }) {
+  return (
+    <ClerkProvider
+      // Session tasks: send a pending `setup-mfa` session to the MFA setup UI. https://clerk.com/docs/guides/configure/session-tasks
+      taskUrls={{ "setup-mfa": "/session-tasks/setup-mfa" }}
+    >
+      <html lang="en">
+        <body>
+          <ConvexClientProvider>{children}</ConvexClientProvider>
+        </body>
+      </html>
+    </ClerkProvider>
+  );
+}
