@@ -30,7 +30,8 @@
 - **Dates** are `YYYY-MM-DD` strings in UTC. "Today" is always `todayUtc(Date.now())` on the server.
 - **Business limits:** loans last at most **30 days**, counting both the start and end date. A loan can start at most **90 days** after today. Tool name is **1–80** characters, description **1–500**, admin removal reason **1–200**, display name at most **60**.
 - **Categories** (fixed list): `power_tools`, `hand_tools`, `garden`, `kitchen`, `camping`, `cleaning`, `other`. **Conditions:** `new`, `good`, `fair`, `worn`.
-- **Error codes:** `UNAUTHENTICATED`, `NOT_PROVISIONED`, `FORBIDDEN`, `NOT_FOUND`, `INVALID_INPUT`, `CONFLICT`, `RATE_LIMITED`.
+- **Error codes:** `UNAUTHENTICATED`, `NOT_PROVISIONED`, `ACCOUNT_SUSPENDED`, `FORBIDDEN`, `NOT_FOUND`, `INVALID_INPUT`, `CONFLICT`, `RATE_LIMITED`.
+- **Suspension** (spec §4.8, added 2026-12-02): a suspended caller is denied by `getCaller` with `ACCOUNT_SUSPENDED`, and their tools are hidden from every listing.
   - Acting on an object the caller may not see returns **`NOT_FOUND`**, which hides whether the object exists.
   - A non-admin calling an admin function gets **`FORBIDDEN`**.
   - Callers only ever see the code. The detailed reason goes to the audit row or the log line.
@@ -220,7 +221,7 @@ export const vLoanStatus /* v.union of v.literal per status */;
 export const LIMITS = { nameMax: 80, descriptionMax: 500, reasonMax: 200, displayNameMax: 60, loanMaxDays: 30, bookAheadMaxDays: 90, pageMax: 50 } as const;
 export const vCategory /* v.union of v.literal per category */; export const vCondition;
 // errors.ts
-export type ErrorCode = "UNAUTHENTICATED"|"NOT_PROVISIONED"|"FORBIDDEN"|"NOT_FOUND"|"INVALID_INPUT"|"CONFLICT"|"RATE_LIMITED";
+export type ErrorCode = "UNAUTHENTICATED"|"NOT_PROVISIONED"|"ACCOUNT_SUSPENDED"|"FORBIDDEN"|"NOT_FOUND"|"INVALID_INPUT"|"CONFLICT"|"RATE_LIMITED";
 export class AppError extends Error { constructor(public code: ErrorCode, public reason: string) }
 export type Result<T> = { ok: true; data: T } | { ok: false; code: ErrorCode };
 // dates.ts  (IsoDate = string "YYYY-MM-DD")
@@ -278,7 +279,8 @@ export function validateLoanDates(start: string, end: string, today: string): vo
 - Produces:
 ```ts
 // schema.ts: tables and indexes exactly as spec §6.2, with these refinements:
-// users: +index by_token ["tokenIdentifier"], by_email ["email"]; email optional; anonymizedAt optional
+// users: +clerkUserId (= identity.subject); index by_token ["tokenIdentifier"], by_email ["email"], by_clerk_id ["clerkUserId"];
+//        email optional; anonymizedAt, suspendedAt, suspendedBy (Id<"users"> | "operator"), suspensionReason optional
 // tools: index by_owner ["ownerId"], by_category ["category"], by_removed ["removedAt"]
 // loans: status vLoanStatus (Task 4);
 //        indexes by_tool_status ["toolId","status"], by_borrower ["borrowerId"], by_lender ["lenderId"], by_status_end ["status","endDate"]
@@ -295,7 +297,7 @@ export function log(level: "info"|"warn"|"error", event: string, fields: Record<
 // audit.ts
 export async function writeAudit(db: DatabaseWriter, e: Omit<Doc<"auditEvents">,"_id"|"_creationTime"|"at">): Promise<void>;
 // authz.ts
-export async function getCaller(ctx: { auth: Auth; db: DatabaseReader }): Promise<Doc<"users">>; // UNAUTHENTICATED | NOT_PROVISIONED
+export async function getCaller(ctx: { auth: Auth; db: DatabaseReader }): Promise<Doc<"users">>; // UNAUTHENTICATED | NOT_PROVISIONED | ACCOUNT_SUSPENDED (suspendedAt set)
 export function assertAdmin(u: Doc<"users">): void;                                  // FORBIDDEN
 export function assertToolOwner(u: Doc<"users">, t: Doc<"tools"> | null): asserts t is Doc<"tools">;   // NOT_FOUND (also if removed)
 export function assertLoanParty(u: Doc<"users">, l: Doc<"loans"> | null): asserts l is Doc<"loans">;  // NOT_FOUND
@@ -314,7 +316,7 @@ export function adminMutation<…same…>(…);          // also runs assertAdmi
 export function identityMutation<A, R>(def: { action: string; args: A;
   handler: (ctx: { db: DatabaseWriter; identity: UserIdentity; now: number }, args) => Promise<R> }); // identity required (else throws ConvexError UNAUTHENTICATED), users row not required; only users.ensure uses it
 // users.ts
-export const ensure: identityMutation  // args {}: upsert by tokenIdentifier; displayName = cleaned identity.name || "Neighbor"; email = identity.email (optional); lastSeenAt; never sets role/trustedLender from identity; audit "user.first_seen" on insert
+export const ensure: identityMutation  // args {}: upsert by tokenIdentifier; clerkUserId = identity.subject; displayName = cleaned identity.name || "Neighbor"; email = identity.email (optional); lastSeenAt; never sets role/trustedLender/suspension fields from identity; audit "user.first_seen" on insert
 export const me: userQuery             // → { displayName, role, trustedLender, todayUtc }
 ```
 - **Wrapper semantics** (they're the security core, so they're spelled out here):
@@ -341,6 +343,9 @@ export const me: userQuery             // → { displayName, role, trustedLender
     - `ensure ignores role in identity claims`: a custom claim `role:"admin"` still gives `role:"user"`
     - `ensure tolerates missing name and email`: displayName is `"Neighbor"`, email is `undefined`
     - `me returns todayUtc`: with `vi.setSystemTime(Date.UTC(2026,11,10,23,30))` it's `"2026-12-10"`
+    - `ensure stores clerkUserId from identity.subject`
+    - `suspended user me throws ACCOUNT_SUSPENDED`: seed `suspendedAt` with `t.run`
+    - `ensure does not clear suspension`: `suspendedAt` is unchanged after `ensure`
   - `no-raw-exports.test.ts`: read every `convex/**/*.ts` except `_generated/**` and `lib/functions.ts`, and assert that none matches `/import\s*{[^}]*\b(query|mutation|action)\b[^}]*}\s*from\s*["'][./]*_generated\/server["']/`.
   - `log` encoder: `encodeLogValue("a\nb\u0000")` is `"a\\u000ab\\u0000"`.
 - [ ] **Step 3: Run them and confirm they fail.** Run `npx vitest run tests/convex`. Expected: FAIL.
@@ -400,6 +405,7 @@ Decision (the owner can correct it): the public list shows only tools **currentl
   - `remove with approved loan returns CONFLICT`: seed the loan with `t.run`.
   - `remove by owner soft-deletes`: `removedAt` is set, and the tool disappears from `browse` and `mine`.
   - `create with bidi name returns INVALID_INPUT`.
+  - `tools of suspended owner are hidden from listPublic, browse and mine`. They appear again once `suspendedAt` is cleared.
   - Add the matrix rows for `tools.listPublic` (allow for all), `browse`/`mine`/`create` (anonymous is `deny:UNAUTHENTICATED`) and `update`/`remove` (owner allow, other `deny:NOT_FOUND`, admin `deny:NOT_FOUND`, because admins remove listings only through the admin function).
 - [ ] **Step 2: Run them and confirm they fail.** Run `npx vitest run tests/convex/tools.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement `availability.ts`, the DTOs and `tools.ts`.** In `remove.check`, use the `by_tool_status` index for `"requested"` and `"approved"`; any hit means `CONFLICT`. Turn Task 5's `it.todo` deny test into a real test.
@@ -462,6 +468,8 @@ export const incoming: userQuery           // { paginationOpts } → PaginationR
   - `request on own tool returns FORBIDDEN`
   - `duplicate overlapping request by same borrower returns CONFLICT` (Review Focus 3)
   - `request with start 2026-12-09 returns INVALID_INPUT`
+  - `request on a suspended owner's tool returns NOT_FOUND`
+  - `suspended lender approve returns ACCOUNT_SUSPENDED with deny audit`
   - `approve auto-declines overlapping requests and notifies`. Two borrowers request overlapping dates. After the first is approved, the second is `declined`, and the outbox holds exactly 1 `request_approved` and 1 `request_auto_declined`, both with unique eventKeys.
   - `approve on non-requested loan returns CONFLICT` (Review Focus 2)
   - `approve blocked by overdue unreturned loan`. A seeded approved loan with end date `2026-12-08` makes approving a 12-20..12-22 request return `CONFLICT`. After `markNotReturned` on the old loan, the approval succeeds.
@@ -484,7 +492,7 @@ export const incoming: userQuery           // { paginationOpts } → PaginationR
 ### Task 8: Admin functions (F-09, without step-up) and operator commands, including anonymization
 
 **Files:**
-- Create: `convex/admin.ts`, `convex/internal/admin.ts`
+- Create: `convex/admin.ts`, `convex/internal/admin.ts`, `convex/lib/cascade.ts`
 - Modify: `tests/authz/matrix.ts`, `tests/convex/setup.ts` (switch `seedUsers` to the real `setRole`)
 - Test: `tests/convex/admin.test.ts`
 
@@ -497,10 +505,19 @@ export const removeListing: adminMutation    // "admin.tools.remove" { toolId, r
 export const listLoans: adminQuery           // "admin.loans.list" { status?: LoanStatus; paginationOpts } → PaginationResult<AdminLoanDto>
 export const listUsers: adminQuery           // "admin.users.list" { paginationOpts } → PaginationResult<{ id; displayName; role; trustedLender; anonymized: boolean }>
 export const setTrustedLender: adminMutation // "admin.users.setTrusted" { userId, trusted: boolean } → Result<null>
+export const suspendUser: adminMutation      // "admin.users.suspend" { userId, reason } → Result<{ clerkUserId: string; declined: number; cancelled: number }>
+                                             //   target must have role "user" and not be the caller (FORBIDDEN); already suspended → CONFLICT
+export const unsuspendUser: adminMutation    // "admin.users.unsuspend" { userId } → Result<{ clerkUserId: string }>; not suspended → CONFLICT; target admin → FORBIDDEN
+export const confirmSuspended: adminQuery    // "admin.users.confirmSuspended" { userId } → { clerkUserId: string; suspended: boolean } (used before a Clerk ban retry)
+// lib/cascade.ts — shared by anonymizeUser and suspendUser (spec §4.8)
+export async function closeOpenActivity(db: DatabaseWriter, userId: Id<"users">, o: { mode: "suspend" | "anonymize"; now: number; today: string }): Promise<{ declined: number; cancelled: number; removedTools: number }>;
+//   suspend: hides listings via owner filter (removedTools = 0); anonymize: soft-removes listings with reason "account_anonymized"
 // AdminLoanDto = { id; toolName; lenderDisplayName; borrowerDisplayName; startDate; endDate; status; phase }  — no emails
 // internal/admin.ts (operator CLI: npx convex run internal/admin:<fn> '<json>')
 export const setRole: internalMutation       // { email, role: "user"|"admin" } → { userId }; audit actor "operator"
 export const anonymizeUser: internalMutation // { userId } → { declined; cancelled; removedTools }; audit actor "operator"
+export const suspendUser: internalMutation   // { email, reason } → { userId; clerkUserId }; operator only, may target admins; audit actor "operator"
+//   The Clerk ban for operator suspensions is a README step (dashboard, or `curl -X POST https://api.clerk.com/v1/users/<id>/ban`), not code
 ```
 - **removeListing cascade.** It runs in one transaction:
   - `requested` loans on the tool become `declined`, and each borrower gets `request_auto_declined`.
@@ -524,6 +541,20 @@ export const anonymizeUser: internalMutation // { userId } → { declined; cance
   - `setTrustedLender shows badge in browse`
   - `anonymizeUser wipes PII and shows deleted user`: after it runs, `email` and `displayName` are undefined, and `LoanDto.counterparty.displayName` is `"deleted user"` for the counterparty.
   - `anonymizeUser cascades open loans and listings`
+  - Suspension (spec §4.8):
+    - `suspendUser on self returns FORBIDDEN`
+    - `suspendUser on an admin returns FORBIDDEN`
+    - `suspendUser with empty or 201-char reason returns INVALID_INPUT`
+    - `suspendUser twice returns CONFLICT`
+    - `unsuspendUser on a non-suspended user returns CONFLICT`
+    - `suspendUser cascade`: the same seed as the removeListing cascade, with the user as borrower in one loan and lender in another. Assert the declined and cancelled counts, the outbox kinds, and that the in-progress loan is untouched.
+    - `suspended user is refused on their very next call`: `tools.create` returns `{ok:false, code:"ACCOUNT_SUSPENDED"}` and writes a deny audit row (ASVS 8.3.2)
+    - `unsuspendUser restores access and listings`: cancelled loans stay cancelled
+    - `suspend then the suspended lender's approve`: the approve returns `ACCOUNT_SUSPENDED`
+    - `the lender's approve, then suspend of the borrower`: the approved loan, which is in the future, is cancelled by the suspend cascade
+    - `listUsers shows suspended`
+    - `internal suspendUser can target an admin`
+  - Matrix rows for `suspendUser`, `unsuspendUser` and `confirmSuspended`: anonymous `deny:UNAUTHENTICATED`, owner and other `deny:FORBIDDEN`, admin `allow`.
   - Add matrix rows for all `admin.ts` functions: anonymous `deny:UNAUTHENTICATED`, owner and other `deny:FORBIDDEN`, admin `allow`.
 - [ ] **Step 2: Run them and confirm they fail.** Run `npx vitest run tests/convex/admin.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement `admin.ts` and `internal/admin.ts`, and switch `setup.ts` to the real `setRole`.**
@@ -536,7 +567,7 @@ export const anonymizeUser: internalMutation // { userId } → { declined; cance
 
 **Files:**
 - Create:
-  - pages and layouts: `app/page.tsx` (public), `app/(signed-in)/layout.tsx`, `app/(signed-in)/tools/page.tsx`, `app/(signed-in)/listings/page.tsx`, `app/(signed-in)/requests/page.tsx`, `app/(signed-in)/incoming/page.tsx`, `app/(signed-in)/admin/page.tsx`
+  - pages and layouts: `app/page.tsx` (public), `app/(signed-in)/layout.tsx`, `app/(signed-in)/tools/page.tsx`, `app/(signed-in)/listings/page.tsx`, `app/(signed-in)/requests/page.tsx`, `app/(signed-in)/incoming/page.tsx`, `app/(signed-in)/admin/page.tsx`, `app/(signed-in)/admin/actions.ts`
   - error handling: `app/error.tsx`, `app/global-error.tsx`, `lib/errorMessages.ts`
   - components: `components/ToolForm.tsx`, `components/RequestForm.tsx`, `components/ToolCard.tsx`, `components/LoanRow.tsx`, `components/EnsureUser.tsx`, `components/ResultMessage.tsx`
 
@@ -545,6 +576,7 @@ export const anonymizeUser: internalMutation // { userId } → { declined; cance
 - Produces: `errorMessage(code: ErrorCode): string`, with exactly these messages:
   - UNAUTHENTICATED: "Please sign in again."
   - NOT_PROVISIONED: "Setting up your account — try again in a moment."
+  - ACCOUNT_SUSPENDED: "Your account is suspended. Contact the LendLoop admin."
   - FORBIDDEN: "You can't do that."
   - NOT_FOUND: "That item isn't available."
   - INVALID_INPUT: "Please check the highlighted fields."
@@ -568,6 +600,14 @@ export const anonymizeUser: internalMutation // { userId } → { declined; cance
   - **My requests:** cancel where the rules allow it.
   - **Incoming:** approve, decline, mark returned, and mark not returned on overdue loans.
   - **Admin:** a loans table with a status filter, a users table with a trusted toggle, and remove listing with a reason field.
+    - The users table also gets Suspend (with a reason field) and Unsuspend.
+    - These call server actions in `app/(signed-in)/admin/actions.ts`:
+      - `suspendUserAction(userId, reason)` calls `fetchMutation(api.admin.suspendUser, …, { token })` using the caller's own Clerk token. **Only if** it returns `ok:true` does it call `(await clerkClient()).users.banUser(data.clerkUserId)`.
+      - `unsuspendUserAction(userId)` follows the same order with `unbanUser`.
+      - `retryClerkBanAction(userId)` first calls `fetchQuery(api.admin.confirmSuspended, …)` and bans only if `suspended` is true.
+    - Each action returns `{ ok, code?, clerk: "done"|"failed"|"skipped" }`.
+    - When Clerk fails: log `clerk.ban.failed` and show "User is locked out of LendLoop, but the sign-in ban failed — Retry".
+  - **Suspended account:** any `ACCOUNT_SUSPENDED` result replaces the signed-in content with the suspended message and a sign-out button.
   - Every mutation result goes through `ResultMessage`, which announces `errorMessage(code)` in an `aria-live="polite"` region.
   - Every input has a `<label>`. Every action button is disabled while its request is pending, which is the double-submit guard for Review Focus 3.
 - [ ] **Step 4: Error boundaries.** `error.tsx` and `global-error.tsx` show the generic message and a "Try again" button, and never render `error.message` (ASVS 16.5.1, 16.5.4).
@@ -603,6 +643,12 @@ export const anonymizeUser: internalMutation // { userId } → { declined; cance
     - Fire `loans.approve` for all 5 at once with `Promise.all` through `ConvexHttpClient` as the lender, against the compose backend.
     - Assert exactly 1 result is `ok:true` and 4 are `{ok:false, code:"CONFLICT"}`.
     - This is the evidence that ASVS 15.4.2 and 2.3.4 are owned.
+  - `suspension locks the user out`:
+    - The admin suspends `e2e-borrower-1`, then the borrower's next `ConvexHttpClient` call returns `ACCOUNT_SUSPENDED`.
+    - If spike P17 passed, a fresh sign-in as that borrower fails, and after unsuspend it succeeds.
+  - `non-admin cannot use the suspend server action`:
+    - Invoke `suspendUserAction` as the borrower. The result is `{ok:false, code:"FORBIDDEN"}`.
+    - Assert, through Clerk's Backend API, that the target is **not** banned.
   - `no serious accessibility violations`: `AxeBuilder` on `/`, `/tools` and `/incoming` finds zero `serious` or `critical` violations.
 - [ ] **Step 2: Run them.** Run `npx playwright test`. Expected: all pass, including `headers.spec.ts`.
 - [ ] **Step 3: Commit.** `git add tests/e2e playwright.config.ts package*.json && git commit -m "test: end-to-end flows, API-level authz checks, a11y"`.

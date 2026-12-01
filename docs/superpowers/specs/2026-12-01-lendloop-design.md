@@ -96,7 +96,23 @@ Ambiguities resolved here (**owner's calls unless marked "builder's call"**; the
    - On an admin-removal cancel, both parties.
    - On returned or not returned, nobody.
    - **Overdue:** the borrower gets a reminder once a day for 7 days after `endDate`. Then the reminders stop, and the lender gets **one** escalation email saying they can close the loan as not returned (owner-approved 2026-12-01).
-7. **Admins.** There is no UI to grant roles. Admin is granted or revoked only through an internal Convex function run by the operator (`npx convex run internal/admin:setRole`), and every change is audited. The README documents how to create the first admin.
+8. **Account suspension (owner-approved 2026-12-02).**
+   - **Who can suspend.** Admins can suspend users whose role is `user`. Only the operator can suspend an admin, through `internal/admin:suspendUser`. Nobody can suspend themselves. A reason of 1–200 characters is required, and every suspension is audited.
+   - **Enforcement, in two layers:**
+     - (a) A Convex flag checked in `getCaller` on every call. It's immediate and authoritative (ASVS 8.3.2).
+     - (b) A Clerk ban: `(await clerkClient()).users.banUser(clerkUserId)`. Per Clerk's docs, "all their sessions are revoked and they are not allowed to sign in again" (7.4.2, 7.4.5).
+   - **Why the Convex flag is authoritative:** Clerk session tokens already issued stay valid for up to 60 s after a ban. The flag closes that window.
+   - **Order:** Convex first, then Clerk. If the Clerk call fails, the user is still locked out; the failure is logged and shown to the admin with a retry button.
+   - **What happens to their activity.** This reuses the anonymize cleanup:
+     - their own `requested` loans are cancelled, and lenders are notified
+     - `requested` loans on their tools are declined, and borrowers are notified
+     - future approved loans where they're either party are cancelled, and the counterparty is notified
+     - in-progress loans stay open
+     - their listings are **hidden** (filtered on owner status), not removed
+   - **Unsuspending** restores access and listings. Cancelled loans stay cancelled.
+   - **No email or domain blacklist.** It's trivially bypassed with a new email. Clerk's sign-up blocklist is paid in production.
+   - **Still unverified:** whether ban is free on a dev instance. Spike probe P17 checks it. If it isn't, enforcement is the Convex flag alone, and blocking sign-in is listed as a gap.
+9. **Admins.** There is no UI to grant roles. Admin is granted or revoked only through an internal Convex function run by the operator (`npx convex run internal/admin:setRole`), and every change is audited. The README documents how to create the first admin.
 
 ## 5. Approaches considered (topology)
 
@@ -142,7 +158,7 @@ Every inbound edge validates its input and authenticates the caller.
 
 | Table | Key fields | Notes |
 |---|---|---|
-| `users` | `tokenIdentifier` (unique idx), `role: "user"\|"admin"`, `trustedLender: bool`, `displayName`, `email`, `createdAt`, `lastSeenAt`, `anonymizedAt?` | Upserted from the verified identity on the first authenticated mutation. `email` is PII and is only ever sent to n8n as a notification recipient, never returned to another user. Role lives **here**, not in Clerk metadata (ASVS 8.3.2: changes apply immediately). |
+| `users` | `tokenIdentifier` (unique idx), `clerkUserId` (= identity `subject`, idx), `role: "user"\|"admin"`, `trustedLender: bool`, `displayName`, `email`, `createdAt`, `lastSeenAt`, `anonymizedAt?`, `suspendedAt?`, `suspendedBy?`, `suspensionReason?` | Upserted from the verified identity on the first authenticated mutation. `email` is PII and is only ever sent to n8n as a notification recipient, never returned to another user. Role lives **here**, not in Clerk metadata (ASVS 8.3.2: changes apply immediately). |
 | `tools` | `ownerId`, `name`, `category` (enum), `condition` (enum), `description`, `createdAt`, `updatedAt`, `removedAt?`, `removedBy?`, `removalReason?` | Indexes on owner and category. Length limits: name 1–80, description ≤ 500. Categories and conditions are fixed allow-lists. |
 | `loans` | `toolId`, `lenderId` (denormalized at request time), `borrowerId`, `startDate`, `endDate`, `status`, `decidedAt?`, `returnedAt?`, `version` | Indexes on tool+status, borrower, lender, status+endDate. `version` increments on every transition, which feeds the outbox idempotency key. |
 | `outbox` | `eventKey` (unique idx, `${loanId}:v${version}:${recipientId}`, or `${loanId}:escalation`), `kind`, `loanId`, `recipientId`, `status: pending\|delivered\|dead\|skipped`, `attempts`, `nextAttemptAt`, `lastError?` | Written in the **same transaction** as the loan transition. It stores **references only**. The minimal payload (§6.7) is built at delivery time, so no PII sits in the outbox, and anonymized or email-less recipients come out as `skipped`. Delivered by a scheduled internal action. (Refined during planning, 2026-12-01.) |
@@ -166,6 +182,7 @@ Convex has no unique constraints. "Unique idx" means: look the value up by index
   - Mutations write an `auditEvents` row for both allow and deny.
   - Queries can't write in Convex, so their decisions go out as structured JSON log lines (`{requestId, actor, fn, decision}`).
   - Both destinations are documented in the logging inventory.
+- **Suspension check.** `getCaller` throws `ACCOUNT_SUSPENDED` once the `users` row has loaded and `suspendedAt` is set, so every wrapped function denies a suspended caller on their next call. `users.ensure` never reads or writes the suspension fields. Tools whose owner is suspended are excluded from every tool listing.
 - **Service subject (8.3.3).** n8n is a service, not a user. Its endpoints are narrow, purpose-built operations ("list overdue loans", "record reminder for loan X on date D", "record automation error"). They never let a caller act on behalf of an arbitrary user, and they never expose a generic mutation proxy.
 - **Adaptive or contextual controls (8.1.3, 8.1.4, 8.2.4).** Documented as a **gap**: the stack has no device posture or location signal. Clerk's bot protection is listed as inherited.
 
@@ -186,7 +203,7 @@ Convex strips `fva`, so step-up is enforced like this:
    - `exp` is in the future
    - `jti` is unused, which is then recorded in `usedNonces`
 
-Step-up applies to state-changing admin actions: remove a listing, and set or unset Trusted Lender. "View all loans" is a read and doesn't need it, but it's still admin-only and its access is logged.
+Step-up applies to state-changing admin actions: remove a listing, set or unset Trusted Lender, and suspend or unsuspend a user. "View all loans" is a read and doesn't need it, but it's still admin-only and its access is logged.
 
 **Risk:** this is custom token plumbing, so it must satisfy V9 (self-contained tokens):
 - an algorithm allow-list
@@ -330,6 +347,7 @@ The full matrix of all 345 ASVS 5.0 requirements, each marked owned, inherited, 
 | F-12 Automation activity on loan (bonus) | 14.2.6, 8.2.2 |
 | F-13 Automation error visibility | 16.3.4, 16.5.2, 16.2.1 |
 | F-14 Retention and user anonymization | 14.2.7, 14.2.4, 16.4.2, 16.3.3 |
+| F-15 Account suspension | 8.3.2, 7.4.2, 7.4.5 (moves from gap to owned through the Clerk ban), 2.3.3, 15.4.2, 16.3.2 |
 
 **Known gaps** (these go in the matrix and the production note, never get hidden):
 - 13.3.3 (crypto in an isolated security module)
@@ -377,7 +395,7 @@ Convex's sync WebSocket (V4.4) is a **gap locally**, because self-hosted Convex 
 - the retention cron and inactive-user anonymization go to Layer 2
 - the full nonce-based CSP and header set go to Layer 3
 
-Admin session termination (7.4.5) and internal TLS (12.3.1) are listed as gaps at submission.
+Internal TLS (12.3.1) is listed as a gap at submission. Admin session termination (7.4.5) is covered by suspension, through the Clerk ban (owner decision 2026-12-02).
 
 ## 10. Left to the builder
 

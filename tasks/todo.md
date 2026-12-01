@@ -42,7 +42,7 @@ Plan: same file, Tasks 3–11
 - [ ] Admin step-up (Clerk reverification plus a signed single-use assertion), V9 abuse tests
 - [ ] Content Security Policy violation reporting (3.4.7)
 - [ ] Key rotation
-- [ ] Admin session termination through the Clerk Backend API (7.4.5). The matrix lists it as a gap at submission.
+- [x] ~~Admin session termination (7.4.5)~~ Covered in Layer 1 by account suspension through the Clerk ban (owner decision 2026-12-02).
 - [ ] Supply-chain CI (audit, osv-scanner, SBOM, gitleaks)
 - [ ] Optional: TLS between services inside compose (Caddy internal CA)
 
