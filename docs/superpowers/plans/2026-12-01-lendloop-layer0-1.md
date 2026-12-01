@@ -145,6 +145,10 @@ Each probe is one step: build the smallest thing that answers the question, run 
 - [ ] **P16 Schedule catch-up.** A newly added Schedule Trigger on 3.4.1 offers "Run the Most Recent Missed Execution". Pass: the option exists. Record a screenshot.
 - [ ] **Gate: write `docs/spike/layer0-results.md` and apply spec §5.**
   - A failure in P1, P2, P3 or P5 means `STOP: recommend topology B`, and you message the owner before any further task.
+  - A P10 failure (self-hosted Convex can't reach n8n on the compose network) means `STOP`. Record the error verbatim and bring options to the owner, because topology A depends on it.
+  - A P12 or P14 failure means `STOP`. Both are required by the posting, so bring options to the owner.
+  - A P13 failure means using the design's fallback: Convex records the processed `eventId` and n8n checks it before sending. Record it for the Layer 2 plan.
+  - Any secret found in P15 means `STOP`.
   - A P4 failure means a table-based limiter, recorded for the Layer 4 plan.
   - A P11 failure means the envelope protocol, recorded for the Layer 2 plan.
   - A P6 failure means 7.5.3 is listed as a gap.
@@ -308,6 +312,7 @@ export const me: userQuery             // → { displayName, role, trustedLender
 - **Wrapper semantics** (they're the security core, so they're spelled out here):
   - A **mutation** first runs `getCaller` (and, for `adminMutation`, `assertAdmin`), then `check` with a reader-only db.
   - If either throws an `AppError`, it writes `writeAudit({decision:"deny", reason: err.reason, …})`, calls `log("warn","authz.deny",…)` and **returns** `{ok:false, code}`. Nothing else was written, because `check` couldn't write.
+  - **Exception:** an `UNAUTHENTICATED` deny (no identity at all) is logged with `log(...)` only and writes **no** audit row. Otherwise anonymous callers could grow the audit table without limit before rate limiting exists. Logging the decision still satisfies 16.3.2.
   - Otherwise it runs `run`, then `writeAudit({decision:"allow", …plan.audit})`, and returns `{ok:true, data}`.
   - Non-`AppError` throws propagate, which rolls back the transaction, and the client sees a generic error.
   - A **query** catches an `AppError`, logs `authz.deny`, and throws `ConvexError({code})`. Queries can't write, so their decisions go to logs only (spec §6.3).
@@ -321,6 +326,7 @@ export const me: userQuery             // → { displayName, role, trustedLender
     - `anonymous me throws UNAUTHENTICATED`
     - `identity without users row → NOT_PROVISIONED`
     - `deny writes audit row with decision deny and returns ok:false`, using `tools.update` on a missing id. Mark this one `it.todo` until Task 6 adds `tools.update`.
+    - `anonymous mutation writes no audit row`: an anonymous `tools.create` returns `{ok:false, code:"UNAUTHENTICATED"}`, and the `auditEvents` count is unchanged. Mark it `it.todo` until Task 6.
   - `users.test.ts`:
     - `ensure creates user with role user`
     - `ensure twice keeps one row and updates lastSeenAt`
@@ -584,6 +590,11 @@ export const anonymizeUser: internalMutation // { userId } → { declined; cance
     - Finally the status reads returned.
   - `non-owner cannot edit through the API`: using `ConvexHttpClient`, with `setAuth` set to the borrower's token from `page.evaluate(() => window.Clerk.session.getToken())`, calling `tools.update` on the lender's tool returns `{ok:false, code:"NOT_FOUND"}`.
   - `non-admin cannot open admin data`: as the borrower, calling `admin.listLoans` through the client throws `FORBIDDEN`.
+  - `concurrent approvals: exactly one wins`. This tests real Convex concurrency, which convex-test can't, because it runs mutations one at a time.
+    - `global-setup.ts` creates 5 extra test borrowers, `e2e-borrower-1` to `e2e-borrower-5`. Each one calls `loans.request` through `ConvexHttpClient` for the same lender tool, with the same dates.
+    - Fire `loans.approve` for all 5 at once with `Promise.all` through `ConvexHttpClient` as the lender, against the compose backend.
+    - Assert exactly 1 result is `ok:true` and 4 are `{ok:false, code:"CONFLICT"}`.
+    - This is the evidence that ASVS 15.4.2 and 2.3.4 are owned.
   - `no serious accessibility violations`: `AxeBuilder` on `/`, `/tools` and `/incoming` finds zero `serious` or `critical` violations.
 - [ ] **Step 2: Run them.** Run `npx playwright test`. Expected: all pass, including `headers.spec.ts`.
 - [ ] **Step 3: Commit.** `git add tests/e2e playwright.config.ts package*.json && git commit -m "test: end-to-end flows, API-level authz checks, a11y"`.
