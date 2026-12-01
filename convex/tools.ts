@@ -1,9 +1,7 @@
 import { paginationOptsValidator, type PaginationResult } from "convex/server";
 import { v } from "convex/values";
-import type { DatabaseReader } from "./_generated/server";
-import type { Doc } from "./_generated/dataModel";
-import { assertToolOwner } from "./lib/authz";
-import { LIMITS, vCategory, vCondition } from "./lib/domain";
+import { assertToolOwner, ownerActive } from "./lib/authz";
+import { clampPage, vCategory, vCondition } from "./lib/domain";
 import { toPublicTool, toToolCard, type PublicToolDto, type ToolCardDto } from "./lib/dto";
 import { getAvailability } from "./lib/availability";
 import { AppError } from "./lib/errors";
@@ -11,12 +9,6 @@ import { publicQuery, userMutation, userQuery } from "./lib/functions";
 import { validateToolInput } from "./lib/validation";
 
 const LIST_MAX = 100;
-
-// Spec §4.8: a suspended owner's tools are hidden everywhere.
-async function ownerActive(db: DatabaseReader, t: Doc<"tools">): Promise<boolean> {
-  const o = await db.get(t.ownerId);
-  return o !== null && o.suspendedAt === undefined;
-}
 
 const toolFields = { name: v.string(), category: vCategory, condition: vCondition, description: v.string() };
 
@@ -38,13 +30,12 @@ export const listPublic = publicQuery({
 export const browse = userQuery({
   args: { category: v.optional(vCategory), paginationOpts: paginationOptsValidator },
   handler: async ({ db, user, today }, { category, paginationOpts }): Promise<PaginationResult<ToolCardDto>> => {
-    const numItems = Math.min(Math.max(Math.trunc(paginationOpts.numItems), 1), LIMITS.pageMax);
     const base = db.query("tools");
     const q =
       category === undefined
         ? base.withIndex("by_removed", (x) => x.eq("removedAt", undefined))
         : base.withIndex("by_category", (x) => x.eq("category", category)).filter((x) => x.eq(x.field("removedAt"), undefined));
-    const res = await q.order("desc").paginate({ ...paginationOpts, numItems });
+    const res = await q.order("desc").paginate(clampPage(paginationOpts));
     // Hidden (suspended-owner) rows shrink a page; the cursor still advances, so callers keep paging.
     const page: ToolCardDto[] = [];
     for (const t of res.page) if (await ownerActive(db, t)) page.push(await toToolCard(db, t, user, today));

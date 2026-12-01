@@ -40,3 +40,37 @@ export async function toToolCard(db: DatabaseReader, t: Doc<"tools">, caller: Do
     isMine: t.ownerId === caller._id,
   };
 }
+
+export type LoanDto = {
+  id: Id<"loans">;
+  tool: { id: Id<"tools">; name: string };
+  counterparty: { displayName: string; trustedLender: boolean };
+  startDate: string;
+  endDate: string;
+  status: Doc<"loans">["status"];
+  phase: "upcoming" | "on_loan" | "overdue" | null;
+};
+
+// Derived, never stored (spec §4.1): only an approved loan is upcoming, on loan or overdue.
+export function loanPhase(l: Doc<"loans">, today: string): LoanDto["phase"] {
+  if (l.status !== "approved") return null;
+  if (l.endDate < today) return "overdue";
+  return l.startDate <= today ? "on_loan" : "upcoming";
+}
+
+// The counterparty is whichever party the caller is not. Anonymization (spec §6.8) wins over any lingering name.
+export async function toLoanDto(db: DatabaseReader, l: Doc<"loans">, caller: Doc<"users">, today: string): Promise<LoanDto> {
+  const [tool, cp] = await Promise.all([db.get(l.toolId), db.get(l.lenderId === caller._id ? l.borrowerId : l.lenderId)]);
+  return {
+    id: l._id,
+    tool: { id: l.toolId, name: tool?.name ?? "removed tool" },
+    counterparty:
+      cp === null || cp.anonymizedAt !== undefined
+        ? { displayName: "deleted user", trustedLender: false }
+        : { displayName: cp.displayName ?? "Neighbor", trustedLender: cp.trustedLender },
+    startDate: l.startDate,
+    endDate: l.endDate,
+    status: l.status,
+    phase: loanPhase(l, today),
+  };
+}

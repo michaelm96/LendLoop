@@ -42,3 +42,9 @@ export function assertLoanParty(u: Doc<"users">, l: Doc<"loans"> | null): assert
     throw new AppError("NOT_FOUND", l === null ? "loan not found" : `caller is not a party to loan ${l._id}`);
   }
 }
+
+// Spec §4.8: a suspended owner's tools are hidden everywhere, so they read as missing.
+export async function ownerActive(db: DatabaseReader, t: Doc<"tools">): Promise<boolean> {
+  const o = await db.get(t.ownerId);
+  return o !== null && o.suspendedAt === undefined;
+}

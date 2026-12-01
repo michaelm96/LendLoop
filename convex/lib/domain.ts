@@ -1,3 +1,4 @@
+import type { PaginationOptions } from "convex/server";
 import { v } from "convex/values";
 
 export const CATEGORIES = ["power_tools", "hand_tools", "garden", "kitchen", "camping", "cleaning", "other"] as const;
@@ -26,3 +27,8 @@ export const LIMITS = {
   bookAheadMaxDays: 90,
   pageMax: 50,
 } as const;
+
+export const clampPage = (o: PaginationOptions): PaginationOptions => ({
+  ...o,
+  numItems: Math.min(Math.max(Math.trunc(o.numItems), 1), LIMITS.pageMax),
+});
