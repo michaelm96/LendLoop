@@ -5,6 +5,9 @@ import { AppError } from "./errors";
 // C0 (except \t \n), DEL, C1, bidi controls, zero-width/format chars, line/para separators, word joiner, BOM.
 const FORBIDDEN = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u061C\u200B-\u200F\u2028-\u202E\u2060-\u2069\uFEFF]/;
 
+// Lone surrogates survive NFC and would make persistence throw a non-AppError.
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
 function bad(reason: string): never {
   throw new AppError("INVALID_INPUT", reason);
 }
@@ -14,6 +17,7 @@ export function cleanText(s: string, opts: { min: number; max: number; multiline
   let t = s.normalize("NFC");
   if (opts.multiline) t = t.replace(/\r\n/g, "\n"); // a lone \r is still rejected below
   t = t.trim();
+  if (LONE_SURROGATE.test(t)) bad("text is not well-formed unicode");
   if (FORBIDDEN.test(t)) bad("text contains forbidden characters");
   if (!opts.multiline && t.includes("\n")) bad("line breaks not allowed");
   const len = [...t].length;

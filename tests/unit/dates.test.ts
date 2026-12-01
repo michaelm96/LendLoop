@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- tests deliberately pass malformed values */
 import { describe, expect, it } from "vitest";
+import { AppError } from "../../convex/lib/errors";
 import { addDays, daysBetween, isIsoDate, rangesOverlap, todayUtc } from "../../convex/lib/dates";
 
 describe("todayUtc", () => {
@@ -41,11 +42,16 @@ describe("addDays", () => {
     expect(addDays("2026-12-10", 90)).toBe("2027-03-10");
     expect(addDays("2026-01-01", 365)).toBe("2027-01-01");
   });
-  it("rejects invalid input", () => {
-    expect(() => addDays("2026-02-30", 1)).toThrow();
-    expect(() => addDays("nope", 1)).toThrow();
-    expect(() => addDays("2026-12-01", 1.5)).toThrow();
-    expect(() => addDays("2026-12-01", NaN)).toThrow();
+  it("rejects invalid input with a plain Error (not AppError)", () => {
+    const plain = (fn: () => unknown, msg: RegExp) => {
+      expect(fn).toThrow(Error);
+      expect(fn).toThrow(msg);
+      try { fn(); } catch (e) { expect(e).not.toBeInstanceOf(AppError); }
+    };
+    plain(() => addDays("2026-02-30", 1), /invalid ISO date/);
+    plain(() => addDays("nope", 1), /invalid ISO date/);
+    plain(() => addDays("2026-12-01", 1.5), /integer/);
+    plain(() => addDays("2026-12-01", NaN), /integer/);
   });
 });
 
@@ -62,9 +68,12 @@ describe("daysBetween", () => {
     expect(daysBetween("2026-01-01", "2027-01-01")).toBe(365);
     expect(daysBetween("2028-01-01", "2029-01-01")).toBe(366);
   });
-  it("rejects invalid", () => {
-    expect(() => daysBetween("2026-12-01", "bad")).toThrow();
-    expect(() => daysBetween("", "2026-12-01")).toThrow();
+  it("rejects invalid with a plain Error (not AppError)", () => {
+    for (const [a, b] of [["2026-12-01", "bad"], ["", "2026-12-01"]]) {
+      expect(() => daysBetween(a, b)).toThrow(Error);
+      expect(() => daysBetween(a, b)).toThrow(/invalid ISO date/);
+      try { daysBetween(a, b); } catch (e) { expect(e).not.toBeInstanceOf(AppError); }
+    }
   });
 });
 

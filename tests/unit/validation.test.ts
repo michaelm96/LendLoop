@@ -61,6 +61,24 @@ describe("cleanText", () => {
       bad(() => cleanText(`Dr${c}ill`, m));
     }
   });
+  it("rejects lone/reversed surrogates, accepts valid astral pairs", () => {
+    bad(() => cleanText("a\uD800b", s));
+    bad(() => cleanText("a\uDC00b", s));
+    bad(() => cleanText("a\uDC00\uD800b", s));
+    bad(() => cleanText("a\uD800", s));
+    bad(() => cleanText("\uDC00a", m));
+    expect(cleanText("a\uD83D\uDD27b", s)).toBe("a\u{1F527}b");
+  });
+  it("whitespace-class chars at the edges are stripped; others rejected", () => {
+    for (const c of ["\uFEFF", "\u2028", "\u2029", "\u000B", "\u000C"]) {
+      expect(cleanText(c + "Drill", s)).toBe("Drill");
+      expect(cleanText("Drill" + c, s)).toBe("Drill");
+    }
+    for (const c of ["\u202E", "\u200B", "\u0007", "\u0085"]) {
+      bad(() => cleanText(c + "Drill", s));
+      bad(() => cleanText("Drill" + c, s));
+    }
+  });
   it("newline only when multiline", () => {
     bad(() => cleanText("a\nb", s));
     bad(() => cleanText("a\r\nb", s));
