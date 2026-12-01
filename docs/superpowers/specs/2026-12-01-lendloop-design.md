@@ -370,7 +370,14 @@ Convex's sync WebSocket (V4.4) is a **gap locally**, because self-hosted Convex 
 1. **Core app:** schema, authz module and wrappers, all features F-01 to F-09 without step-up, DTOs, validation, the audit log, authz matrix tests, and a minimal UI.
 2. **Automation:** outbox, signing protocol, both workflows plus the error workflow, idempotent write-backs, F-12 and F-13, integration tests, and workflow exports with a secret scan.
 3. **Docs (submittable):** README (setup, env vars, architecture diagram, security and data-minimization decisions), the production note, and first versions of the security docs and ASVS matrix. Also a short page of **talking points** for the application email's required "security/privacy consideration in a healthcare or similar context" note. They're facts drawn from this build, and the owner writes the email themselves.
-4. **L3 hardening:** step-up (F-09), CSP reporting and the full header set, rate limits and human timing, retention cron, key rotation, admin session termination, supply-chain CI, an optional TLS mesh inside compose, and finishing the ASVS matrix with evidence links.
+4. **L3 hardening:** step-up (F-09), CSP violation reporting, key rotation, admin session termination, supply-chain CI, an optional TLS mesh inside compose, and finishing the ASVS matrix with evidence links.
+
+**Owner decision (2026-12-01):** three Level 2 items move ahead of the submit point:
+- rate limits and human timing go to Layer 2
+- the retention cron and inactive-user anonymization go to Layer 2
+- the full nonce-based CSP and header set go to Layer 3
+
+Admin session termination (7.4.5) and internal TLS (12.3.1) are listed as gaps at submission.
 
 ## 10. Left to the builder
 

@@ -28,8 +28,11 @@ Plan: same file, Tasks 3–11
 - [ ] Workflows: request notification, daily overdue reminder (days 1–7) plus escalation, error workflow
 - [ ] Automation activity on each loan (bonus), admin automation-health view
 - [ ] Integration tests against compose; export workflows and scan them for secrets
+- [ ] Rate limits and human-timing limits (component or table-based, per spike P4). Moved up from Layer 4 on 2026-12-01 because ASVS 2.4.1 is Level 2.
+- [ ] Retention cron and inactive-user anonymization. Moved up from Layer 4 on 2026-12-01 because of 14.2.7.
 
 ## Layer 3: Docs (submittable)
+- [ ] Full nonce-based Content Security Policy and the complete header set. Moved up from Layer 4 on 2026-12-01 because ASVS 3.4.3 is Level 2.
 - [ ] README: setup, env vars, architecture, security and data-minimization decisions
 - [ ] Production note
 - [ ] `docs/security/`: ASVS matrix (all 345 requirements), data classification, crypto inventory, logging inventory, secrets and rotation, sessions, risky components
@@ -37,10 +40,9 @@ Plan: same file, Tasks 3–11
 
 ## Layer 4: L3 hardening (plan to be written after Layer 3)
 - [ ] Admin step-up (Clerk reverification plus a signed single-use assertion), V9 abuse tests
-- [ ] Full nonce-based CSP with report URI, plus the full header set
-- [ ] Rate limits and human-timing limits (component or table-based, per spike P4)
-- [ ] Retention cron and inactive-user anonymization
-- [ ] Key rotation, admin session termination through the Clerk Backend API
+- [ ] Content Security Policy violation reporting (3.4.7)
+- [ ] Key rotation
+- [ ] Admin session termination through the Clerk Backend API (7.4.5). The matrix lists it as a gap at submission.
 - [ ] Supply-chain CI (audit, osv-scanner, SBOM, gitleaks)
 - [ ] Optional: TLS between services inside compose (Caddy internal CA)
 
