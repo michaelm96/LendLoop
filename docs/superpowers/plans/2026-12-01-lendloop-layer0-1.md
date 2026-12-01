@@ -36,6 +36,14 @@
   - Callers only ever see the code. The detailed reason goes to the audit row or the log line.
 - **Raw function builders:** no file outside `convex/lib/functions.ts` may import `query`, `mutation` or `action` from `_generated/server`. A test enforces this.
 - **Banned in app code:** `dangerouslySetInnerHTML`, `eval` and `new Function`. An ESLint rule enforces this.
+- **Testing bar (owner instruction, 2026-12-01): rigorous, never happy-path only.** The tests listed in each task are the minimum. Every new function's tests must also cover each of the following that applies:
+  - **denial paths:** anonymous, non-owner or non-party, wrong role
+  - **boundaries:** exactly at a limit, one past it, empty, max length, unicode, UTC date edges
+  - **state conflicts:** stale, duplicate or concurrent actions
+  - **injected failures:** downstream down, timeout, malformed input
+  - **idempotency:** run the same thing twice
+
+  E2E tests exercise abuse paths through the real API, not just the UI. Reviewers treat missing edge-case or failure-path coverage as an **Important** finding.
 - **Commits:** commit after every task. Never push to `origin/main`. Work on `Michael/moonjelly` (or a feature branch), with the spike on `spike/layer0`.
 
 ## Review Focus
