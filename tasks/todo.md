@@ -17,7 +17,7 @@ Plan: same file, Tasks 3–11
 - [x] Task 6: tools (public list, browse, owner create/edit/delete)
 - [x] Task 7: loan lifecycle and outbox enqueue
 - [x] Task 8: admin functions, operator `setRole`, `anonymizeUser`
-- [ ] Task 9: UI
+- [x] Task 9: UI
 - [ ] Task 10: E2E, API-level authorization checks, accessibility
 - [ ] Task 11: `npm run check`, README setup, close the layer
 
