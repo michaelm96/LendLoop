@@ -1,12 +1,17 @@
 # Layer 0 spike results (part 1)
 
-Probes P1–P7 and P10–P16 ran on 2026-12-01 between 15:54Z and 16:15Z against the Task 1 stack, with no changes to the stack. Cleanup finished at about 16:25Z. P8 and P9 are deferred to part 2, because they need the owner to change Clerk settings.
+Probes P1–P7 and P10–P16 ran on 2026-12-01 between 15:54Z and 16:15Z against the Task 1 stack, with no changes to the stack. Cleanup finished at about 16:25Z. The P5 re-run and the new P17 ran at 17:01–17:03Z, after the owner fixed the Clerk instance, and cleanup ran again afterwards. P8 and P9 are deferred to part 2, because they need the owner to change Clerk settings.
 
-- **Code:** branch `spike/layer0` (commits `7744960` for the probes and `63abd8d` for the cleanup-script fix, never merged), under `spike/`.
+- **Code:** branch `spike/layer0` (commits `7744960` for the probes, `63abd8d` for the cleanup-script fix, and `97030d4` for the P5 re-run and P17; never merged), under `spike/`.
 - **Stack:** self-hosted Convex backend `sha256:2b4141b9…`, n8n 3.4.1 with external runners, Mailpit v1.34.1.
 - **Packages (exact):** convex 1.51.0, @convex-dev/rate-limiter 0.4.3, next 16.4.6, @clerk/nextjs 7.10.11, @clerk/testing 2.3.10, @playwright/test 1.65.1.
 - **Clerk instance:** dev `ins_3MsUfJxWaFBl1oM6vJGMZpO05zK`, issuer `https://set-pheasant-2114.clerk.accounts.dev`, with its settings untouched.
-- **Throwaway user:** `spike-1+clerk_test@example.com` (first name `Spike1`), with a random 32-character password. It was created through the Backend API and deleted at the end.
+- **Throwaway users:**
+  - `spike-1+clerk_test@example.com` (first name `Spike1`) for P5–P7
+  - `spike-2+…` for the P5 re-run
+  - `spike-3+…` for P17
+
+  Each had a random 32-character password, was created through the Backend API, and was deleted at the end.
 
 ## Summary
 
@@ -18,7 +23,7 @@ The table gives each result in brief. The detail sections below give the command
 | P2 | PASS | `runAfter(0)` was scheduled at 15:55:12.479Z and the row was written at 15:55:12.488Z (9 ms). | The scheduler works. Outbox delivery can use `runAfter(0, …)`. |
 | P3 | PASS | `POST /probe/hmac` returned `{"hex":"5bdcc146…ec3843","expected":true,"verifyOk":true,"verifyFlipped":false}`. | `crypto.subtle` HMAC sign and verify work in HTTP actions. The N2C verification design stands. |
 | P4 | PASS | `limitTwice` returned `{"first":{"ok":true},"second":{"ok":false,"retryAfter":10469}}`. | The component installs and works on self-hosted Convex. No fallback limiter is needed. |
-| P5 | **NOT RUN as specified (precondition missing)** | Clerk's session token has no `aud`, `email` or `name` claims, and the instance has no `convex` JWT template. `whoami` therefore never got a token, and the page showed "signed out". Diagnostic: Convex returned `NoAuthProvider` for the plain token. With a temporary `customJwt` provider (JWKS URL given directly), it returned `tokenIdentifier` for the same token, with `email` and `name` null. | Self-hosted Convex verifies Clerk RS256 tokens through a direct JWKS URL. The spec provider's OIDC-discovery path (`/.well-known/openid-configuration`) is **inferred** to work, not verified, until P5 is re-run. **The owner must activate the Convex integration and session-token claims on this instance; then P5 is re-run.** This is not a topology-B trigger yet (see Gate). |
+| P5 | **PASS** (re-run 17:01Z, spec OIDC path) | The re-run used the spec `auth.config.ts` (`{domain: process.env.CLERK_JWT_ISSUER_DOMAIN, applicationID: "convex"}`), i.e. OIDC discovery, with no `customJwt`. Through `ConvexProviderWithClerk` on `/`, `whoami` returned `{"email":"spike-2+clerk_test@example.com","name":"Spike2","tokenIdentifier":"https://set-pheasant-2114.clerk.accounts.dev\|user_3Msg0b3BV5ftZpUD5cXqcaeSSzx"}`. The session-token claim names were `aud, azp, email, exp, fva, iat, iss, jti, name, nbf, sid, sts, sub, v`. The first run (16:03Z) could not run: the instance then had no `aud`, `email` or `name` claims. | Clerk to self-hosted Convex identity works on the spec's OIDC-discovery path, so **P5 no longer points to topology B**. The spec `auth.config.ts` can be copied to Task 3 as is. The plan can rely on `identity.email` and `identity.name` from the session-token claims. |
 | P6 | PASS | Right after sign-in the check returned `{"signedIn":true,"strict":true}` (fva `[0,0]`). After 11 min (16:15:04Z) it returned `{"signedIn":true,"strict":false}` (fva `[11,11]`). `useReverification()` opened Clerk's "Verification required" password modal. After the password was entered, the gated action returned `{"ok":true}`, and the check returned `{"signedIn":true,"strict":true}` (fva `[0,-1]`). | `has({ reverification })` works server-side in a server action, and Clerk's modal restores it, so **7.5.3 is not a gap**. Observed: a password-only reverification resets fva to `[0,-1]`. The case where the user has a second factor, which is P8's MFA setting, is not tested here. |
 | P7 | PASS (recorded) | `__session` and its `__session_P6fPjTnE` variant: httpOnly=false, secure=false, sameSite=Lax. `__client_uat` and `__client_uat_P6fPjTnE`: httpOnly=false, secure=false, sameSite=Strict. No `__Host-` or `__Secure-` prefix. The full list is below. | These are **dev-instance values on http://localhost**, not production values. Clerk's `__session` is JS-readable by design. ASVS 3.3.4 (HttpOnly) is therefore a documented gap. The compensating control is a short-lived session JWT; Clerk's default is 60 s, which was not measured here. 3.3.1 (Secure) and the cookie prefix must be re-checked on a production instance. |
 | P10 | PASS | `npx convex run probe:callN8n '{"url":"http://n8n:5678/webhook/probe"}'` returned `{"status":200,"body":"{\"message\":\"Workflow was started\"}"}`. n8n execution 2 shows `webhook\|success`. | Self-hosted Convex can reach n8n over the compose network, with no private-address block. Topology A stands for C→N. |
@@ -28,14 +33,15 @@ The table gives each result in brief. The detail sections below give the command
 | P14 | PASS (after publishing the error workflow) | The first trigger (execution 9) failed after 3 tries, but n8n logged `Workflow "spikeWfP14err001" is not active and cannot be executed`, and no email arrived. After `publish:workflow` on the error workflow, execution 10 retried at 16:07:15.975, 17.000 and 18.017. Error execution 11 (mode `error`) emailed at 16:07:18.068. | Retries and the error workflow work. **On 3.4.1 the error workflow must be published (active)**, unlike older n8n. Layer 2 must publish it, and the workflow-import script must do the same. |
 | P15 | PASS | `grep -r "Jefe" spike/export` gave 0 hits (exit 1). Nodes reference credentials only as `{"id":"spikeCredHmac001","name":"probe-hmac"}` and `{"id":"spikeCredSmtp001","name":"probe-smtp"}`. | Workflow exports carry credential IDs and names only, so they are safe to commit. Keep the CI grep. |
 | P16 | PASS (source evidence) | Schedule Trigger 3.4.1 has `misfirePolicy` "If Execution Is Missed", with options including `Run the Most Recent Missed Execution` (`coalesce_owner`). It shows for `@version >= 1.4`, the node's versions are `[1,1.1,1.2,1.3,1.4]`, and the default is `skip`. | The option exists, but it **defaults to skip**, so Layer 2's Schedule Trigger must set `misfirePolicy: coalesce_owner` explicitly. The screenshot was replaced by source evidence per the controller's ruling. |
+| P17 | PASS (ban works on the dev instance) | `@clerk/backend` 3.34.0 `users.banUser(id)` succeeded, with no plan or feature error, and returned `banned: true`. (a) `getUser(id).banned` is `true`. (b) A fresh sign-in while banned got through the password step (`needs_client_trust`), then failed on the client-trust step with `user_banned`: "You have been banned. If you think this was by mistake, please contact support." The existing session's next `getToken` also failed with `user_banned`. (c) A session token obtained **before** the ban was still accepted by Convex `whoami` immediately after the ban (0.0 s after it, 59.3 s before `exp`). 5 s after `exp` it was rejected with `Unauthenticated` ("Could not verify OIDC token claim…"). `unbanUser` returned `banned: false`, and sign-in and `whoami` worked again. | The Clerk ban is free on a dev instance, so F-15's second layer (blocking sign-in and revoking sessions, 7.4.2/7.4.5) is owned, not a gap. A token issued before the ban stays valid in Convex until its `exp`, up to 60 s (lifetime measured: `exp − iat` = 60 s). That confirms the **Convex suspension flag must be authoritative**. |
 
 ## Findings that change later layers
 
-1. **The Clerk instance does not match the ledger (P5).**
+1. **Resolved for the re-run: the Clerk instance did not match the ledger (P5 first run).** The owner fixed it, and the P5 re-run passed (see the P5 row). The first-run facts below are kept as history.
    - Fresh session tokens carry only `azp, exp, fva, iat, iss, nbf, sid, sts, sub, v`. There is no `aud:"convex"`, `email` or `name`.
    - `GET /v1/jwt_templates` returns `[]`.
    - Either the Convex integration and session-token customization were applied to a different application or instance, or they were never saved.
-   - **Owner action:** on instance `ins_3MsUfJxWaFBl1oM6vJGMZpO05zK` (publishable-key host `set-pheasant-2114.clerk.accounts.dev`), activate the Convex integration and set the session-token claims. Then re-run `spike/scripts/clerk-probes.mjs`.
+   - The owner activated the Convex integration and set the session-token claims `{"aud":"convex","name":"{{user.first_name}}","email":"{{user.primary_email_address}}"}`.
 2. **Clerk Client Trust is on in this instance (settings at defaults) and affects E2E (feeds P8 and P9).**
    - A password sign-in from a new browser returns `status: "needs_client_trust"` with `supportedSecondFactors: ["email_code"]`.
    - So a new device gets an **email code even without MFA**. That is a remaining email path for the P8 gap list.
@@ -89,6 +95,18 @@ $ npx convex run probe:limitTwice '{"key":"p4"}'
 ```
 
 ### P5 Clerk to Convex identity
+**Re-run (17:01Z, after the owner's fix): PASS.**
+- `convex/auth.config.ts` is unchanged from the spec: `{providers:[{domain: process.env.CLERK_JWT_ISSUER_DOMAIN, applicationID:"convex"}]}`. There is no `customJwt` provider.
+- The functions were redeployed with `npx convex dev --once`.
+- `spike/scripts/p5.mjs` signs in through the shared `scripts/signin.mjs` helper: password, then the `+clerk_test` client-trust code. It reads the claim names of one session token, then loads `/`, where `ConvexProviderWithClerk` → `useQuery(api.probe.whoami)` renders inside `<Authenticated>`.
+```
+2026-12-01T17:01:23.034Z sign-in {"steps":["needs_client_trust","complete","user-set"]}
+2026-12-01T17:01:23.742Z P5 session-token claim names ["aud","azp","email","exp","fva","iat","iss","jti","name","nbf","sid","sts","sub","v"]
+2026-12-01T17:01:24.698Z P5 whoami {"email":"spike-2+clerk_test@example.com","name":"Spike2","tokenIdentifier":"https://set-pheasant-2114.clerk.accounts.dev|user_3Msg0b3BV5ftZpUD5cXqcaeSSzx"}
+```
+The `customJwt` fallback was not needed, so it was not run again. The full log is `spike/evidence/p5-rerun.log` on `spike/layer0`.
+
+**First run (16:03Z, before the fix): not run as specified.**
 `convex/auth.config.ts` matches the brief. `npx convex env set CLERK_JWT_ISSUER_DOMAIN https://set-pheasant-2114.clerk.accounts.dev` printed `✔ Successfully set`. `spike/scripts/clerk-probes.mjs` signs in, and `/` renders `whoami` inside `<Authenticated>`.
 ```
 P5 claims {"iss":"https://set-pheasant-2114.clerk.accounts.dev","aud":null,"email":null,"name":null,"fva":[0,0],"keys":"azp,exp,fva,iat,iss,nbf,sid,sts,sub,v"}
@@ -218,9 +236,38 @@ node -e (description): {"version":[1,1.1,1.2,1.3,1.4],"defaultVersion":null,...}
 ```
 The node declares no `defaultVersion`, so a new node gets the highest version (1.4), which is where the option shows. That a new node gets 1.4 is **inferred** from n8n's convention for versioned nodes. It was not checked in the editor, because there was no UI login.
 
+### P17 Clerk ban on a dev instance
+`spike/scripts/p17.mjs` does the following:
+- It uses `createClerkClient({ secretKey })` from `@clerk/backend` 3.34.0, the same client that `@clerk/nextjs/server`'s `clerkClient()` wraps.
+- It signs in the throwaway user `spike-3+clerk_test@example.com` in browser context A and keeps one session token `t0`.
+- It bans the user, probes, waits for `t0` to expire, then unbans.
+- `whoami` is called with `ConvexHttpClient.setAuth(token)` against the spec `auth.config.ts`.
+
+Tokens are never printed.
+```
+17:01:39.935Z A sign-in (before ban) {"steps":["needs_client_trust","complete","user-set"]}
+17:01:41.294Z t0 {"lifetimeS":60,"expiresAt":"2026-12-01T17:02:41.000Z"}
+17:01:41.300Z whoami(t0) before ban {"email":"spike-3+clerk_test@example.com","name":"Spike3","tokenIdentifier":"…|user_3Msg0hdRzSJh3KE6laPyhzSo2vz"}
+17:01:41.721Z banUser {"ok":true,"banned":true}
+17:01:41.728Z (c) whoami(t0) after ban {"secondsAfterBan":0,"secondsBeforeExp":59.3,"result":{"email":"spike-3+clerk_test@example.com","name":"Spike3","tokenIdentifier":"…|user_3Msg0hdRzSJh3KE6laPyhzSo2vz"}}
+17:01:42.055Z (a) getUser().banned true
+17:01:42.514Z existing session after ban: getToken {"error":[{"code":"user_banned","message":"User banned"}]}
+17:01:47.597Z (b) fresh sign-in while banned {"steps":["needs_client_trust"],"error":[{"code":"user_banned","message":"User banned","longMessage":"You have been banned. If you think this was by mistake, please contact support."}]}
+17:02:46.011Z whoami(t0) after exp {"secondsAfterExp":5,"result":{"error":"{\"code\":\"Unauthenticated\",\"message\":\"Could not verify OIDC token claim. Check that the token signature is valid and the token hasn't expired.\"}"}}
+17:02:46.693Z unbanUser {"ok":true,"banned":false}
+17:02:52.230Z sign-in after unban {"steps":["needs_client_trust","complete","user-set"]}
+17:02:53.786Z whoami(t1) after unban {"email":"spike-3+clerk_test@example.com","name":"Spike3","tokenIdentifier":"…|user_3Msg0hdRzSJh3KE6laPyhzSo2vz"}
+```
+**Notes:**
+- **(b) Where the ban bites.** In (b), `signIn.create` with the password still returned `needs_client_trust`; the ban was enforced on the client-trust email-code step that follows. The log does not show whether the error came from `prepareSecondFactor` or `attemptSecondFactor`.
+- **Unverified: a trusted device.** On a device that doesn't trigger Client Trust, the step where the ban bites was not tested.
+- **(c) Width of the window.** It was measured once, right after the ban. Rejection after `exp` brackets it: the window is the remaining token lifetime, at most 60 s.
+- **The full log** is `spike/evidence/p17.log` on `spike/layer0`.
+
 ## Deviations from the brief
 
-- **P5:** the precondition was missing, so the probe was not run as specified. A diagnostic was added and labeled as such (see above).
+- **P5:** the first run could not run as specified, because the precondition was missing. A diagnostic was added and labeled as such. The re-run after the owner's fix ran exactly as specified.
+- **P17:** the ban was called through `@clerk/backend`'s `createClerkClient` from a plain Node script, not `@clerk/nextjs/server`'s `clerkClient()`. The dispatch allowed either, and the second wraps the first.
 - **P6 and P7 sign-in:** the helper `clerk.signIn` (password) was replaced by a manual password + client-trust email-code (`424242`) sign-in, because the helper silently fails under Client Trust. Neither probe's criterion changed.
 - **P11:** the envelope variant was not run, because the raw body passed.
 - **P14:** the error workflow had to be published. Run 1 is recorded as it happened.
@@ -260,6 +307,15 @@ Cleanup finished 2026-12-01 at about 16:25Z.
 
 **Mailpit:** `DELETE /api/v1/messages` returned 200, and the total is 0. Mailpit was also cleared once between P13 and P14.
 
+**Round 2 (P5 re-run and P17, about 17:03Z):**
+- `probe:clear` deleted 3 rows.
+- The empty-function-set deploy printed `✔ Unmounted component rateLimiter.` and `✔ Unmounted component rateLimiter/batchWorker.`
+- Both components and the `probe` table were deleted with `/api/delete_component` ×2 and `/api/delete_tables`, all 200.
+- Checks: `convex data` prints `There are no tables in the database.`, `function-spec` prints `"functions":[]`, and the component list holds the root only. `CLERK_JWT_ISSUER_DOMAIN` was kept.
+- Clerk: `user_3Msg0hdRzSJh3KE6laPyhzSo2vz` (unbanned first) and `user_3Msg0b3BV5ftZpUD5cXqcaeSSzx` were deleted, both 200, and 0 `spike-` users remain.
+- Mailpit was emptied (total 0). n8n was untouched and still has 0 workflows and 0 credentials.
+- The Next dev server was stopped. The ignored `spike/` leftovers and the scratch password files were deleted.
+
 **Local:**
 - The Next dev server was stopped.
 - The ignored `spike/node_modules`, `spike/.next` and `spike/.env.local` were removed from the working tree.
@@ -268,20 +324,17 @@ Cleanup finished 2026-12-01 at about 16:25Z.
 
 ## Gate reading so far (provisional)
 
-- **STOP-class probes:**
-  - P1, P2, P3, P10, P12 and P14 **passed**.
-  - P5 is the only STOP-class probe not cleared. It was **not run as specified**: its precondition (Clerk's Convex integration and session-token claims on this instance) is missing. Self-hosted Convex did not fail.
-    - The diagnostic shows self-hosted Convex verifying Clerk's RS256 session token and returning a `tokenIdentifier`, but only on the `customJwt` path, where the JWKS URL is given directly.
-    - The spec's `{domain, applicationID}` provider goes through OIDC discovery instead, and that is still unverified.
-    - So nothing seen so far points to topology B, but the evidence for that is partial.
-    - **P5 must still be re-run after the owner fixes the Clerk instance.** It isn't an automatic PROCEED.
+- **STOP-class probes:** P1, P2, P3, P5 (re-run on the spec OIDC path), P10, P12 and P14 all **passed**. Nothing points to topology B, and topology A stands on direct evidence.
 - **Fallback-class probes:**
   - P4 passed, so no table-based limiter is needed.
   - P11 passed on the raw body, so no envelope is needed.
   - P13 passed, so no Convex-side dedup fallback is needed. It does carry the HTTP 500 caveat in Finding 3.
   - P6 passed, so 7.5.3 is not a gap.
 - **Secrets:** P15 found none, so no STOP.
-- **Outstanding:** P8 and P9 (part 2), plus the P5 re-run.
-  - The P5 re-run should happen **before** the owner switches on required MFA. P6 and P7 do not need re-running for the claims fix.
+- **P17 (suspension, not in the original gate policy):** the Clerk ban works on the dev instance.
+  - F-15 keeps both layers: the Convex flag is authoritative, and the Clerk ban blocks sign-in and revokes sessions.
+  - Blocking sign-in is **not** a gap.
+  - The measured window, a pre-ban token accepted until its `exp` (at most 60 s), is the one the Convex flag closes.
+- **Outstanding:** P8 and P9 (part 2), which need the owner to switch on required MFA and turn off email factors. P5, P6 and P7 do not need re-running for that.
 
 Gate: PENDING (P8, P9 outstanding)
