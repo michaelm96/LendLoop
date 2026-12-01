@@ -58,3 +58,30 @@ Changes from the plan, and why:
 - **Auto-decline audit**: declines done automatically by cascades (suspension, anonymization) write audit rows like manual actions.
 - **Core rulings**: audited `check`/`run` wrappers with an authorization matrix harness; roles read from the table on every call (8.3.2); UTC dates and central input validation; Clerk email codes turned off and Client Trust handled in E2E setup (P8, P9).
 - Spike grew from P1–P16 to P17 (Clerk ban).
+- **Final whole-branch review** (with fixes, all re-verified): lender-side open loans block anonymization, plus an operator `closeLoan`; requests overlapping approved dates are refused; only the operator can lift operator suspensions; admin actions refuse anonymized targets; per-action conflict messages; client-side "today" for long-lived tabs; logging and encoder hardening; `.gitignore` covers `.env*`.
+
+### Carried forward from the Layers 0–1 reviews
+- **Layer 2:**
+  - expire stale `requested` loans (cron), and stop stale requests counting as duplicates
+  - add a `["toolId","status","endDate"]` index so request and approve stop reading every requested loan
+  - outbox kind-collision guard once the `${loanId}:escalation` key exists
+  - pick one audit and log naming convention before adding actions
+  - n8n: give the duplicate webhook path a 2xx (P13), publish the error workflow (P14), set `misfirePolicy: coalesce_owner` (P16)
+  - escalation must handle a suspended lender's open loans
+- **Layer 3 docs:**
+  - `REDACT_LOGS_TO_CLIENT` is load-bearing for generic client errors
+  - cached Convex queries emit no allow log (platform limit)
+  - Convex keeps deleted docs for 2 days (`DOCUMENT_RETENTION_DELAY`)
+  - Clerk gaps: inactivity timeout is Pro-only; `__session` is not httpOnly (3.3.4)
+  - the 6.3.6 email-path rows are inferred (P8)
+  - the TOTP step-up still has to be proven (P6 only covered the password case)
+  - decide whether U+00AD, tag characters and variation selectors are forbidden
+  - audit reasons keep free text after anonymization
+- **Layer 4:** admins can call `admin.suspendUser` directly and skip the Clerk ban; step-up closes this.
+- **Polish:**
+  - unban retry action
+  - no component test for the `suspendedByOperator` UI gate
+  - the operator can't take over an admin-imposed suspension without a brief unsuspend window
+  - a request on a tool with an overdue approved loan is accepted, then refused at approve
+  - moderate a11y heading-order on `/tools`
+  - stale Clerk `e2e-` users if a run is hard-killed
