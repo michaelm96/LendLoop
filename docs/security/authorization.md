@@ -13,3 +13,9 @@ Every cell below is asserted by `tests/convex/authz-matrix.test.ts` (ASVS 8.1.1,
 |---|---|---|---|---|---|---|
 | `users.ensure` | mutation | Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName, email, lastSeenAt. Never sets role, trustedLender or suspension fields. Works while suspended. Returns null. | deny:UNAUTHENTICATED | allow | allow | allow |
 | `users.me` | query | Provisioned, non-suspended caller. Reads only the caller's own row. Returns displayName, role, trustedLender, todayUtc (never email). | deny:UNAUTHENTICATED | allow | allow | allow |
+| `tools.listPublic` | query | Anyone, including anonymous. Returns only name and category of non-removed, currently available tools whose owner is not suspended (newest first, max 100). | allow | allow | allow | allow |
+| `tools.browse` | query | Provisioned, non-suspended caller. Non-removed tools of non-suspended owners as cards (never email); page size clamped to 50. | deny:UNAUTHENTICATED | allow | allow | allow |
+| `tools.mine` | query | Provisioned, non-suspended caller. Returns only the caller's own non-removed tools (newest 100). | deny:UNAUTHENTICATED | allow | allow | allow |
+| `tools.create` | mutation | Provisioned, non-suspended caller. Creates a tool owned by the caller; name, category, condition and description are validated and normalized. | deny:UNAUTHENTICATED | allow | allow | allow |
+| `tools.update` | mutation | The tool's owner only, while the tool is not removed. Anyone else, an admin included, gets NOT_FOUND so tool existence is not revealed. | deny:UNAUTHENTICATED | allow | deny:NOT_FOUND | deny:NOT_FOUND |
+| `tools.remove` | mutation | The tool's owner only (soft delete), refused with CONFLICT while a requested or approved loan exists. Anyone else, an admin included, gets NOT_FOUND; admins remove listings only through the admin function. | deny:UNAUTHENTICATED | allow | deny:NOT_FOUND | deny:NOT_FOUND |

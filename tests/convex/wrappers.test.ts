@@ -331,9 +331,32 @@ describe("mutation wrappers", () => {
     expect(rows.slice(0, 2).every((r) => typeof r.reason === "string" && r.reason.length > 0)).toBe(true);
   });
 
-  // Task 6 turns these into real tests once tools.update / tools.create exist.
-  it.todo("deny writes audit row with decision deny and returns ok:false");
-  it.todo("anonymous mutation writes no audit row");
+  const toolRow = (owner: unknown) => ({ ownerId: owner as never, name: "n", category: "other" as const, condition: "good" as const, description: "d", createdAt: 1, updatedAt: 1 });
+  const toolArgs = { name: "n", category: "other", condition: "good", description: "d" } as const;
+
+  it("deny writes audit row with decision deny and returns ok:false", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const id = await t.run(async (ctx) => {
+      const id = await ctx.db.insert("tools", toolRow(users.owner));
+      await ctx.db.delete(id);
+      return id;
+    });
+    expect(await as(t, "owner").mutation(api.tools.update, { toolId: id, ...toolArgs })).toEqual({ ok: false, code: "NOT_FOUND" });
+    expect((await auditRows(t)).filter((r) => r.action === "tools.update")).toEqual([
+      expect.objectContaining({ decision: "deny", actorId: users.owner, actor: "user", targetType: "unresolved", reason: expect.any(String) }),
+    ]);
+  });
+
+  it("anonymous mutation writes no audit row", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const before = (await auditRows(t)).length;
+    const id = await t.run((ctx) => ctx.db.insert("tools", toolRow(users.owner)));
+    expect(await t.mutation(api.tools.create, toolArgs)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect(await t.mutation(api.tools.update, { toolId: id, ...toolArgs })).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect((await auditRows(t)).length).toBe(before);
+  });
 });
 
 // The client must see neither a ConvexError nor the secret; Convex never redacts ConvexError data.
