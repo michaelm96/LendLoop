@@ -77,9 +77,19 @@ Other operator commands (internal; only the deployment admin key can run them), 
 | `setRole` | `{"email": "...", "role": "user" \| "admin"}` | Change a user's role |
 | `suspendUser` | `{"email": "...", "reason": "..."}` | Suspend (may target an admin); returns `clerkUserId` |
 | `unsuspendUser` | `{"email": "..."}` | Lift a suspension (admins included); returns `clerkUserId` |
-| `anonymizeUser` | `{"userId": "<users id>"}` | Close open activity, remove listings, wipe personal fields |
+| `anonymizeUser` | `{"userId": "<users id>"}` | Close open activity, remove listings, wipe personal fields. Refused while the user lends a loan in progress or overdue |
+| `closeLoan` | `{"loanId": "<loans id>", "outcome": "returned" \| "notReturned"}` | Close a loan in progress for a lender who can't (suspended, or about to be anonymized). `notReturned` only once overdue |
 
 After an operator suspension, also **ban the user in the Clerk dashboard** (use the returned `clerkUserId`), and unban on unsuspend. The Convex flag is authoritative; the ban blocks sign-in and revokes sessions.
+
+**Erasure request** (spec §6.8), in this order:
+
+1. Delete the user in the Clerk dashboard first, so they can't sign in and recreate their data mid-way.
+2. Find their `userId` in the Convex dashboard (http://127.0.0.1:6791, `users` table).
+3. For each loan they **lend** that is in progress or overdue (`loans` table: `lenderId` = their id, `status` approved, `startDate` on or before today), run `closeLoan`. `anonymizeUser` refuses until none is left, and `npx convex logs` lists the loan ids.
+4. Run `anonymizeUser`.
+
+Audit rows are append-only and keep their text: a suspension's `reason` stays in its audit row after anonymization, by design. Write reasons without personal details.
 
 ## 5. Run the app
 

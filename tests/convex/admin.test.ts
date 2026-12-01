@@ -5,6 +5,7 @@ import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import type { NotificationKind } from "../../convex/schema";
 import { addDays } from "../../convex/lib/dates";
+import * as operatorModule from "../../convex/internal/admin";
 import { IDENTITIES, auditRows, caller, makeT, seedUsers, type T } from "./setup";
 
 // Freeze only Date so "today" is deterministic; convex-test still needs real setTimeout.
@@ -184,6 +185,7 @@ const operatorRow = (action: string, targetId: string, reason?: string) => ({
   decision: "allow",
   ...(reason === undefined ? {} : { reason }),
 });
+const operatorLoanRow = (loanId: Id<"loans">, reason: string) => ({ ...operatorRow("loans.operator_close", loanId, reason), targetType: "loans" });
 type By = { actor: "user"; actorId: Id<"users"> } | { actor: "operator" };
 // One row per cascaded loan or listing, sharing the triggering call's requestId.
 const cascadeRow = (by: By, action: string, targetType: "loans" | "tools", targetId: string, reason: string, requestId: string) => ({
@@ -338,8 +340,17 @@ const AFTER_USER_CASCADE: Record<keyof Mixed["loans"], [Status, number]> = {
 };
 const CLOSED_BY_USER_CASCADE = ["lendReq", "lendReqStale", "lendFut", "borReq", "borFut"] as const;
 
-async function expectUserCascade(t: T, ids: Ids, m: Mixed, mode: "suspend" | "anonymize", by: By, requestId: string) {
-  expect(await states(t, m.loans)).toEqual(AFTER_USER_CASCADE);
+// `closed`: loans the operator closed with closeLoan before the cascade ran (anonymize requires it for lending in progress).
+async function expectUserCascade(
+  t: T,
+  ids: Ids,
+  m: Mixed,
+  mode: "suspend" | "anonymize",
+  by: By,
+  requestId: string,
+  closed: Partial<Record<keyof Mixed["loans"], [Status, number]>> = {},
+) {
+  expect(await states(t, m.loans)).toEqual({ ...AFTER_USER_CASCADE, ...closed });
   for (const k of ["lendReq", "lendReqStale"] as const) expect(await getLoan(t, m.loans[k])).toMatchObject({ decidedAt: NOWISH });
   for (const k of ["lendFut", "borReq", "borFut"] as const) expect(await getLoan(t, m.loans[k])).not.toHaveProperty("decidedAt");
   // The counterparty, and only the counterparty, hears about each closed loan.
@@ -963,7 +974,144 @@ describe("operator: unsuspendUser (spec 4.8)", () => {
 });
 
 // ---------------------------------------------------------------------------------------------------------------
+describe("operator: closeLoan (spec 6.8)", () => {
+  // Every starting state × outcome, by the rules of loans.markReturned / markNotReturned: returned once started,
+  // notReturned only once overdue (endDate < today), and nothing but an approved loan.
+  type Outcome = "returned" | "notReturned";
+  type Edge = [label: string, status: Status, start: number, end: number, outcome: Outcome, expected: "ok" | "CONFLICT"];
+  const EDGES: Edge[] = [
+    ["starts tomorrow", "approved", 1, 3, "returned", "CONFLICT"],
+    ["starts today", "approved", 0, 2, "returned", "ok"],
+    ["ends today", "approved", -2, 0, "returned", "ok"],
+    ["overdue", "approved", -5, -1, "returned", "ok"],
+    ["starts tomorrow", "approved", 1, 3, "notReturned", "CONFLICT"],
+    ["starts today", "approved", 0, 2, "notReturned", "CONFLICT"],
+    ["ends today", "approved", -2, 0, "notReturned", "CONFLICT"],
+    ["ended yesterday", "approved", -5, -1, "notReturned", "ok"],
+    ...(["requested", "declined", "cancelled", "returned", "notReturned"] as const).flatMap((s) =>
+      (["returned", "notReturned"] as const).map((o): Edge => [`a past ${s} loan`, s, -5, -1, o, "CONFLICT"]),
+    ),
+  ];
+
+  it.each(EDGES)("%s (%s, day %s to %s) closed as %s → %s", async (_label, status, start, end, outcome, expected) => {
+    const { t, ids } = await setup();
+    const loanId = await seedLoan(t, await seedTool(t, ids.owner), ids.other, status, start, end);
+    const loan = (await getLoan(t, loanId))!;
+    const before = { state: await state(t), audit: await auditRows(t) };
+    const p = t.mutation(op.closeLoan, { loanId, outcome });
+    if (expected === "CONFLICT") {
+      expect(await convexCode(p)).toEqual({ code: "CONFLICT" });
+      expect({ state: await state(t), audit: await auditRows(t) }).toEqual(before); // an operator deny is log-only
+      return;
+    }
+    expect(await p).toEqual({ loanId, status: outcome });
+    // Same patch as the lender's own command: a version bump, returnedAt only for returned, never decidedAt.
+    expect(await getLoan(t, loanId)).toEqual({ ...loan, status: outcome, version: 2, ...(outcome === "returned" ? { returnedAt: NOWISH } : {}) });
+    expect(await outbox(t)).toEqual([]); // returned and notReturned notify nobody (spec §4.1 item 6)
+    expect(await rowsFor(t, "loans.operator_close")).toEqual([operatorLoanRow(loanId, `approved -> ${outcome}`)]);
+  });
+
+  it("closes a suspended lender's loan, which the lender can't", async () => {
+    const { t, ids } = await setup();
+    const loanId = await seedLoan(t, await seedTool(t, ids.owner), ids.other, "approved", -1, 2);
+    await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.owner, reason: "fraud" });
+    expect(await act(t, "owner").mutation(api.loans.markReturned, { loanId })).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
+    expect(await t.mutation(op.closeLoan, { loanId, outcome: "returned" })).toEqual({ loanId, status: "returned" });
+    expect(await getLoan(t, loanId)).toMatchObject({ status: "returned", version: 2 });
+  });
+
+  it("closing twice: the second is CONFLICT and changes nothing", async () => {
+    const { t, ids } = await setup();
+    const loanId = await seedLoan(t, await seedTool(t, ids.owner), ids.other, "approved", -5, -1);
+    await t.mutation(op.closeLoan, { loanId, outcome: "notReturned" });
+    const before = { state: await state(t), audit: await auditRows(t) };
+    for (const outcome of ["notReturned", "returned"] as const) expect(await convexCode(t.mutation(op.closeLoan, { loanId, outcome }))).toEqual({ code: "CONFLICT" });
+    expect({ state: await state(t), audit: await auditRows(t) }).toEqual(before);
+  });
+
+  it("a missing loan is NOT_FOUND; an unknown outcome or a bad id is rejected by the validator; nothing changes", async () => {
+    const { t, ids } = await setup();
+    const loanId = await seedLoan(t, await seedTool(t, ids.owner), ids.other, "approved", -5, -1);
+    const gone = await seedLoan(t, await seedTool(t, ids.owner), ids.other, "approved", -5, -1);
+    await t.run((ctx) => ctx.db.delete(gone));
+    const before = { state: await state(t), audit: await auditRows(t) };
+    expect(await convexCode(t.mutation(op.closeLoan, { loanId: gone, outcome: "returned" }))).toEqual({ code: "NOT_FOUND" });
+    await expect(t.mutation(op.closeLoan, { loanId, outcome: "cancelled" } as never)).rejects.toThrow();
+    await expect(t.mutation(op.closeLoan, { loanId: ids.owner, outcome: "returned" } as never)).rejects.toThrow();
+    expect({ state: await state(t), audit: await auditRows(t) }).toEqual(before);
+  });
+
+  it("is internal, so no client can reach it (only `npx convex run` with the admin key)", () => {
+    const fn = operatorModule.closeLoan as unknown as { isInternal?: boolean; isPublic?: boolean };
+    expect(fn.isInternal).toBe(true);
+    expect(fn.isPublic).not.toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
 describe("operator: anonymizeUser (spec 6.8)", () => {
+  // A lender's loan in progress can only be closed by its lender, who acts through getCaller, which an anonymized
+  // row fails. So anonymize refuses until the operator has closed them with closeLoan.
+  it.each([
+    ["in progress, starting today", 0, 2],
+    ["in progress, started earlier", -2, 1],
+    ["overdue", -10, -3],
+  ])("is refused (CONFLICT) while the user lends a loan %s; nothing changes and the log names the loan", async (_label, start, end) => {
+    const { t, ids } = await setup();
+    const toolId = await seedTool(t, ids.owner);
+    const loanId = await seedLoan(t, toolId, ids.other, "approved", start, end);
+    await seedLoan(t, toolId, ids.b2, "requested", 20, 21); // the cascade would decline it
+    const before = { state: await state(t), audit: await auditRows(t) };
+    const logs = captureLogs();
+    expect(await convexCode(t.mutation(op.anonymizeUser, { userId: ids.owner }))).toEqual({ code: "CONFLICT" });
+    expect({ state: await state(t), audit: await auditRows(t) }).toEqual(before);
+    expect(logs.filter((l) => l.fn === "operator.users.anonymize")).toEqual([
+      expect.objectContaining({ event: "authz.deny", actor: "operator", code: "CONFLICT", reason: expect.stringContaining(loanId) }),
+    ]);
+  });
+
+  it("the refusal lists every blocking loan, and only those", async () => {
+    const { t, ids } = await setup();
+    const toolId = await seedTool(t, ids.owner);
+    const blocking = [await seedLoan(t, toolId, ids.other, "approved", 0, 1), await seedLoan(t, toolId, ids.b2, "approved", -9, -4)];
+    const notBlocking = [
+      await seedLoan(t, toolId, ids.other, "approved", 3, 4), // future: the cascade cancels it
+      await seedLoan(t, toolId, ids.other, "returned", -20, -15),
+      await seedLoan(t, toolId, ids.b2, "notReturned", -30, -25),
+      await seedLoan(t, await seedTool(t, ids.other), ids.owner, "approved", -1, 1), // borrowed, not lent
+    ];
+    const logs = captureLogs();
+    expect(await convexCode(t.mutation(op.anonymizeUser, { userId: ids.owner }))).toEqual({ code: "CONFLICT" });
+    const reason = String(logs.find((l) => l.fn === "operator.users.anonymize")!.reason);
+    for (const id of blocking) expect(reason).toContain(id);
+    for (const id of notBlocking) expect(reason).not.toContain(id);
+  });
+
+  it("loans the user borrows (in progress or overdue) don't block, and their lender can still close them", async () => {
+    const { t, ids } = await setup();
+    const toolId = await seedTool(t, ids.other);
+    const prog = await seedLoan(t, toolId, ids.owner, "approved", -1, 1);
+    const overdue = await seedLoan(t, toolId, ids.owner, "approved", -6, -2);
+    expect(await t.mutation(op.anonymizeUser, { userId: ids.owner })).toEqual({ declined: 0, cancelled: 0, removedTools: 0 });
+    expect(await states(t, { prog, overdue })).toEqual({ prog: ["approved", 1], overdue: ["approved", 1] });
+    expect(await act(t, "other").mutation(api.loans.markReturned, { loanId: prog })).toMatchObject({ ok: true });
+    expect(await act(t, "other").mutation(api.loans.markNotReturned, { loanId: overdue })).toMatchObject({ ok: true });
+  });
+
+  it("clears suspensionReason (personal text) but keeps the suspension; the suspension's audit row keeps its reason", async () => {
+    const { t, ids } = await setup();
+    await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.owner, reason: "lent a ladder to Bob Smith" });
+    expect(await t.mutation(op.anonymizeUser, { userId: ids.owner })).toMatchObject({ removedTools: 0 });
+    const u = await getUser(t, ids.owner);
+    expect(u).not.toHaveProperty("suspensionReason");
+    expect(u).toMatchObject({ suspendedAt: NOWISH, suspendedBy: ids.admin, anonymizedAt: NOWISH });
+    // By design: audit rows are append-only (spec §6.2); the README's erasure steps say so.
+    expect(await rowsFor(t, "admin.users.suspend")).toEqual([allowRow(ids.admin, "admin.users.suspend", "users", ids.owner, "lent a ladder to Bob Smith")]);
+    // Still suspended after users.ensure reactivates the row.
+    expect(await act(t, "owner").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    expect(await convexCode(act(t, "owner").query(api.users.me, {}))).toEqual({ code: "ACCOUNT_SUSPENDED" });
+  });
+
   it("anonymizeUser wipes PII and shows deleted user", async () => {
     const { t, ids } = await setup();
     await patchUser(t, ids.owner, { trustedLender: true });
@@ -994,13 +1142,17 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     expect(await convexCode(t.mutation(op.setRole, { email: PEOPLE.owner.email, role: "admin" }))).toEqual({ code: "NOT_FOUND" });
   });
 
-  it("anonymizeUser cascades open loans and listings", async () => {
+  it("anonymizeUser cascades open loans and listings, once the operator has closed the user's lending in progress", async () => {
     const { t, ids } = await setup();
     const m = await mixedSeed(t, ids);
+    // The erasure runbook (README): close the lender's loans in progress first, then anonymize.
+    expect(await convexCode(t.mutation(op.anonymizeUser, { userId: ids.owner }))).toEqual({ code: "CONFLICT" });
+    expect(await t.mutation(op.closeLoan, { loanId: m.loans.lendToday, outcome: "returned" })).toEqual({ loanId: m.loans.lendToday, status: "returned" });
+    expect(await t.mutation(op.closeLoan, { loanId: m.loans.lendOverdue, outcome: "notReturned" })).toEqual({ loanId: m.loans.lendOverdue, status: "notReturned" });
     expect(await t.mutation(op.anonymizeUser, { userId: ids.owner })).toEqual({ declined: 2, cancelled: 3, removedTools: 2 });
     const allow = await rowsFor(t, "operator.users.anonymize");
     expect(allow).toEqual([operatorRow("operator.users.anonymize", ids.owner, "role user -> user, trustedLender false -> false")]);
-    await expectUserCascade(t, ids, m, "anonymize", { actor: "operator" }, allow[0].requestId);
+    await expectUserCascade(t, ids, m, "anonymize", { actor: "operator" }, allow[0].requestId, { lendToday: ["returned", 2], lendOverdue: ["notReturned", 2] });
     for (const id of [m.tools.uDrill, m.tools.uSaw]) {
       const tool = await getTool(t, id);
       expect(tool).toMatchObject({ removedAt: NOWISH, removalReason: "account_anonymized" });

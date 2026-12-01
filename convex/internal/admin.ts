@@ -8,6 +8,7 @@ import type { Doc } from "../_generated/dataModel";
 import { closeOpenActivity, suspendAccount, unsuspendAccount } from "../lib/cascade";
 import { AppError } from "../lib/errors";
 import { operatorMutation } from "../lib/functions";
+import { transition } from "../lib/notify";
 import { cleanReason } from "../lib/validation";
 
 // Anonymized rows never count, even if a stale email lingers on one. The reasons name no email (it is PII).
@@ -73,15 +74,46 @@ export const unsuspendUser = operatorMutation({
 export const anonymizeUser = operatorMutation({
   action: "operator.users.anonymize",
   args: { userId: v.id("users") },
-  check: async ({ db }, { userId }) => {
+  check: async ({ db, today }, { userId }) => {
     const u = await db.get(userId);
     if (u === null) throw new AppError("NOT_FOUND", `user ${userId} not found`);
     if (u.anonymizedAt !== undefined) throw new AppError("CONFLICT", `user ${userId} already anonymized`);
+    // Only the lender closes a loan in progress, and an anonymized lender can't call in, so it would stay open
+    // forever. Loans they borrow don't block: their lender still closes those.
+    const lending = await db
+      .query("loans")
+      .withIndex("by_lender", (q) => q.eq("lenderId", userId))
+      .collect();
+    const open = lending.filter((l) => l.status === "approved" && l.startDate <= today).map((l) => l._id);
+    if (open.length > 0) throw new AppError("CONFLICT", `user ${userId} lends loans in progress, close them with closeLoan first: ${open.join(", ")}`);
     return { audit: { targetType: "users", targetId: userId, reason: `role ${u.role} -> user, trustedLender ${u.trustedLender} -> false` } };
   },
   run: async ({ db, now, today, requestId }, { userId }) => {
     const out = await closeOpenActivity(db, userId, { mode: "anonymize", now, today, requestId, actor: "operator" });
-    await db.patch(userId, { email: undefined, displayName: undefined, anonymizedAt: now, role: "user", trustedLender: false });
+    // suspendedAt and suspendedBy stay, so a reactivated row is still suspended; the reason is free text and goes.
+    await db.patch(userId, { email: undefined, displayName: undefined, suspensionReason: undefined, anonymizedAt: now, role: "user", trustedLender: false });
     return out;
+  },
+});
+
+// Closes a loan in progress that its lender can't: a suspended lender, or one about to be anonymized (spec §6.8).
+// The same rules as loans.markReturned and loans.markNotReturned, and like them it notifies nobody.
+export const closeLoan = operatorMutation({
+  action: "loans.operator_close",
+  args: { loanId: v.id("loans"), outcome: v.union(v.literal("returned"), v.literal("notReturned")) },
+  check: async ({ db, today }, { loanId, outcome }) => {
+    const loan = await db.get(loanId);
+    if (loan === null) throw new AppError("NOT_FOUND", `loan ${loanId} not found`);
+    const conflict = (why: string): never => {
+      throw new AppError("CONFLICT", `loan ${loanId}: ${why}`);
+    };
+    if (loan.status !== "approved") conflict(`cannot close a ${loan.status} loan`);
+    if (loan.startDate > today) conflict("loan has not started");
+    if (outcome === "notReturned" && loan.endDate >= today) conflict("loan is not overdue");
+    return { audit: { targetType: "loans", targetId: loanId, reason: `approved -> ${outcome}` }, loan };
+  },
+  run: async ({ db, now }, { outcome }, { loan }) => {
+    await transition(db, loan, outcome === "returned" ? { status: "returned", returnedAt: now } : { status: "notReturned" }, now);
+    return { loanId: loan._id, status: outcome };
   },
 });

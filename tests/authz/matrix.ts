@@ -317,6 +317,10 @@ export const OPERATOR_FUNCTIONS: OperatorFn[] = [
   },
   {
     fn: "internal.admin.anonymizeUser",
-    rule: `Missing user NOT_FOUND, already anonymized CONFLICT. In one transaction ${USER_CASCADE}; their live listings are soft-removed with reason account_anonymized; then email and displayName are cleared, role is reset to user and trustedLender to false (least privilege: a reactivated row comes back unprivileged), and anonymizedAt is set; the allow row records the privilege change. One audit row per closed loan (loans.cascade_anonymize) and per removed listing (tools.cascade_anonymize). The user's next call is NOT_PROVISIONED until users.ensure reactivates them.`,
+    rule: `Missing user NOT_FOUND, already anonymized CONFLICT. Also CONFLICT while the user is the lender on an approved loan with startDate <= today (in progress or overdue), because only the lender can close it; the log reason lists those loan ids, and the operator closes them with closeLoan first. Loans the user borrows don't block. In one transaction ${USER_CASCADE}; their live listings are soft-removed with reason account_anonymized; then email, displayName and suspensionReason are cleared (a suspension itself stays), role is reset to user and trustedLender to false (least privilege: a reactivated row comes back unprivileged), and anonymizedAt is set; the allow row records the privilege change. One audit row per closed loan (loans.cascade_anonymize) and per removed listing (tools.cascade_anonymize). The user's next call is NOT_PROVISIONED until users.ensure reactivates them.`,
+  },
+  {
+    fn: "internal.admin.closeLoan",
+    rule: "Closes an approved loan whose startDate <= today as returned (sets returnedAt), or as notReturned once overdue (endDate < today); any other state CONFLICT, missing loan NOT_FOUND. The same rules as loans.markReturned and loans.markNotReturned, for a lender who can't act (suspended, or about to be anonymized). Goes through the loan transition (version bump) and notifies nobody. Audited as loans.operator_close with reason approved -> <outcome>. Returns loanId and the new status.",
   },
 ];

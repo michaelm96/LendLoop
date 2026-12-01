@@ -1,7 +1,8 @@
 // Closes a tool's or a user's open activity inside the caller's transaction (spec §4.5, §4.8, §6.8). Runs from a
 // wrapper's `run`, so it only writes and never throws AppError. Every closed loan goes through transition() (version
 // bump + outbox) and gets its own audit row, like loans.auto_decline (ASVS 16.2.1, 16.3.3). Loans in progress are
-// never touched: their lender still closes them as returned or not returned.
+// never touched. A suspended lender's in-progress loans stay open until they are unsuspended or an operator closeLoan
+// runs; anonymizeUser refuses a user who still lends one (internal/admin.ts).
 import type { DatabaseWriter } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
