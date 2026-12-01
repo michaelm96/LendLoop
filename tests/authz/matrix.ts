@@ -146,7 +146,7 @@ export const MATRIX: Row[] = [
     fn: "loans.request",
     kind: "mutation",
     rule:
-      "Provisioned, non-suspended caller, on a live tool whose owner is not suspended (otherwise NOT_FOUND). Owner column: the tool's owner, who may not borrow their own tool (FORBIDDEN). Dates are validated (start today to 90 days ahead, at most 30 days); an overlapping requested loan by the same borrower on the tool is CONFLICT. Creates a requested loan and notifies the lender.",
+      "Provisioned, non-suspended caller, on a live tool whose owner is not suspended (otherwise NOT_FOUND). Owner column: the tool's owner, who may not borrow their own tool (FORBIDDEN). Dates are validated (start today to 90 days ahead, at most 30 days); an overlapping requested loan by the same borrower on the tool is CONFLICT, and so is any overlap (inclusive) with an approved loan on the tool, whoever borrows it, because those dates are booked. Creates a requested loan and notifies the lender.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "allow",

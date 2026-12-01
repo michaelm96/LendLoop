@@ -52,6 +52,9 @@ export const request = userMutation({
     validateLoanDates(args.startDate, args.endDate, today);
     const dup = (await loansOn(db, tool._id, "requested")).find((l) => l.borrowerId === user._id && overlaps(l, args));
     if (dup) throw new AppError("CONFLICT", `caller already has overlapping request ${dup._id}`);
+    // Booked dates (spec §4.2): approve would refuse this request anyway, so refuse it while the borrower can re-pick.
+    const booked = (await loansOn(db, tool._id, "approved")).find((l) => overlaps(l, args));
+    if (booked) throw new AppError("CONFLICT", `dates overlap approved loan ${booked._id}`);
     return { audit: { targetType: "loans" }, lenderId: tool.ownerId };
   },
   run: async ({ db, user, now }, { toolId, startDate, endDate }, { lenderId }) => {

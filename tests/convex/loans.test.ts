@@ -360,24 +360,65 @@ describe("loans.request", () => {
     expect(await allLoans(t)).toHaveLength(3);
   });
 
-  it.each(["approved", "declined", "cancelled", "returned", "notReturned"] as const)(
-    "an overlapping %s loan of the same borrower does not block",
-    async (status) => {
-      const { t, toolId, seed } = await setup();
-      await seed(status, "2026-12-12", "2026-12-15");
-      await requestOk(t, "borrower", toolId, "2026-12-12", "2026-12-15");
-    },
-  );
+  // Only an approved loan books dates; a closed one never blocks, whoever borrowed it.
+  it.each(["declined", "cancelled", "returned", "notReturned"] as const)("an overlapping %s loan does not block", async (status) => {
+    const { t, ids, toolId, seed } = await setup();
+    await seed(status, "2026-12-12", "2026-12-15");
+    await seed(status, "2026-12-12", "2026-12-15", { borrowerId: ids.b2 });
+    await requestOk(t, "borrower", toolId, "2026-12-12", "2026-12-15");
+  });
 
-  it("a re-request over the borrower's own approved loan is accepted, then refused at approval by the approved-overlap rule", async () => {
+  // Booked dates (spec §4.2): approve would always refuse such a request, so request refuses it up front.
+  it("a request overlapping an approved loan is CONFLICT on every overlap shape, with a deny row naming that loan", async () => {
+    const { t, ids, toolId, seed } = await setup();
+    const held = await seed("approved", "2026-12-12", "2026-12-15", { borrowerId: ids.b2 });
+    const overlapping = [
+      ["2026-12-12", "2026-12-15"], // the same dates
+      ["2026-12-15", "2026-12-17"], // same day as its end (inclusive)
+      ["2026-12-10", "2026-12-12"], // same day as its start
+      ["2026-12-13", "2026-12-14"], // contained
+      ["2026-12-11", "2026-12-16"], // contains it
+      ["2026-12-12", "2026-12-12"], // one day, its first
+      ["2026-12-15", "2026-12-15"], // one day, its last
+    ];
+    for (const [s, e] of overlapping) {
+      expect(await act(t, "borrower").mutation(api.loans.request, REQ(toolId, s, e))).toEqual({ ok: false, code: "CONFLICT" });
+    }
+    expect((await allLoans(t)).map((l) => l._id)).toEqual([held]);
+    expect(await outbox(t)).toEqual([]);
+    const rows = await rowsFor(t, "loans.request");
+    expect(rows).toEqual(overlapping.map(() => denyRow(ids.borrower, "loans.request")));
+    for (const r of rows) expect(r.reason).toContain(held);
+  });
+
+  it("the borrower's own approved loan blocks a re-request over its dates too (CONFLICT)", async () => {
     const { t, ids, toolId, seed } = await setup();
     const held = await seed("approved", "2026-12-12", "2026-12-15");
-    const again = await requestOk(t, "borrower", toolId, "2026-12-12", "2026-12-15");
-    const before = await Promise.all([getLoan(t, held), getLoan(t, again)]);
-    expect(await run(t, "lender", "approve", again)).toEqual({ ok: false, code: "CONFLICT" });
-    expect(await Promise.all([getLoan(t, held), getLoan(t, again)])).toEqual(before);
-    expect(await rowsFor(t, "loans.approve")).toEqual([{ ...denyRow(ids.lender, "loans.approve"), reason: `loan ${again}: overlaps approved loan ${held}` }]);
-    expect(await outbox(t)).toEqual([outRow(again, 1, "request_created", ids.lender)]);
+    expect(await act(t, "borrower").mutation(api.loans.request, REQ(toolId, "2026-12-12", "2026-12-15"))).toEqual({ ok: false, code: "CONFLICT" });
+    expect((await allLoans(t)).map((l) => l._id)).toEqual([held]);
+    expect(await outbox(t)).toEqual([]);
+  });
+
+  it("dates adjacent to an approved loan, and the same dates on another tool, are allowed", async () => {
+    const { t, ids, toolId, seed } = await setup();
+    await seed("approved", "2026-12-12", "2026-12-15", { borrowerId: ids.b2 });
+    const saw = await seedTool(t, ids.lender);
+    await requestOk(t, "borrower", toolId, "2026-12-10", "2026-12-11"); // ends the day before it starts
+    await requestOk(t, "borrower", toolId, "2026-12-16", "2026-12-18"); // starts the day after it ends
+    await requestOk(t, "borrower", saw, "2026-12-12", "2026-12-15");
+  });
+
+  it("dates free up once the approved loan is returned or cancelled", async () => {
+    const { t, ids, toolId, seed } = await setup();
+    const onLoan = await seed("approved", "2026-12-08", "2026-12-12", { borrowerId: ids.b2 });
+    const upcoming = await seed("approved", "2026-12-20", "2026-12-22", { borrowerId: ids.b3 });
+    for (const [s, e] of [["2026-12-11", "2026-12-13"], ["2026-12-21", "2026-12-21"]]) {
+      expect(await act(t, "borrower").mutation(api.loans.request, REQ(toolId, s, e))).toEqual({ ok: false, code: "CONFLICT" });
+    }
+    expect(await run(t, "lender", "markReturned", onLoan)).toEqual({ ok: true, data: null });
+    expect(await run(t, "b3", "cancel", upcoming)).toEqual({ ok: true, data: null });
+    await requestOk(t, "borrower", toolId, "2026-12-11", "2026-12-13");
+    await requestOk(t, "borrower", toolId, "2026-12-21", "2026-12-21");
   });
 
   it("the validator rejects smuggled fields and bad ids; nothing is stored", async () => {
