@@ -17,6 +17,8 @@ npm-debug.log*
 next-env.d.ts
 
 # tests
+# E2E sessions, TOTP secrets and per-run user ids (never commit)
+playwright/.auth/
 
 # keep the example env template
 !.env.local.example

@@ -1,4 +1,5 @@
 import { test, expect } from "@playwright/test";
+import { openApp, statePath } from "./harness";
 
 type Headers = Record<string, string>;
 
@@ -41,10 +42,14 @@ for (const path of ["/", "/session-tasks/setup-mfa"]) {
   });
 }
 
-// TODO(task-10): needs a signed-in session. Unauthenticated requests only see Clerk's redirect, so the
-// authenticated response's no-store (set in proxy.ts) is unverified. Use the P9 sign-in recipe in docs/spike/layer0-results.md.
-test.fixme("signed-in /tools response is no-store", async ({ request }) => {
-  const res = await request.get("/tools");
+// A signed-in response: only an authenticated request gets past Clerk's redirect to the page itself.
+test("signed-in /tools response is no-store", async ({ browser }) => {
+  const context = await browser.newContext({ storageState: statePath("lender") });
+  const page = await context.newPage();
+  await openApp(page, "/tools"); // the browser refreshes the 60 s session cookie first
+  const res = await page.request.get("/tools", { maxRedirects: 0 });
   expect(res.status()).toBe(200);
   expect(res.headers()["cache-control"]).toContain("no-store");
+  expectBaselineHeaders(res.headers());
+  await context.close();
 });
