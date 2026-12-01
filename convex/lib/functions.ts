@@ -49,43 +49,44 @@ function readOnly(db: DatabaseWriter): DatabaseReader {
 const actorOf = (e: AppError, user: Doc<"users"> | undefined) =>
   user?._id ?? (e instanceof SuspendedCallerError ? e.actorId : undefined);
 
-export function publicQuery<A extends PropertyValidators, R>(def: {
-  args: A;
-  handler: (ctx: { db: DatabaseReader; now: number; today: string }, args: ObjectType<A>) => Promise<R>;
-}): RegisteredQuery<"public", ObjectType<A>, Promise<R>> {
-  const q = query({
-    args: def.args,
-    handler: (ctx, args: ObjectType<A>) => {
-      const now = Date.now();
-      return def.handler({ db: ctx.db, now, today: todayUtc(now) }, args);
-    },
-  });
-  return tag(q as RegisteredQuery<"public", ObjectType<A>, Promise<R>>, "publicQuery");
+// Only wrapper-made ConvexErrors may reach a client: Convex never redacts a ConvexError's data.
+// Other errors pass through unchanged (Convex redacts their message). Callers always rethrow the
+// result, so a mutation still rolls back.
+function masked(e: unknown, requestId: string, fn: string): unknown {
+  if (!(e instanceof ConvexError)) return e;
+  log("error", "wrapper.foreign_convex_error", { requestId, fn });
+  return new Error("internal error");
 }
 
+type PublicCtx = { db: DatabaseReader; now: number; today: string };
+
 // Queries can't write, so every decision goes to a log line (spec §6.3, ASVS 16.3.2). A deny throws
-// ConvexError({code}): Convex redacts other errors' messages, and the reason must stay server-side.
+// ConvexError({code}) and nothing else: the reason stays server-side. publicQuery makes no access
+// decision, so it logs denies (handler AppErrors) but not allows.
 function decidedQuery<A extends PropertyValidators, R>(
   kind: string,
-  admin: boolean,
+  access: "public" | "user" | "admin",
   action: string | undefined,
-  def: QueryDef<A, R>,
+  args: A,
+  handler: (ctx: PublicCtx, user: Doc<"users"> | undefined, args: ObjectType<A>) => Promise<R>,
 ): RegisteredQuery<"public", ObjectType<A>, Promise<R>> {
   const q = query({
-    args: def.args,
-    handler: async (ctx, args: ObjectType<A>): Promise<R> => {
+    args,
+    handler: async (ctx, a: ObjectType<A>): Promise<R> => {
       const requestId = crypto.randomUUID();
       const now = Date.now();
       const fn = action ?? (await ctx.meta.getFunctionMetadata()).name;
       let user: Doc<"users"> | undefined;
       try {
-        user = await getCaller(ctx);
-        if (admin) assertAdmin(user);
-        const out = await def.handler({ db: ctx.db, user, now, today: todayUtc(now) }, args);
-        log("info", "authz.allow", { requestId, fn, actorId: user._id, decision: "allow" });
+        if (access !== "public") {
+          user = await getCaller(ctx);
+          if (access === "admin") assertAdmin(user);
+        }
+        const out = await handler({ db: ctx.db, now, today: todayUtc(now) }, user, a);
+        if (user) log("info", "authz.allow", { requestId, fn, actorId: user._id, decision: "allow" });
         return out;
       } catch (e) {
-        if (!(e instanceof AppError)) throw e;
+        if (!(e instanceof AppError)) throw masked(e, requestId, fn);
         log("warn", "authz.deny", { requestId, fn, actorId: actorOf(e, user), decision: "deny", code: e.code, reason: e.reason });
         throw new ConvexError({ code: e.code });
       }
@@ -94,16 +95,25 @@ function decidedQuery<A extends PropertyValidators, R>(
   return tag(q as RegisteredQuery<"public", ObjectType<A>, Promise<R>>, kind);
 }
 
+export function publicQuery<A extends PropertyValidators, R>(def: {
+  args: A;
+  handler: (ctx: PublicCtx, args: ObjectType<A>) => Promise<R>;
+}) {
+  return decidedQuery("publicQuery", "public", undefined, def.args, (ctx, _user, a) => def.handler(ctx, a));
+}
+
+// For "user" and "admin" access, decidedQuery has resolved the caller before the handler runs.
 export function userQuery<A extends PropertyValidators, R>(def: QueryDef<A, R>) {
-  return decidedQuery("userQuery", false, undefined, def);
+  return decidedQuery("userQuery", "user", undefined, def.args, (ctx, user, a) => def.handler({ ...ctx, user: user! }, a));
 }
 
 export function adminQuery<A extends PropertyValidators, R>(def: QueryDef<A, R> & { action: string }) {
-  return decidedQuery("adminQuery", true, def.action, def);
+  return decidedQuery("adminQuery", "admin", def.action, def.args, (ctx, user, a) => def.handler({ ...ctx, user: user! }, a));
 }
 
 // check (reader-only) decides; run (writer) acts. A deny commits only its audit row, because check
-// had nothing it could write with. Non-AppError throws propagate: rollback, generic client error.
+// had nothing it could write with. Non-AppError throws propagate (foreign ConvexErrors masked):
+// rollback, generic client error.
 function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
   kind: string,
   admin: boolean,
@@ -124,7 +134,7 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
         if (admin) assertAdmin(user);
         plan = await def.check({ db, user, now, today }, args);
       } catch (e) {
-        if (!(e instanceof AppError)) throw e;
+        if (!(e instanceof AppError)) throw masked(e, requestId, def.action);
         const actorId = actorOf(e, user);
         log("warn", "authz.deny", { requestId, fn: def.action, actorId, decision: "deny", code: e.code, reason: e.reason });
         // Audit rows only for callers with a users row. UNAUTHENTICATED and NOT_PROVISIONED are log-only,
@@ -142,8 +152,14 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
         }
         return { ok: false, code: e.code };
       }
-      const data = await def.run({ db: ctx.db, user, now, today, scheduler: ctx.scheduler }, args, plan);
-      const target = def.auditTarget ? def.auditTarget(data, plan) : plan.audit;
+      let data: O;
+      let target: Plan["audit"];
+      try {
+        data = await def.run({ db: ctx.db, user, now, today, scheduler: ctx.scheduler }, args, plan);
+        target = def.auditTarget ? def.auditTarget(data, plan) : plan.audit;
+      } catch (e) {
+        throw masked(e, requestId, def.action); // always rethrow: the transaction must roll back
+      }
       await writeAudit(ctx.db, {
         requestId,
         actorId: user._id,
@@ -185,7 +201,12 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
         log("warn", "authz.deny", { requestId, fn: def.action, decision: "deny", code: "UNAUTHENTICATED", reason: "no identity" });
         return { ok: false, code: "UNAUTHENTICATED" };
       }
-      const data = await def.handler({ db: ctx.db, identity, now: Date.now(), requestId }, args);
+      let data: R;
+      try {
+        data = await def.handler({ db: ctx.db, identity, now: Date.now(), requestId }, args);
+      } catch (e) {
+        throw masked(e, requestId, def.action);
+      }
       log("info", "authz.allow", { requestId, fn: def.action, subject: identity.subject, decision: "allow" });
       return { ok: true, data };
     },

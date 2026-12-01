@@ -1,9 +1,9 @@
 // Test-only harness: mounted into convexTest's module map by wrappers.test.ts under the fake path
 // "convex/testProbe". It lives under tests/ so it is never deployed (no-raw-exports.test.ts pins that).
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import type { DatabaseWriter } from "../../convex/_generated/server";
 import type { Id } from "../../convex/_generated/dataModel";
-import { adminMutation, adminQuery, userMutation, userQuery } from "../../convex/lib/functions";
+import { adminMutation, adminQuery, identityMutation, publicQuery, userMutation, userQuery } from "../../convex/lib/functions";
 import { AppError, type ErrorCode } from "../../convex/lib/errors";
 
 export const WRITER_METHODS = ["insert", "patch", "replace", "delete"] as const;
@@ -37,12 +37,13 @@ export const allow = userMutation({
 // A create: the new id only exists after run, so auditTarget supplies it to the allow row.
 export const create = userMutation({
   action: "probe.create",
-  args: { failAudit: v.optional(v.union(v.literal("error"), v.literal("appError"))) },
+  args: { failAudit: v.optional(v.union(v.literal("error"), v.literal("appError"), v.literal("convexError"))) },
   check: async (_ctx, args) => ({ audit: { targetType: "tools" }, failAudit: args.failAudit }),
   run: async (ctx) => ({ id: await ctx.db.insert("tools", probeTool(ctx.user._id, ctx.now)) }),
   auditTarget: (out, plan) => {
     if (plan.failAudit === "error") throw new Error("probe bug in auditTarget");
     if (plan.failAudit === "appError") throw new AppError("CONFLICT", "auditTarget must not deny");
+    if (plan.failAudit === "convexError") throw new ConvexError({ secret: "S3CRET-auditTarget" });
     return { targetType: "tools", targetId: out.id };
   },
 });
@@ -106,5 +107,60 @@ export const userReadDenies = userQuery({
   args: {},
   handler: async (): Promise<null> => {
     throw new AppError("NOT_FOUND", "secret detail tool 123 owned by someone else");
+  },
+});
+
+// Foreign ConvexErrors (not made by a wrapper) must never reach the client: Convex does not redact their data.
+export const checkForeign = userMutation({
+  action: "probe.checkForeign",
+  args: {},
+  check: async (): Promise<{ audit: { targetType: string } }> => {
+    throw new ConvexError({ secret: "S3CRET-check" });
+  },
+  run: async () => null,
+});
+
+export const runForeign = userMutation({
+  action: "probe.runForeign",
+  args: {},
+  check: async () => ({ audit: { targetType: "tools" } }),
+  run: async (ctx) => {
+    await ctx.db.insert("tools", probeTool(ctx.user._id, ctx.now));
+    throw new ConvexError("S3CRET-run");
+  },
+});
+
+export const queryForeign = userQuery({
+  args: {},
+  handler: async (): Promise<null> => {
+    throw new ConvexError({ secret: "S3CRET-query" });
+  },
+});
+
+export const identityForeign = identityMutation({
+  action: "probe.identityForeign",
+  args: {},
+  handler: async (ctx) => {
+    await ctx.db.insert("usedNonces", { nonce: "probe", expiresAt: ctx.now });
+    throw new ConvexError({ secret: "S3CRET-identity" });
+  },
+});
+
+export const publicRead = publicQuery({
+  args: {},
+  handler: async (ctx) => ({ today: ctx.today, users: (await ctx.db.query("users").collect()).length }),
+});
+
+export const publicDenies = publicQuery({
+  args: {},
+  handler: async (): Promise<null> => {
+    throw new AppError("INVALID_INPUT", "S3CRET public reason");
+  },
+});
+
+export const publicForeign = publicQuery({
+  args: {},
+  handler: async (): Promise<null> => {
+    throw new ConvexError({ secret: "S3CRET-public" });
   },
 });

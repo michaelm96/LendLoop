@@ -53,6 +53,7 @@ async function convexErrorOf(p: Promise<unknown>): Promise<ConvexError<{ code: s
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 describe("query wrappers", () => {
@@ -333,6 +334,101 @@ describe("mutation wrappers", () => {
   // Task 6 turns these into real tests once tools.update / tools.create exist.
   it.todo("deny writes audit row with decision deny and returns ok:false");
   it.todo("anonymous mutation writes no audit row");
+});
+
+// The client must see neither a ConvexError nor the secret; Convex never redacts ConvexError data.
+async function expectMasked(p: Promise<unknown>, secret: string) {
+  const e = await p.then(
+    () => {
+      throw new Error("expected rejection");
+    },
+    (err: unknown) => err,
+  );
+  expect(e).toBeInstanceOf(Error);
+  expect(e).not.toBeInstanceOf(ConvexError);
+  expect(`${String(e)} ${JSON.stringify((e as { data?: unknown }).data ?? null)}`).not.toContain(secret);
+}
+
+describe("foreign ConvexError masking", () => {
+  const foreignLine = (logs: Line[], fn: string) =>
+    logs.find((l) => l.event === "wrapper.foreign_convex_error" && l.fn === fn);
+
+  it("from check: masked, logged, and nothing written (not even a deny row)", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const before = await snapshot(t);
+    const logs = captureLogs();
+    await expectMasked(as(t, "owner").mutation(probe.checkForeign, {}), "S3CRET");
+    expect(await snapshot(t)).toEqual(before);
+    const line = foreignLine(logs, "probe.checkForeign");
+    expect(line).toMatchObject({ level: "error", _method: "error" });
+    expect(line!.requestId).toMatch(UUID);
+    expect(JSON.stringify(logs)).not.toContain("S3CRET");
+  });
+
+  it("from run: masked and run's write rolled back", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const before = await snapshot(t);
+    const logs = captureLogs();
+    await expectMasked(as(t, "owner").mutation(probe.runForeign, {}), "S3CRET");
+    expect(await snapshot(t)).toEqual(before);
+    expect(foreignLine(logs, "probe.runForeign")).toBeDefined();
+  });
+
+  it("from auditTarget: masked and the create rolled back", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const before = await snapshot(t);
+    await expectMasked(as(t, "owner").mutation(probe.create, { failAudit: "convexError" }), "S3CRET");
+    expect(await snapshot(t)).toEqual(before);
+  });
+
+  it("from a userQuery handler: masked and logged with fn", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const logs = captureLogs();
+    await expectMasked(as(t, "owner").query(probe.queryForeign, {}), "S3CRET");
+    expect(foreignLine(logs, "testProbe:queryForeign")).toBeDefined();
+  });
+
+  it("from an identityMutation handler: masked and rolled back", async () => {
+    const t = makeProbeT();
+    await expectMasked(as(t, "owner").mutation(probe.identityForeign, {}), "S3CRET");
+    expect(await snapshot(t)).toEqual(Object.fromEntries(TABLES.map((n) => [n, []])));
+  });
+
+  it("from a publicQuery handler: masked", async () => {
+    const t = makeProbeT();
+    await expectMasked(t.query(probe.publicForeign, {}), "S3CRET");
+  });
+});
+
+describe("publicQuery", () => {
+  it("anonymous allow returns data with a UTC today and logs no decision", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.UTC(2026, 11, 31, 23, 59, 59));
+    const t = makeProbeT();
+    await seedUsers(t);
+    const logs = captureLogs();
+    expect(await t.query(probe.publicRead, {})).toEqual({ today: "2026-12-31", users: 3 });
+    expect(logs.filter((l) => String(l.event).startsWith("authz."))).toEqual([]);
+  });
+
+  it("an AppError becomes ConvexError with data exactly {code}; the reason only goes to the log", async () => {
+    const t = makeProbeT();
+    const logs = captureLogs();
+    const err = await convexErrorOf(t.query(probe.publicDenies, {}));
+    expect(err.data).toEqual({ code: "INVALID_INPUT" });
+    expect(Object.keys(err.data)).toEqual(["code"]);
+    expect(`${err.message} ${JSON.stringify(err.data)}`).not.toContain("S3CRET");
+    expect(logs.find((l) => l.event === "authz.deny")).toMatchObject({
+      fn: "testProbe:publicDenies",
+      decision: "deny",
+      code: "INVALID_INPUT",
+      reason: "S3CRET public reason",
+    });
+  });
 });
 
 describe("log encoder", () => {
