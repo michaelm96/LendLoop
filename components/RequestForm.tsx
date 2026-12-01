@@ -1,0 +1,76 @@
+"use client";
+import { useMutation } from "convex/react";
+import { useId, useState, type FormEvent } from "react";
+import { api } from "../convex/_generated/api";
+import type { Id } from "../convex/_generated/dataModel";
+import { addDays, isIsoDate } from "../convex/lib/dates";
+import { LIMITS } from "../convex/lib/domain";
+import { btnPrimary, field } from "../lib/ui";
+import { ResultMessage, useSubmit } from "./ResultMessage";
+
+// `today` is the server's UTC date (users.me), not the browser's, so a user ahead of UTC never picks a date the
+// server calls past (Review Focus 1). The pickers mirror the server's limits; the server still decides.
+export default function RequestForm({ toolId, toolName, today }: { toolId: Id<"tools">; toolName: string; today: string }) {
+  const request = useMutation(api.loans.request);
+  const { pending, outcome, submit } = useSubmit();
+  const [start, setStart] = useState("");
+  const [end, setEnd] = useState("");
+  const [invalid, setInvalid] = useState(false);
+  const id = useId();
+  // A typed six-digit year is a valid input value but not an ISO date, and addDays would throw on it.
+  const endMin = isIsoDate(start) ? start : today;
+
+  async function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    setInvalid(false);
+    const r = await submit(() => request({ toolId, startDate: start, endDate: end }), "Request sent.");
+    if (r?.ok) {
+      setStart("");
+      setEnd("");
+    } else if (r?.code === "INVALID_INPUT") setInvalid(true);
+  }
+
+  return (
+    <form onSubmit={onSubmit} aria-label={`Request ${toolName}`} className="space-y-2">
+      <div className="flex flex-wrap items-end gap-3">
+        <div>
+          <label htmlFor={`${id}-start`} className="block text-sm font-medium">
+            Start date
+          </label>
+          <input
+            id={`${id}-start`}
+            type="date"
+            required
+            min={today}
+            max={addDays(today, LIMITS.bookAheadMaxDays)}
+            value={start}
+            onChange={(e) => setStart(e.target.value)}
+            aria-invalid={invalid}
+            className={field}
+          />
+        </div>
+        <div>
+          <label htmlFor={`${id}-end`} className="block text-sm font-medium">
+            End date
+          </label>
+          <input
+            id={`${id}-end`}
+            type="date"
+            required
+            min={endMin}
+            max={addDays(endMin, LIMITS.loanMaxDays - 1)}
+            value={end}
+            onChange={(e) => setEnd(e.target.value)}
+            aria-invalid={invalid}
+            className={field}
+          />
+        </div>
+        <button type="submit" disabled={pending} className={btnPrimary}>
+          Request<span className="sr-only"> {toolName}</span>
+        </button>
+      </div>
+      <p className="text-xs">Up to {LIMITS.loanMaxDays} days, starting within {LIMITS.bookAheadMaxDays} days. Dates are in UTC.</p>
+      <ResultMessage outcome={outcome} />
+    </form>
+  );
+}

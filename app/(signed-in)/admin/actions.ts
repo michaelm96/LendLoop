@@ -1,0 +1,61 @@
+"use server";
+// Suspension (spec §4.8): Convex first, because its flag is authoritative and immediate; then the Clerk ban, which
+// revokes sessions and blocks sign-in. Clerk is called only after Convex returns ok, and only with the clerkUserId
+// Convex returned, never an id from the client. Convex checks the admin role on every call.
+import { auth, clerkClient } from "@clerk/nextjs/server";
+import { fetchMutation, fetchQuery } from "convex/nextjs";
+import { api } from "../../../convex/_generated/api";
+import type { Id } from "../../../convex/_generated/dataModel";
+import type { Result } from "../../../convex/lib/errors";
+import { log } from "../../../convex/lib/log";
+import { codeOf } from "../../../lib/errorMessages";
+
+export type AdminActionResult = { ok: boolean; code?: string; clerk: "done" | "failed" | "skipped" };
+
+const skipped = (code?: string): AdminActionResult => (code === undefined ? { ok: false, clerk: "skipped" } : { ok: false, code, clerk: "skipped" });
+
+// data null: Convex says there is nothing for Clerk to do.
+type ConvexStep = (token: string, userId: Id<"users">) => Promise<Result<{ clerkUserId: string } | null>>;
+
+async function convexThenClerk(userId: unknown, op: "ban" | "unban", convex: ConvexStep): Promise<AdminActionResult> {
+  // Server action arguments come straight from the client: check the types before anything else.
+  if (typeof userId !== "string") return skipped("INVALID_INPUT");
+  const token = await (await auth()).getToken();
+  if (!token) return skipped("UNAUTHENTICATED");
+  let r: Awaited<ReturnType<ConvexStep>>;
+  try {
+    r = await convex(token, userId as Id<"users">);
+  } catch (e) {
+    const code = codeOf(e); // queries deny by throwing ConvexError({ code })
+    if (code === undefined) log("error", "admin.action.failed", { op, userId, error: e instanceof Error ? e.name : typeof e });
+    return skipped(code);
+  }
+  if (!r.ok) return skipped(r.code);
+  if (r.data === null) return skipped("CONFLICT");
+  try {
+    const { users } = await clerkClient();
+    await (op === "ban" ? users.banUser(r.data.clerkUserId) : users.unbanUser(r.data.clerkUserId));
+    return { ok: true, clerk: "done" };
+  } catch (e) {
+    // The Convex change stands: the user is already locked out of (or back into) LendLoop. No PII in the line.
+    log("error", "clerk.ban.failed", { op, userId, error: e instanceof Error ? e.name : typeof e });
+    return { ok: true, clerk: "failed" };
+  }
+}
+
+export async function suspendUserAction(userId: string, reason: string): Promise<AdminActionResult> {
+  if (typeof reason !== "string") return skipped("INVALID_INPUT");
+  return convexThenClerk(userId, "ban", (token, id) => fetchMutation(api.admin.suspendUser, { userId: id, reason }, { token }));
+}
+
+export async function unsuspendUserAction(userId: string): Promise<AdminActionResult> {
+  return convexThenClerk(userId, "unban", (token, id) => fetchMutation(api.admin.unsuspendUser, { userId: id }, { token }));
+}
+
+// Re-reads the suspension first, so a retry never bans someone an admin has since unsuspended (CONFLICT instead).
+export async function retryClerkBanAction(userId: string): Promise<AdminActionResult> {
+  return convexThenClerk(userId, "ban", async (token, id) => {
+    const s = await fetchQuery(api.admin.confirmSuspended, { userId: id }, { token });
+    return { ok: true, data: s.suspended ? { clerkUserId: s.clerkUserId } : null };
+  });
+}
