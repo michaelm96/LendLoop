@@ -30,7 +30,7 @@ export const allow = userMutation({
   },
   run: async (ctx, _args, plan) => {
     const id = await ctx.db.insert("tools", probeTool(ctx.user._id, ctx.now));
-    return { id, writerMethodsOnCheckDb: plan.writerMethodsOnCheckDb, today: ctx.today };
+    return { id, writerMethodsOnCheckDb: plan.writerMethodsOnCheckDb, today: ctx.today, requestId: ctx.requestId };
   },
 });
 

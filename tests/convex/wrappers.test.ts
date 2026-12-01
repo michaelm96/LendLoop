@@ -153,6 +153,8 @@ describe("mutation wrappers", () => {
       expect(rows).toHaveLength(1);
       const { requestId, at, ...rest } = rows[0];
       expect(requestId).toMatch(UUID);
+      // run sees the same requestId as the allow row, so rows it writes itself correlate with the call.
+      expect(res.data.requestId).toBe(requestId);
       expect(at - Date.UTC(2026, 11, 10, 23, 59)).toBeGreaterThanOrEqual(0);
       expect(at - Date.UTC(2026, 11, 10, 23, 59)).toBeLessThan(1000);
       expect(rest).toEqual({

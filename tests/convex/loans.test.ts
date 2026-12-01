@@ -88,6 +88,19 @@ const denyRow = (actorId: Id<"users">, action: string) => ({
   decision: "deny",
   reason: expect.any(String),
 });
+// One per auto-declined loan, written by the approving lender in the approve call (same requestId).
+const autoDeclineRow = (actorId: Id<"users">, declinedId: Id<"loans">, approvedId: Id<"loans">, requestId: string) => ({
+  ...META,
+  at: expect.any(Number),
+  requestId,
+  actorId,
+  actor: "user",
+  action: "loans.auto_decline",
+  targetType: "loans",
+  targetId: declinedId,
+  decision: "allow",
+  reason: `overlaps approved ${approvedId}`,
+});
 // The exact outbox row: references only, literal eventKey.
 const outRow = (loanId: Id<"loans">, version: number, kind: NotificationKind, recipientId: Id<"users">) => ({
   ...META,
@@ -217,6 +230,7 @@ describe("transition grid (action × status × role)", () => {
       expect(await outbox(t)).toEqual(cell.notify ? [outRow(id, 2, cell.notify[0], ids[cell.notify[1]])] : []);
       expect(rows).toEqual([allowRow(ids[role], ACTION[action], id)]);
     }
+    expect(await rowsFor(t, "loans.auto_decline")).toEqual([]);
   });
 });
 
@@ -398,7 +412,9 @@ describe("loans.approve", () => {
     expect(rows.filter((r) => r.kind === "request_approved")).toHaveLength(1);
     expect(rows.filter((r) => r.kind === "request_auto_declined")).toHaveLength(1);
     expect(new Set(rows.map((r) => r.eventKey)).size).toBe(rows.length);
-    expect(await rowsFor(t, "loans.approve")).toEqual([allowRow(ids.lender, "loans.approve", a)]);
+    const approveRows = await rowsFor(t, "loans.approve");
+    expect(approveRows).toEqual([allowRow(ids.lender, "loans.approve", a)]);
+    expect(await rowsFor(t, "loans.auto_decline")).toEqual([autoDeclineRow(ids.lender, b, a, approveRows[0].requestId)]);
   });
 
   it("auto-decline edges: touching, contained and containing requests are declined and each borrower notified; adjacent, other-tool and closed loans are untouched", async () => {
@@ -434,7 +450,51 @@ describe("loans.approve", () => {
     const rows = await outbox(t);
     expect(rows).toHaveLength(expected.length);
     expect(rows).toEqual(expect.arrayContaining(expected));
-    expect(await rowsFor(t, "loans.approve")).toEqual([allowRow(ids.lender, "loans.approve", a)]);
+    const approveRows = await rowsFor(t, "loans.approve");
+    expect(approveRows).toEqual([allowRow(ids.lender, "loans.approve", a)]);
+    const audited = await rowsFor(t, "loans.auto_decline");
+    expect(audited).toHaveLength(4);
+    expect(audited).toEqual(
+      expect.arrayContaining(Object.values(declined).map((id) => autoDeclineRow(ids.lender, id, a, approveRows[0].requestId))),
+    );
+  });
+
+  // Defense in depth (spec §4.8 cascades can race or be missed): the rule must hold at the point of decision.
+  it.each([
+    ["the tool is soft-removed", "tool is removed"],
+    ["the tool is purged", "tool is removed"],
+    ["the tool's owner is suspended", "tool owner is suspended"],
+    ["the borrower is suspended", "borrower account is inactive"],
+    ["the borrower is anonymized", "borrower account is inactive"],
+    ["the borrower row is gone", "borrower account is inactive"],
+  ])("approve when %s returns CONFLICT; nothing is written", async (state, why) => {
+    const { t, ids, toolId, seed } = await setup();
+    // Normally the owner is the lender, whom getCaller already refuses while suspended (tested above). To reach the
+    // check itself, this case puts the loan on a tool owned by a suspended third user.
+    const onTool = state === "the tool's owner is suspended" ? await seedTool(t, ids.b3) : toolId;
+    const id = await seed("requested", "2026-12-12", "2026-12-14", { toolId: onTool });
+    const rival = await seed("requested", "2026-12-13", "2026-12-15", { toolId: onTool, borrowerId: ids.b2 });
+    if (state === "the tool is soft-removed") await t.run((ctx) => ctx.db.patch(toolId, { removedAt: 5 }));
+    if (state === "the tool is purged") await t.run((ctx) => ctx.db.delete(toolId));
+    if (state === "the tool's owner is suspended") await setSuspended(t, ids.b3, 5);
+    if (state === "the borrower is suspended") await setSuspended(t, ids.borrower, 5);
+    if (state === "the borrower is anonymized") await t.run((ctx) => ctx.db.patch(ids.borrower, { anonymizedAt: 5 }));
+    if (state === "the borrower row is gone") await t.run((ctx) => ctx.db.delete(ids.borrower));
+    const before = await Promise.all([getLoan(t, id), getLoan(t, rival)]);
+
+    expect(await run(t, "lender", "approve", id)).toEqual({ ok: false, code: "CONFLICT" });
+
+    expect(await Promise.all([getLoan(t, id), getLoan(t, rival)])).toEqual(before);
+    expect(await outbox(t)).toEqual([]);
+    expect(await rowsFor(t, "loans.approve")).toEqual([{ ...denyRow(ids.lender, "loans.approve"), reason: `loan ${id}: ${why}` }]);
+    expect(await rowsFor(t, "loans.auto_decline")).toEqual([]);
+  });
+
+  it("a healthy borrower and an active owner still approve (control for the re-checks)", async () => {
+    const { t, ids, seed } = await setup();
+    await setSuspended(t, ids.b2, 5); // an unrelated suspended user changes nothing
+    const id = await seed("requested", "2026-12-12", "2026-12-14");
+    expect(await run(t, "lender", "approve", id)).toEqual({ ok: true, data: { autoDeclined: 0 } });
   });
 
   it("approve on non-requested loan returns CONFLICT", async () => {

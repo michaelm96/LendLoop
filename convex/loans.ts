@@ -6,6 +6,7 @@ import { v } from "convex/values";
 import type { DatabaseReader, DatabaseWriter } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { NotificationKind } from "./schema";
+import { writeAudit } from "./lib/audit";
 import { assertLoanParty, ownerActive } from "./lib/authz";
 import { getAvailability } from "./lib/availability";
 import { rangesOverlap } from "./lib/dates";
@@ -103,6 +104,14 @@ export const approve = userMutation({
     const loan = await lenderLoan(db, user, loanId);
     if (loan.status !== "requested") conflict(loan, `cannot approve a ${loan.status} loan`);
     if (loan.startDate < today) conflict(loan, "start date has passed");
+    // Defense in depth: the removal and suspension cascades (spec §4.5, §4.8) can race or be missed, so the rule
+    // is re-checked here, at the point of decision.
+    const [tool, borrower] = await Promise.all([db.get(loan.toolId), db.get(loan.borrowerId)]);
+    if (tool === null || tool.removedAt !== undefined) conflict(loan, "tool is removed");
+    if (!(await ownerActive(db, tool))) conflict(loan, "tool owner is suspended");
+    if (borrower === null || borrower.suspendedAt !== undefined || borrower.anonymizedAt !== undefined) {
+      conflict(loan, "borrower account is inactive");
+    }
     // Spec §4.2, read in this same transaction (ASVS 2.3.4): concurrent approvals conflict and retry, then see these.
     if ((await getAvailability(db, loan.toolId, today)).state === "overdue") conflict(loan, "tool has an overdue loan");
     const clash = (await loansOn(db, loan.toolId, "approved")).find((l) => overlaps(l, loan));
@@ -110,10 +119,21 @@ export const approve = userMutation({
     const autoDecline = (await loansOn(db, loan.toolId, "requested")).filter((l) => l._id !== loan._id && overlaps(l, loan));
     return { audit: audit(loanId), loan, autoDecline };
   },
-  run: async ({ db, now }, _args, { loan, autoDecline }) => {
+  run: async ({ db, user, now, requestId }, _args, { loan, autoDecline }) => {
     await transition(db, loan, { status: "approved", decidedAt: now }, now, { kind: "request_approved", recipientId: loan.borrowerId });
     for (const l of autoDecline) {
       await transition(db, l, { status: "declined", decidedAt: now }, now, { kind: "request_auto_declined", recipientId: l.borrowerId });
+      // Each side-effect state change is attributable on its own (ASVS 16.2.1, 16.3.3).
+      await writeAudit(db, {
+        requestId,
+        actorId: user._id,
+        actor: "user",
+        action: "loans.auto_decline",
+        targetType: "loans",
+        targetId: l._id,
+        decision: "allow",
+        reason: `overlaps approved ${loan._id}`,
+      });
     }
     return { autoDeclined: autoDecline.length };
   },

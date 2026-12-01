@@ -14,7 +14,8 @@ import { log } from "./log";
 export const WRAPPER = Symbol.for("lendloop.wrapper");
 
 export type CheckCtx = { db: DatabaseReader; user: Doc<"users">; now: number; today: string };
-export type RunCtx = { db: DatabaseWriter; user: Doc<"users">; now: number; today: string; scheduler: Scheduler };
+// requestId matches the allow audit row, so any extra audit rows run writes correlate with the call.
+export type RunCtx = { db: DatabaseWriter; user: Doc<"users">; now: number; today: string; scheduler: Scheduler; requestId: string };
 // targetType names the table ("tools", "loans", "users").
 export type Plan = { audit: { targetType: string; targetId?: string } };
 
@@ -155,7 +156,7 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
       let data: O;
       let target: Plan["audit"];
       try {
-        data = await def.run({ db: ctx.db, user, now, today, scheduler: ctx.scheduler }, args, plan);
+        data = await def.run({ db: ctx.db, user, now, today, scheduler: ctx.scheduler, requestId }, args, plan);
         target = def.auditTarget ? def.auditTarget(data, plan) : plan.audit;
       } catch (e) {
         throw masked(e, requestId, def.action); // always rethrow: the transaction must roll back

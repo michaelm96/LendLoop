@@ -149,7 +149,7 @@ export const MATRIX: Row[] = [
   {
     fn: "loans.approve",
     kind: "mutation",
-    rule: `Owner column: the lender. Lender only (the borrower gets FORBIDDEN), while requested and startDate >= today, with no overlapping approved loan and no overdue approved loan on the tool (otherwise CONFLICT), all checked in the same transaction. Overlapping requested loans are auto-declined in that transaction; every affected borrower is notified. ${LOAN_NON_PARTY}`,
+    rule: `Owner column: the lender. Lender only (the borrower gets FORBIDDEN), while requested and startDate >= today, with no overlapping approved loan and no overdue approved loan on the tool (otherwise CONFLICT), all checked in the same transaction. Also CONFLICT if the tool is removed, its owner is suspended, or the borrower is suspended or anonymized (re-checked at decision time). Overlapping requested loans are auto-declined in that transaction; each one is audited as loans.auto_decline and its borrower notified. ${LOAN_NON_PARTY}`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "deny:NOT_FOUND",
