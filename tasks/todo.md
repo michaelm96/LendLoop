@@ -34,7 +34,8 @@ Plan: same file, Tasks 3–11
 ## Layer 3: Docs (submittable)
 - [ ] Full nonce-based Content Security Policy and the complete header set. Moved up from Layer 4 on 2026-12-01 because ASVS 3.4.3 is Level 2.
 - [ ] README: setup, env vars, architecture, security and data-minimization decisions
-- [ ] Production note
+- [ ] Production note (include: own Google OAuth client and consent screen; enterprise SSO via SAML/OIDC as the B2B next step; Clerk Pro for session timeouts)
+- [ ] README: manual check steps for Google sign-in two-factor enforcement (owner kept Google sign-in, 2026-12-02; it can't be covered by automated tests)
 - [ ] `docs/security/`: ASVS matrix (all 345 requirements), data classification, crypto inventory, logging inventory, secrets and rotation, sessions, risky components
 - [ ] Talking points for the application email's security/privacy note. The owner writes the email.
 

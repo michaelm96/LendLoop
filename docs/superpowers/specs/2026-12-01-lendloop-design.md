@@ -311,6 +311,15 @@ The README gets an exact list of Clerk dashboard settings to apply:
 - Session inactivity timeout and maximum lifetime (7.3.x), with the values documented in `docs/security/sessions.md`.
 - Bot protection on.
 
+**Google sign-in (owner decision 2026-12-02: keep).**
+- **What it is.** Clerk's "Sign in with Google" is enabled, using Clerk's shared development OAuth credentials.
+- **Two-factor still applies, checked by hand on 2026-12-02 on the hosted sign-in page.**
+  - A first Google sign-in is stopped at "Two-step verification setup / Add authenticator application". It does not land in the app.
+  - Cancelling that step and opening the account page does not let the user in; they must enroll an authenticator app.
+- **No automated tests.** Google blocks automated sign-ins, so this path can't be covered by automated tests. The ASVS matrix marks it **manually verified (2026-12-02), not in automated tests**, and the README gives the manual check steps.
+- **Account linking.** Clerk links a Google sign-in to an existing account when the email matches and Google has verified it. Inherited (6.8.x / 10.5.x).
+- **Production note.** Production needs the app's own Google Cloud OAuth client and consent screen, not Clerk's shared development credentials. Enterprise SSO (SAML or OIDC through the customer's identity provider) is the real B2B need and is listed as a future step.
+
 Sign-out appears on every authenticated page (7.4.4). Admins can end a user's sessions through a step-up-protected server action calling Clerk's Backend API (7.4.5). That one is owned, built in Layer 4.
 
 ### 6.11 Anti-automation (ASVS 2.4.1, 2.4.2)
