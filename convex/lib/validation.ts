@@ -45,3 +45,6 @@ export function validateLoanDates(start: string, end: string, today: string): vo
   if (end < start) bad("end date before start date");
   if (daysBetween(start, end) + 1 > LIMITS.loanMaxDays) bad("loan too long");
 }
+
+// Admin and operator reasons (listing removal, suspension): one line, 1-200 code points.
+export const cleanReason = (s: string) => cleanText(s, { min: 1, max: LIMITS.reasonMax, multiline: false });

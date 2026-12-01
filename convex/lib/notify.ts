@@ -1,5 +1,5 @@
 import type { DatabaseWriter } from "../_generated/server";
-import type { Id } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import type { NotificationKind } from "../schema";
 
 // Transactional outbox (spec §6.6): written in the same mutation as the loan transition. References only; the PII
@@ -24,4 +24,14 @@ export async function enqueueNotification(
     attempts: 0,
     nextAttemptAt: n.now,
   });
+}
+
+export type Notify = { kind: NotificationKind; recipientId: Id<"users"> };
+
+// Every loan transition goes through here: it bumps version, which keys the outbox rows it enqueues (spec §6.2).
+// Several recipients share one version; their eventKeys differ by recipient.
+export async function transition(db: DatabaseWriter, loan: Doc<"loans">, patch: Partial<Doc<"loans">>, now: number, ...notify: Notify[]) {
+  const version = loan.version + 1;
+  await db.patch(loan._id, { ...patch, version });
+  for (const n of notify) await enqueueNotification(db, { loanId: loan._id, version, now, ...n });
 }

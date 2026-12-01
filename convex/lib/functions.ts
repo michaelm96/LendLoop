@@ -1,8 +1,8 @@
-// The ONLY importer of query/mutation from _generated/server (tests/convex/no-raw-exports.test.ts enforces it).
-// Every public function is built here, so authorization, audit and logging can't be forgotten (spec §6.3).
+// The ONLY importer of query/mutation/internalMutation from _generated/server (tests/convex/no-raw-exports.test.ts
+// enforces it). Every function is built here, so authorization, audit and logging can't be forgotten (spec §6.3).
 import type { RegisteredMutation, RegisteredQuery, Scheduler, UserIdentity } from "convex/server";
 import { ConvexError, type ObjectType, type PropertyValidators } from "convex/values";
-import { mutation, query, type DatabaseReader, type DatabaseWriter } from "../_generated/server";
+import { internalMutation, mutation, query, type DatabaseReader, type DatabaseWriter } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
 import { SuspendedCallerError, assertAdmin, getCaller } from "./authz";
@@ -16,8 +16,8 @@ export const WRAPPER = Symbol.for("lendloop.wrapper");
 export type CheckCtx = { db: DatabaseReader; user: Doc<"users">; now: number; today: string };
 // requestId matches the allow audit row, so any extra audit rows run writes correlate with the call.
 export type RunCtx = { db: DatabaseWriter; user: Doc<"users">; now: number; today: string; scheduler: Scheduler; requestId: string };
-// targetType names the table ("tools", "loans", "users").
-export type Plan = { audit: { targetType: string; targetId?: string } };
+// targetType names the table ("tools", "loans", "users"). reason, if set, says what changed (e.g. the new role).
+export type Plan = { audit: { targetType: string; targetId?: string; reason?: string } };
 
 type MutationDef<A extends PropertyValidators, P extends Plan, O> = {
   action: string;
@@ -168,6 +168,7 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
         action: def.action,
         targetType: target.targetType,
         targetId: target.targetId,
+        reason: target.reason,
         decision: "allow",
       });
       return { ok: true, data };
@@ -213,4 +214,41 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
     },
   });
   return tag(m as RegisteredMutation<"public", ObjectType<A>, Promise<Result<R>>>, "identityMutation");
+}
+
+// Operator commands (spec §4.8, §4.9, §6.8): internal, so only `npx convex run` with the deployment admin key reaches
+// them. No caller identity exists; audit rows say actor "operator" with no actorId. A deny throws ConvexError({code})
+// so the CLI fails loudly, and the throw rolls the transaction back: an operator deny is a log line only.
+export function operatorMutation<A extends PropertyValidators, P extends Plan, O>(def: {
+  action: string;
+  args: A;
+  check: (ctx: { db: DatabaseReader; now: number; today: string }, args: ObjectType<A>) => Promise<P>; // read-only
+  run: (ctx: { db: DatabaseWriter; now: number; today: string; requestId: string }, args: ObjectType<A>, plan: P) => Promise<O>;
+}): RegisteredMutation<"internal", ObjectType<A>, Promise<O>> {
+  const m = internalMutation({
+    args: def.args,
+    handler: async (ctx, args: ObjectType<A>): Promise<O> => {
+      const requestId = crypto.randomUUID();
+      const now = Date.now();
+      const today = todayUtc(now);
+      let plan: P;
+      try {
+        plan = await def.check({ db: readOnly(ctx.db), now, today }, args);
+      } catch (e) {
+        if (!(e instanceof AppError)) throw masked(e, requestId, def.action);
+        log("warn", "authz.deny", { requestId, fn: def.action, actor: "operator", decision: "deny", code: e.code, reason: e.reason });
+        throw new ConvexError({ code: e.code });
+      }
+      let data: O;
+      try {
+        data = await def.run({ db: ctx.db, now, today, requestId }, args, plan);
+      } catch (e) {
+        throw masked(e, requestId, def.action);
+      }
+      const { targetType, targetId, reason } = plan.audit;
+      await writeAudit(ctx.db, { requestId, actor: "operator", action: def.action, targetType, targetId, reason, decision: "allow" });
+      return data;
+    },
+  });
+  return tag(m as RegisteredMutation<"internal", ObjectType<A>, Promise<O>>, "operatorMutation");
 }

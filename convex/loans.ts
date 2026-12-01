@@ -3,9 +3,8 @@
 // gets FORBIDDEN.
 import { paginationOptsValidator, type PaginationResult } from "convex/server";
 import { v } from "convex/values";
-import type { DatabaseReader, DatabaseWriter } from "./_generated/server";
+import type { DatabaseReader } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
-import type { NotificationKind } from "./schema";
 import { writeAudit } from "./lib/audit";
 import { assertLoanParty, ownerActive } from "./lib/authz";
 import { getAvailability } from "./lib/availability";
@@ -14,10 +13,8 @@ import { clampPage } from "./lib/domain";
 import { toLoanDto, type LoanDto } from "./lib/dto";
 import { AppError } from "./lib/errors";
 import { userMutation, userQuery } from "./lib/functions";
-import { enqueueNotification } from "./lib/notify";
+import { enqueueNotification, transition, type Notify } from "./lib/notify";
 import { validateLoanDates } from "./lib/validation";
-
-type Notify = { kind: NotificationKind; recipientId: Id<"users"> };
 
 const byId = { loanId: v.id("loans") };
 const audit = (loanId: Id<"loans">) => ({ targetType: "loans", targetId: loanId });
@@ -40,13 +37,6 @@ async function lenderLoan(db: DatabaseReader, user: Doc<"users">, loanId: Id<"lo
   assertLoanParty(user, loan);
   if (loan.lenderId !== user._id) throw new AppError("FORBIDDEN", `only the lender may act on loan ${loan._id}`);
   return loan;
-}
-
-// Every transition bumps version, which keys the outbox row it enqueues (spec §6.2).
-async function transition(db: DatabaseWriter, loan: Doc<"loans">, patch: Partial<Doc<"loans">>, now: number, notify?: Notify) {
-  const version = loan.version + 1;
-  await db.patch(loan._id, { ...patch, version });
-  if (notify) await enqueueNotification(db, { loanId: loan._id, version, now, ...notify });
 }
 
 export const request = userMutation({

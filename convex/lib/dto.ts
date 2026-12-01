@@ -74,3 +74,52 @@ export async function toLoanDto(db: DatabaseReader, l: Doc<"loans">, caller: Doc
     phase: loanPhase(l, today),
   };
 }
+
+// Admin views (spec §4 roles). Names only, never email: admins don't see it either.
+export type AdminLoanDto = {
+  id: Id<"loans">;
+  toolName: string;
+  lenderDisplayName: string;
+  borrowerDisplayName: string;
+  startDate: string;
+  endDate: string;
+  status: Doc<"loans">["status"];
+  phase: LoanDto["phase"];
+};
+
+export type AdminUserDto = {
+  id: Id<"users">;
+  displayName: string;
+  role: Doc<"users">["role"];
+  trustedLender: boolean;
+  anonymized: boolean;
+  suspended: boolean;
+};
+
+// Anonymization wins over any lingering name (spec §6.8); a row never named shows as "Neighbor".
+const partyName = (u: Doc<"users"> | null) => (u === null || u.anonymizedAt !== undefined ? "deleted user" : (u.displayName ?? "Neighbor"));
+
+export async function toAdminLoan(db: DatabaseReader, l: Doc<"loans">, today: string): Promise<AdminLoanDto> {
+  const [tool, lender, borrower] = await Promise.all([db.get(l.toolId), db.get(l.lenderId), db.get(l.borrowerId)]);
+  return {
+    id: l._id,
+    toolName: tool?.name ?? "removed tool",
+    lenderDisplayName: partyName(lender),
+    borrowerDisplayName: partyName(borrower),
+    startDate: l.startDate,
+    endDate: l.endDate,
+    status: l.status,
+    phase: loanPhase(l, today),
+  };
+}
+
+export function toAdminUser(u: Doc<"users">): AdminUserDto {
+  return {
+    id: u._id,
+    displayName: partyName(u),
+    role: u.role,
+    trustedLender: u.trustedLender,
+    anonymized: u.anonymizedAt !== undefined,
+    suspended: u.suspendedAt !== undefined,
+  };
+}

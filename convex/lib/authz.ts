@@ -22,6 +22,8 @@ export async function getCaller(ctx: { auth: Auth; db: DatabaseReader }): Promis
     .withIndex("by_token", (q) => q.eq("tokenIdentifier", identity.tokenIdentifier))
     .unique();
   if (user === null) throw new AppError("NOT_PROVISIONED", "identity has no users row");
+  // An anonymized row is no account until users.ensure reactivates it, which audits the return (spec §6.8).
+  if (user.anonymizedAt !== undefined) throw new AppError("NOT_PROVISIONED", `users row ${user._id} is anonymized`);
   if (user.suspendedAt !== undefined) throw new SuspendedCallerError(user._id);
   return user;
 }

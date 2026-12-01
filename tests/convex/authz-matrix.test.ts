@@ -1,8 +1,9 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ConvexError } from "convex/values";
-import { MATRIX, type Role } from "../authz/matrix";
+import { MATRIX, OPERATOR_FUNCTIONS, type Role } from "../authz/matrix";
 import { renderAuthzDoc } from "../authz/render";
+import { api } from "../../convex/_generated/api";
 import { WRAPPER } from "../../convex/lib/functions";
 import { makeT, seedUsers } from "./setup";
 
@@ -31,7 +32,7 @@ describe.each(MATRIX)("$fn", (row) => {
 });
 
 it("docs/security/authorization.md is generated from the matrix", () => {
-  const doc = renderAuthzDoc(MATRIX);
+  const doc = renderAuthzDoc(MATRIX, OPERATOR_FUNCTIONS);
   if (process.env.UPDATE_DOCS === "1") {
     mkdirSync(DOC_DIR, { recursive: true });
     writeFileSync(DOC, doc);
@@ -40,6 +41,8 @@ it("docs/security/authorization.md is generated from the matrix", () => {
 });
 
 // Matrix completeness (both directions) and kind restrictions, using the same wrapper tag as no-raw-exports.
+// Visibility comes from Convex's own registration flags, never from the file path: a public function placed under
+// internal/ still lands in the public set and fails the MATRIX comparison.
 const loaded = import.meta.glob(["../../convex/**/*.ts", "!../../convex/_generated/**"], { eager: true }) as Record<
   string,
   Record<string, unknown>
@@ -47,21 +50,41 @@ const loaded = import.meta.glob(["../../convex/**/*.ts", "!../../convex/_generat
 const tagged = Object.entries(loaded).flatMap(([path, mod]) =>
   Object.entries(mod)
     .filter(([, x]) => typeof x === "function" && WRAPPER in x)
-    .map(([name, x]) => ({
-      id: `${path.replace("../../convex/", "").replace(/\.ts$/, "").replace(/\//g, ".")}.${name}`,
-      kind: (x as unknown as Record<symbol, string>)[WRAPPER],
-    })),
+    .map(([name, x]) => {
+      const reg = x as unknown as { isPublic?: boolean; isInternal?: boolean };
+      return {
+        id: `${path.replace("../../convex/", "").replace(/\.ts$/, "").replace(/\//g, ".")}.${name}`,
+        kind: (x as unknown as Record<symbol, string>)[WRAPPER],
+        isPublic: reg.isPublic === true,
+        isInternal: reg.isInternal === true,
+      };
+    }),
 );
+const ids = (fs: typeof tagged) => fs.map((f) => f.id).sort();
+const OPS = OPERATOR_FUNCTIONS.map((o) => o.fn).sort();
 
 describe("matrix completeness", () => {
   it("scan is not vacuous", () => {
-    expect(tagged.map((f) => f.id)).toEqual(expect.arrayContaining(["users.ensure", "tools.create"]));
+    expect(tagged.map((f) => f.id)).toEqual(expect.arrayContaining(["users.ensure", "tools.create", "admin.removeListing", "internal.admin.setRole"]));
   });
-  it("every wrapper-built export has a matrix row, and every row names a real export", () => {
-    const exported = tagged.map((f) => f.id).sort();
+  it("every wrapper-built function is exactly one of public or internal", () => {
+    expect(tagged.filter((f) => f.isPublic === f.isInternal).map((f) => f.id)).toEqual([]);
+  });
+  it("every public wrapper-built export has a matrix row, and every row names a real public export", () => {
     const rows = MATRIX.map((r) => r.fn).sort();
     expect(new Set(rows).size).toBe(rows.length);
-    expect(rows).toEqual(exported);
+    expect(rows).toEqual(ids(tagged.filter((f) => f.isPublic)));
+  });
+  it("the internal functions are exactly OPERATOR_FUNCTIONS, each operatorMutation-built and not public", () => {
+    expect(new Set(OPS).size).toBe(OPS.length);
+    expect(ids(tagged.filter((f) => f.isInternal))).toEqual(OPS);
+    expect(ids(tagged.filter((f) => f.kind === "operatorMutation"))).toEqual(OPS);
+  });
+  it("operator functions are absent from the generated client api type", () => {
+    // `api` is anyApi at runtime, so any path resolves here; the registration flags above are the runtime check.
+    // This line is the compile-time one: tsc fails if `internal` ever appears in the public api.
+    // @ts-expect-error internal/admin is internal, so the public api has no `internal` module
+    expect(api.internal).toBeDefined();
   });
   it("identityMutation is used only by users.ensure", () => {
     expect(tagged.filter((f) => f.kind === "identityMutation").map((f) => f.id)).toEqual(["users.ensure"]);

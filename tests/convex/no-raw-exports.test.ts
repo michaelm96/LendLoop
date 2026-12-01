@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { httpActionGeneric, internalMutationGeneric, mutationGeneric } from "convex/server";
 import { v } from "convex/values";
-import { WRAPPER, userQuery } from "../../convex/lib/functions";
+import { WRAPPER, operatorMutation, userQuery } from "../../convex/lib/functions";
 
 // A raw builder (public, internal or http) imported from _generated/server.
 const RAW =
@@ -66,7 +66,7 @@ describe("raw builders and deny-by-default", () => {
     expect(fns.filter((f) => !f.tagged).map((f) => f.id)).toEqual([]);
   });
 
-  it("negative controls: raw public, internal and http functions are flagged; a wrapper-built one passes", () => {
+  it("negative controls: raw public, internal and http functions are flagged; wrapper-built ones pass", () => {
     const raws = [
       mutationGeneric({ args: {}, handler: async () => null }),
       internalMutationGeneric({ args: {}, handler: async () => null }),
@@ -76,8 +76,13 @@ describe("raw builders and deny-by-default", () => {
       expect(isRegistered(raw)).toBe(true);
       expect(isTagged(raw)).toBe(false);
     }
-    const wrapped = userQuery({ args: { x: v.optional(v.string()) }, handler: async () => null });
-    expect(isRegistered(wrapped)).toBe(true);
-    expect(isTagged(wrapped)).toBe(true);
+    const wrapped = [
+      userQuery({ args: { x: v.optional(v.string()) }, handler: async () => null }),
+      operatorMutation({ action: "x", args: {}, check: async () => ({ audit: { targetType: "users" } }), run: async () => null }),
+    ];
+    for (const w of wrapped) {
+      expect(isRegistered(w)).toBe(true);
+      expect(isTagged(w)).toBe(true);
+    }
   });
 });

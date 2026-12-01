@@ -118,7 +118,8 @@ describe("query wrappers", () => {
       ["deny", "FORBIDDEN", users.other],
       ["allow", undefined, users.admin],
     ]);
-    expect(await auditRows(t)).toHaveLength(3); // only the three user.first_seen rows: queries never write
+    // only seedUsers' rows (three user.first_seen and the operator's setRole): queries never write
+    expect((await auditRows(t)).map((r) => r.action)).toEqual(["user.first_seen", "user.first_seen", "user.first_seen", "operator.users.setRole"]);
   });
 
   it("role comes from the users table, never from token claims (ASVS 8.3.2)", async () => {

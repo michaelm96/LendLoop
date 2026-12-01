@@ -1,0 +1,71 @@
+// Operator commands (spec §4.8, §4.9, §6.8). Internal, so no client can call them; the operator runs them with the
+// deployment admin key, for example:
+//   npx convex run internal/admin:setRole '{"email":"ada@example.com","role":"admin"}'
+// Users are addressed by email, which is not unique (by_email is a plain index), so any ambiguity fails loudly.
+import { v } from "convex/values";
+import type { DatabaseReader } from "../_generated/server";
+import type { Doc } from "../_generated/dataModel";
+import { closeOpenActivity, suspendAccount } from "../lib/cascade";
+import { AppError } from "../lib/errors";
+import { operatorMutation } from "../lib/functions";
+import { cleanReason } from "../lib/validation";
+
+// Anonymized rows never count, even if a stale email lingers on one. The reasons name no email (it is PII).
+async function liveUserByEmail(db: DatabaseReader, email: string): Promise<Doc<"users">> {
+  const rows = await db
+    .query("users")
+    .withIndex("by_email", (q) => q.eq("email", email))
+    .filter((q) => q.eq(q.field("anonymizedAt"), undefined))
+    .take(2);
+  if (rows.length === 0) throw new AppError("NOT_FOUND", "no live user has that email");
+  if (rows.length > 1) throw new AppError("CONFLICT", "several live users share that email");
+  return rows[0];
+}
+
+// Takes effect on the user's next call: roles are read from this table every time (ASVS 8.3.2).
+export const setRole = operatorMutation({
+  action: "operator.users.setRole",
+  args: { email: v.string(), role: v.union(v.literal("user"), v.literal("admin")) },
+  check: async ({ db }, { email, role }) => {
+    const u = await liveUserByEmail(db, email);
+    return { audit: { targetType: "users", targetId: u._id, reason: `role ${u.role} -> ${role}` }, userId: u._id };
+  },
+  run: async ({ db }, { role }, { userId }) => {
+    await db.patch(userId, { role });
+    return { userId };
+  },
+});
+
+// May target an admin, unlike admin.suspendUser. The Clerk ban is a manual step (README).
+export const suspendUser = operatorMutation({
+  action: "operator.users.suspend",
+  args: { email: v.string(), reason: v.string() },
+  check: async ({ db }, { email, reason }) => {
+    const target = await liveUserByEmail(db, email);
+    if (target.suspendedAt !== undefined) throw new AppError("CONFLICT", `user ${target._id} already suspended`);
+    const clean = cleanReason(reason);
+    return { audit: { targetType: "users", targetId: target._id, reason: clean }, target, reason: clean };
+  },
+  run: async ({ db, now, today, requestId }, _args, { target, reason }) => {
+    await suspendAccount(db, target, reason, { now, today, requestId, actor: "operator" });
+    return { userId: target._id, clerkUserId: target.clerkUserId };
+  },
+});
+
+// Spec §6.8: close open activity, soft-remove listings, then wipe the personal fields. Loans and audit rows keep only
+// the id, so the user shows as "deleted user". Signing in again reactivates the row (users.ensure).
+export const anonymizeUser = operatorMutation({
+  action: "operator.users.anonymize",
+  args: { userId: v.id("users") },
+  check: async ({ db }, { userId }) => {
+    const u = await db.get(userId);
+    if (u === null) throw new AppError("NOT_FOUND", `user ${userId} not found`);
+    if (u.anonymizedAt !== undefined) throw new AppError("CONFLICT", `user ${userId} already anonymized`);
+    return { audit: { targetType: "users", targetId: userId } };
+  },
+  run: async ({ db, now, today, requestId }, { userId }) => {
+    const out = await closeOpenActivity(db, userId, { mode: "anonymize", now, today, requestId, actor: "operator" });
+    await db.patch(userId, { email: undefined, displayName: undefined, anonymizedAt: now });
+    return out;
+  },
+});

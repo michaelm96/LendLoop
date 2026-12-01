@@ -41,6 +41,24 @@ async function loanWith(t: T, fx: Fixtures, party: "lender" | "borrower", status
   );
 }
 const LOAN_NON_PARTY = "Non-parties, an admin included, get NOT_FOUND so the loan's existence is not revealed.";
+// A user outside the fixtures with a suspension in place: the target an admin may unsuspend.
+const suspendedOutsider = (t: T) =>
+  t.run((ctx) =>
+    ctx.db.insert("users", {
+      tokenIdentifier: "matrix|suspended",
+      clerkUserId: "suspended",
+      role: "user",
+      trustedLender: false,
+      createdAt: 1,
+      lastSeenAt: 1,
+      suspendedAt: 1,
+      suspendedBy: "operator",
+      suspensionReason: "matrix fixture",
+    }),
+  );
+const ADMIN_ONLY = "Admin only (role read from the users table on every call); every other caller gets FORBIDDEN before the target is read.";
+const USER_CASCADE =
+  "their own requested loans are cancelled (lender notified), requested loans on their tools are declined (borrower notified), approved loans with today < startDate on either side are cancelled (counterparty notified), loans in progress are untouched";
 
 export const MATRIX: Row[] = [
   {
@@ -207,5 +225,94 @@ export const MATRIX: Row[] = [
     other: "allow",
     admin: "allow",
     invoke: (t, who) => caller(t, who).query(api.loans.incoming, BROWSE),
+  },
+  {
+    fn: "admin.removeListing",
+    kind: "mutation",
+    rule: `${ADMIN_ONLY} Soft-removes any live tool (missing NOT_FOUND, already removed CONFLICT) with a reason of 1-200 characters, cleaned (else INVALID_INPUT), recording removedAt, removedBy and removalReason. In the same transaction: requested loans on the tool are declined (borrower notified), approved loans with today < startDate are cancelled (both parties notified), loans in progress are untouched; one loans.cascade_tool_removed audit row per closed loan. Returns the declined and cancelled counts.`,
+    anonymous: "deny:UNAUTHENTICATED",
+    owner: "deny:FORBIDDEN",
+    other: "deny:FORBIDDEN",
+    admin: "allow",
+    invoke: async (t, who, fx) => caller(t, who).mutation(api.admin.removeListing, { toolId: await ownedTool(t, fx), reason: "spam" }),
+  },
+  {
+    fn: "admin.listLoans",
+    kind: "query",
+    rule: `${ADMIN_ONLY} All loans, newest first; with a status filter, only that status, latest end date first. Page size clamped to 1-50. Each row: tool name, lender and borrower display names ("deleted user" once anonymized), dates, status and phase. Never email.`,
+    anonymous: "deny:UNAUTHENTICATED",
+    owner: "deny:FORBIDDEN",
+    other: "deny:FORBIDDEN",
+    admin: "allow",
+    invoke: (t, who) => caller(t, who).query(api.admin.listLoans, BROWSE),
+  },
+  {
+    fn: "admin.listUsers",
+    kind: "query",
+    rule: `${ADMIN_ONLY} All users, newest first; page size clamped to 1-50. Each row: display name ("deleted user" once anonymized), role, trustedLender, anonymized, suspended. Never email.`,
+    anonymous: "deny:UNAUTHENTICATED",
+    owner: "deny:FORBIDDEN",
+    other: "deny:FORBIDDEN",
+    admin: "allow",
+    invoke: (t, who) => caller(t, who).query(api.admin.listUsers, BROWSE),
+  },
+  {
+    fn: "admin.setTrustedLender",
+    kind: "mutation",
+    rule: `${ADMIN_ONLY} Sets or clears a user's trustedLender flag (missing user NOT_FOUND). The flag is a badge only and grants no permission.`,
+    anonymous: "deny:UNAUTHENTICATED",
+    owner: "deny:FORBIDDEN",
+    other: "deny:FORBIDDEN",
+    admin: "allow",
+    invoke: (t, who, fx) => caller(t, who).mutation(api.admin.setTrustedLender, { userId: fx.users.owner, trusted: true }),
+  },
+  {
+    fn: "admin.suspendUser",
+    kind: "mutation",
+    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND), must not be the caller and must have role user (FORBIDDEN: only the operator suspends an admin), and must not already be suspended (CONFLICT); reason 1-200 characters, cleaned (INVALID_INPUT). Sets suspendedAt, suspendedBy and suspensionReason, so the target is denied ACCOUNT_SUSPENDED on their next call. In the same transaction ${USER_CASCADE}; their listings are hidden by the owner filter, not removed; one loans.cascade_suspend audit row per closed loan. Returns clerkUserId (for the Clerk ban) and the counts.`,
+    anonymous: "deny:UNAUTHENTICATED",
+    owner: "deny:FORBIDDEN",
+    other: "deny:FORBIDDEN",
+    admin: "allow",
+    invoke: (t, who, fx) => caller(t, who).mutation(api.admin.suspendUser, { userId: fx.users.owner, reason: "spam" }),
+  },
+  {
+    fn: "admin.unsuspendUser",
+    kind: "mutation",
+    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND), have role user (FORBIDDEN) and be suspended (CONFLICT). Clears the suspension: access and listings come back; loans closed by the suspension stay closed. Returns clerkUserId (for the Clerk unban).`,
+    anonymous: "deny:UNAUTHENTICATED",
+    owner: "deny:FORBIDDEN",
+    other: "deny:FORBIDDEN",
+    admin: "allow",
+    invoke: async (t, who) => caller(t, who).mutation(api.admin.unsuspendUser, { userId: await suspendedOutsider(t) }),
+  },
+  {
+    fn: "admin.confirmSuspended",
+    kind: "query",
+    rule: `${ADMIN_ONLY} Returns the target's clerkUserId and whether Convex has them suspended (missing user NOT_FOUND), so a Clerk ban retry only bans a user who is still suspended.`,
+    anonymous: "deny:UNAUTHENTICATED",
+    owner: "deny:FORBIDDEN",
+    other: "deny:FORBIDDEN",
+    admin: "allow",
+    invoke: (t, who, fx) => caller(t, who).query(api.admin.confirmSuspended, { userId: fx.users.owner }),
+  },
+];
+
+// Internal functions: not in the generated client `api`, so no browser or token can call them. Only `npx convex run`
+// with the deployment admin key reaches them. authz-matrix.test.ts pins that this list is exactly the internal
+// functions, each built by operatorMutation; admin.test.ts covers their behaviour.
+export type OperatorFn = { fn: string; rule: string };
+export const OPERATOR_FUNCTIONS: OperatorFn[] = [
+  {
+    fn: "internal.admin.setRole",
+    rule: "Sets role user or admin for the one non-anonymized user with exactly that email: no match NOT_FOUND, several CONFLICT. Takes effect on that user's next call (ASVS 8.3.2). Audited with the role change as the reason.",
+  },
+  {
+    fn: "internal.admin.suspendUser",
+    rule: `Suspends the one non-anonymized user with exactly that email (NOT_FOUND or CONFLICT as for setRole), admins included. Already suspended CONFLICT; reason 1-200 characters, cleaned (INVALID_INPUT). In the same transaction ${USER_CASCADE}; their listings are hidden. One loans.cascade_suspend audit row per closed loan. Returns userId and clerkUserId; the Clerk ban is a manual step.`,
+  },
+  {
+    fn: "internal.admin.anonymizeUser",
+    rule: `Missing user NOT_FOUND, already anonymized CONFLICT. In one transaction ${USER_CASCADE}; their live listings are soft-removed with reason account_anonymized; then email and displayName are cleared and anonymizedAt is set. One audit row per closed loan (loans.cascade_anonymize) and per removed listing (tools.cascade_anonymize). The user's next call is NOT_PROVISIONED until users.ensure reactivates them.`,
   },
 ];

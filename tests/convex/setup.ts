@@ -1,7 +1,7 @@
 import { convexTest } from "convex-test";
 import { expect } from "vitest";
 import schema from "../../convex/schema";
-import { api } from "../../convex/_generated/api";
+import { api, internal } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 
 export const modules = import.meta.glob("../../convex/**/*.ts");
@@ -43,8 +43,8 @@ export async function seedUsers(t: T): Promise<Users> {
     }
     return out;
   });
-  // shortcut: direct patch until Task 8 adds internal/admin:setRole
-  await t.run((ctx) => ctx.db.patch(ids.admin, { role: "admin" }));
+  // The real operator command, so every suite's admin is granted the way production's is (one operator audit row).
+  expect(await t.mutation(internal.internal.admin.setRole, { email: IDENTITIES.admin.email, role: "admin" })).toEqual({ userId: ids.admin });
   return ids;
 }
 

@@ -8,9 +8,12 @@
  * @module
  */
 
+import type * as admin from "../admin.js";
+import type * as internal_admin from "../internal/admin.js";
 import type * as lib_audit from "../lib/audit.js";
 import type * as lib_authz from "../lib/authz.js";
 import type * as lib_availability from "../lib/availability.js";
+import type * as lib_cascade from "../lib/cascade.js";
 import type * as lib_dates from "../lib/dates.js";
 import type * as lib_domain from "../lib/domain.js";
 import type * as lib_dto from "../lib/dto.js";
@@ -30,9 +33,12 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  admin: typeof admin;
+  "internal/admin": typeof internal_admin;
   "lib/audit": typeof lib_audit;
   "lib/authz": typeof lib_authz;
   "lib/availability": typeof lib_availability;
+  "lib/cascade": typeof lib_cascade;
   "lib/dates": typeof lib_dates;
   "lib/domain": typeof lib_domain;
   "lib/dto": typeof lib_dto;

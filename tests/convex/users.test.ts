@@ -195,6 +195,36 @@ describe("re-sync and reactivation", () => {
   });
 });
 
+describe("anonymized callers (spec 6.8)", () => {
+  const TOOL = { name: "Drill", category: "power_tools", condition: "good", description: "d" } as const;
+  const code = async (p: Promise<unknown>) => ((await p.catch((e: unknown) => e)) as ConvexError<{ code: string }>).data;
+
+  it("an anonymized row is NOT_PROVISIONED (query throws; mutation denies log-only) until ensure reactivates it", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, displayName: undefined, email: undefined }));
+    expect(await code(as(t, "owner").query(api.users.me, {}))).toEqual({ code: "NOT_PROVISIONED" });
+    const before = await auditRows(t);
+    expect(await as(t, "owner").mutation(api.tools.create, TOOL)).toEqual({ ok: false, code: "NOT_PROVISIONED" });
+    expect(await auditRows(t)).toEqual(before);
+    expect(await t.run((ctx) => ctx.db.query("tools").collect())).toEqual([]);
+
+    expect(await as(t, "owner").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    expect((await auditRows(t)).filter((r) => r.action === "user.reactivated")).toHaveLength(1);
+    expect(await as(t, "owner").query(api.users.me, {})).toMatchObject({ displayName: "Olive Owner" });
+    expect(await as(t, "owner").mutation(api.tools.create, TOOL)).toMatchObject({ ok: true });
+  });
+
+  it("an anonymized, suspended user is still suspended after reactivation", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, email: undefined, suspendedAt: 1, suspendedBy: "operator", suspensionReason: "abuse" }));
+    expect(await code(as(t, "owner").query(api.users.me, {}))).toEqual({ code: "NOT_PROVISIONED" });
+    expect(await as(t, "owner").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    expect(await code(as(t, "owner").query(api.users.me, {}))).toEqual({ code: "ACCOUNT_SUSPENDED" });
+  });
+});
+
 describe("suspension", () => {
   it("suspended user me throws ACCOUNT_SUSPENDED", async () => {
     const t = makeT();
