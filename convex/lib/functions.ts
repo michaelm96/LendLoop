@@ -23,6 +23,8 @@ type MutationDef<A extends PropertyValidators, P extends Plan, O> = {
   args: A;
   check: (ctx: CheckCtx, args: ObjectType<A>) => Promise<P>; // read-only; throw AppError to deny
   run: (ctx: RunCtx, args: ObjectType<A>, plan: P) => Promise<O>; // writes only; must not throw AppError
+  // For creates: the new id only exists after run. Any throw here rolls the whole mutation back.
+  auditTarget?: (out: O, plan: P) => Plan["audit"];
 };
 type QueryDef<A extends PropertyValidators, R> = {
   args: A;
@@ -125,8 +127,9 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
         if (!(e instanceof AppError)) throw e;
         const actorId = actorOf(e, user);
         log("warn", "authz.deny", { requestId, fn: def.action, actorId, decision: "deny", code: e.code, reason: e.reason });
-        // No identity at all: log only, so anonymous callers can't grow the audit table (spec §6.3).
-        if (e.code !== "UNAUTHENTICATED") {
+        // Audit rows only for callers with a users row. UNAUTHENTICATED and NOT_PROVISIONED are log-only,
+        // which bounds audit-table growth until rate limits exist (spec §6.3).
+        if (actorId !== undefined) {
           await writeAudit(ctx.db, {
             requestId,
             actorId,
@@ -140,13 +143,14 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
         return { ok: false, code: e.code };
       }
       const data = await def.run({ db: ctx.db, user, now, today, scheduler: ctx.scheduler }, args, plan);
+      const target = def.auditTarget ? def.auditTarget(data, plan) : plan.audit;
       await writeAudit(ctx.db, {
         requestId,
         actorId: user._id,
         actor: "user",
         action: def.action,
-        targetType: plan.audit.targetType,
-        targetId: plan.audit.targetId,
+        targetType: target.targetType,
+        targetId: target.targetId,
         decision: "allow",
       });
       return { ok: true, data };

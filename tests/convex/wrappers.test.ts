@@ -236,16 +236,49 @@ describe("mutation wrappers", () => {
     expect(logs.find((l) => l.event === "authz.deny")).toMatchObject({ code: "UNAUTHENTICATED", fn: "probe.allow" });
   });
 
-  it("identity without users row: NOT_PROVISIONED deny row has no actorId", async () => {
+  it("identity without users row: NOT_PROVISIONED is logged only and writes nothing", async () => {
     const t = makeProbeT();
+    const logs = captureLogs();
     const res = await t.withIdentity({ subject: "user_ghost" }).mutation(probe.allow, { targetId: "t-1" });
     expect(res).toEqual({ ok: false, code: "NOT_PROVISIONED" });
-    const rows = await auditRows(t);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ action: "probe.allow", decision: "deny", actor: "user", targetType: "unresolved" });
-    expect(rows[0]).not.toHaveProperty("actorId");
-    expect(rows[0].reason).toBeTruthy();
-    expect(await t.run((ctx) => ctx.db.query("tools").collect())).toHaveLength(0);
+    expect(await snapshot(t)).toEqual(Object.fromEntries(TABLES.map((n) => [n, []])));
+    const deny = logs.find((l) => l.event === "authz.deny");
+    expect(deny).toMatchObject({ code: "NOT_PROVISIONED", fn: "probe.allow", decision: "deny" });
+    expect(deny!.requestId).toMatch(UUID);
+    expect(deny).not.toHaveProperty("actorId");
+  });
+
+  it("auditTarget: a create's allow row carries the newly inserted id", async () => {
+    const t = makeProbeT();
+    const users = await seedUsers(t);
+    const res = await as(t, "owner").mutation(probe.create, {});
+    expect(res.ok).toBe(true);
+    const tools = await t.run((ctx) => ctx.db.query("tools").collect());
+    expect(tools.map((x) => x._id)).toEqual([res.data.id]);
+    const rows = (await auditRows(t)).filter((r) => r.action === "probe.create");
+    expect(rows).toEqual([
+      expect.objectContaining({ decision: "allow", actorId: users.owner, targetType: "tools", targetId: res.data.id }),
+    ]);
+  });
+
+  it("without auditTarget the allow row uses plan.audit", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    await as(t, "owner").mutation(probe.allow, { targetId: "from-plan" });
+    const rows = (await auditRows(t)).filter((r) => r.action === "probe.allow");
+    expect(rows).toEqual([expect.objectContaining({ decision: "allow", targetType: "tools", targetId: "from-plan" })]);
+  });
+
+  it("an auditTarget that throws rolls back run's write and writes no audit row", async () => {
+    const t = makeProbeT();
+    await seedUsers(t);
+    const before = await snapshot(t);
+    for (const failAudit of ["error", "appError"] as const) {
+      const p = as(t, "owner").mutation(probe.create, { failAudit });
+      await expect(p).rejects.toThrow();
+      await expect(p).rejects.not.toBeInstanceOf(ConvexError);
+      expect(await snapshot(t)).toEqual(before);
+    }
   });
 
   it("suspended caller: ACCOUNT_SUSPENDED deny row names the suspended actor; check and run never execute", async () => {

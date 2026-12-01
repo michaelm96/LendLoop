@@ -34,6 +34,19 @@ export const allow = userMutation({
   },
 });
 
+// A create: the new id only exists after run, so auditTarget supplies it to the allow row.
+export const create = userMutation({
+  action: "probe.create",
+  args: { failAudit: v.optional(v.union(v.literal("error"), v.literal("appError"))) },
+  check: async (_ctx, args) => ({ audit: { targetType: "tools" }, failAudit: args.failAudit }),
+  run: async (ctx) => ({ id: await ctx.db.insert("tools", probeTool(ctx.user._id, ctx.now)) }),
+  auditTarget: (out, plan) => {
+    if (plan.failAudit === "error") throw new Error("probe bug in auditTarget");
+    if (plan.failAudit === "appError") throw new AppError("CONFLICT", "auditTarget must not deny");
+    return { targetType: "tools", targetId: out.id };
+  },
+});
+
 export const checkWrites = userMutation({
   action: "probe.checkWrites",
   args: {},
