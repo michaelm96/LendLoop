@@ -11,7 +11,7 @@ Plan: `docs/superpowers/plans/2026-12-01-lendloop-layer0-1.md`, Tasks 1–2
 
 ## Layer 1: Core app
 Plan: same file, Tasks 3–11
-- [ ] Task 3: scaffold, Clerk and Convex wiring, baseline headers
+- [x] Task 3: scaffold, Clerk and Convex wiring, baseline headers
 - [ ] Task 4: domain constants, UTC dates, input validation
 - [ ] Task 5: schema, audited check/run wrappers, `users.ensure`/`me`, authorization matrix harness
 - [ ] Task 6: tools (public list, browse, owner create/edit/delete)
