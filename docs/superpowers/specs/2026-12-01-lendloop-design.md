@@ -59,16 +59,22 @@ From the posting:
 - **Deliverables:** the repository, exported workflow JSON, a README (setup including docker-compose, env vars, architecture, and security and data-minimization decisions), and a production note.
 
 Ambiguities resolved here (**owner's calls unless marked "builder's call"**; they're open to correction):
-1. **Loan lifecycle.** The statuses are `requested → approved | declined | cancelled`, then `approved → returned`.
+1. **Loan lifecycle (owner-approved 2026-12-01).** The statuses are `requested → approved | declined | cancelled`, `approved → cancelled` (only before `startDate`), and `approved → returned | notReturned`.
    - The borrower may cancel while the loan is `requested`.
+   - **Either party** may cancel an `approved` loan while `today < startDate`. The other party is notified.
    - **Only the lender marks a loan returned**, since they're the one who knows it came back (builder's call).
-   - "On loan" isn't stored. It's derived: approved, with `startDate ≤ today`, and not returned.
-   - "Overdue" means approved, `endDate < today` (UTC), and not returned.
+   - The lender may close an **overdue** loan as `notReturned`. It's a terminal status: it ends the reminders and keeps the record.
+   - "On loan" isn't stored. It's derived: approved, with `startDate ≤ today`, and not closed.
+   - "Overdue" means approved, `endDate < today` (UTC), and not closed.
 2. **Availability and overlap.**
    - A borrower can't request their own tool.
    - Overlapping *requests* are allowed.
-   - **Approving** checks, inside the same mutation, that no other approved loan for that tool overlaps the dates (ASVS 2.3.4). In the same transaction it auto-declines the overlapping requests that are still pending, and each of those declines emits a notification.
-   - On the browse view a tool shows as "Available" or "On loan until <date>".
+   - **Approving** checks, inside the same mutation (ASVS 2.3.4), that:
+     - (a) no other approved loan for that tool overlaps the dates, and
+     - (b) the tool has **no overdue, unclosed loan**. A tool that hasn't come back is unavailable until the lender closes that loan.
+
+     In the same transaction it auto-declines the overlapping requests that are still pending, and each of those declines emits a notification.
+   - On the browse view a tool shows as "Available", "On loan until <date>", or "Overdue".
 3. **Dates.**
    - Dates are calendar dates stored as `YYYY-MM-DD` and interpreted in UTC.
    - `startDate ≥ today`, and `endDate ≥ startDate`.
@@ -76,14 +82,20 @@ Ambiguities resolved here (**owner's calls unless marked "builder's call"**; the
 4. **Trusted Lender.** This is an admin-set flag on a user. Signed-in users see a badge next to that lender's listings. It changes no permissions (builder's call).
 5. **Deleting a tool.**
    - An owner can't delete a tool that has a loan in `requested` or `approved` state. They have to resolve those first, which gives predictable behavior (FIASSE Least Astonishment).
-   - Admin removal is a soft delete that records `removedBy`, `removedAt` and a reason. Open requests on the tool are auto-declined, and those borrowers are notified.
-   - Retention purges soft-deleted tools later (§6.8).
+   - Admin removal is a soft delete that records `removedBy`, `removedAt` and a reason. In the same transaction (owner-approved 2026-12-01):
+     - `requested` loans on the tool are auto-declined, and the borrower is notified.
+     - **Future** approved loans (`today < startDate`) are cancelled, and both parties are notified.
+     - Loans **already in progress** stay open, so the lender can still mark them returned or not returned.
+   - Retention purges a soft-deleted tool only once **all its loans are closed** (§6.8).
 6. **Who gets notified.**
    - On create, the lender.
    - On approve or decline, the borrower.
-   - On cancel, the lender.
+   - On a borrower's cancel of a `requested` loan, the lender.
+   - On cancel of an `approved` loan, the other party.
    - On an auto-decline, the borrower.
-   - On returned, nobody.
+   - On an admin-removal cancel, both parties.
+   - On returned or not returned, nobody.
+   - **Overdue:** the borrower gets a reminder once a day for 7 days after `endDate`. Then the reminders stop, and the lender gets **one** escalation email saying they can close the loan as not returned (owner-approved 2026-12-01).
 7. **Admins.** There is no UI to grant roles. Admin is granted or revoked only through an internal Convex function run by the operator (`npx convex run internal/admin:setRole`), and every change is audited. The README documents how to create the first admin.
 
 ## 5. Approaches considered (topology)
@@ -94,7 +106,10 @@ Ambiguities resolved here (**owner's calls unless marked "builder's call"**; the
 | B | Hosted Convex, local n8n, and a tunnel | A Convex account and a tunnel | Every feature is verified on cloud, but the webhook becomes public through the tunnel and setup is fiddly. |
 | C | Hosted Convex and n8n Cloud | Two cloud accounts | Closest to production. Needs a paid n8n account and drops the self-hosted n8n that the posting lists as a bonus. |
 
-The owner picked A. **Fallback:** if the Layer 0 spike shows self-hosted Convex can't do crons, the scheduler, Clerk auth or the rate-limiter component, switch to B. Application code doesn't change; only URLs and keys do. That switch has to be raised with the owner, not made silently.
+The owner picked A. **Spike failure policy (builder's call):**
+- **Rate-limiter component fails on self-hosted:** hand-roll a limiter on a Convex table, using the same interface. Stay on A.
+- **Byte-exact raw-body send from n8n fails:** use the envelope fallback in §6.5. Stay on A. B wouldn't help here, because n8n is local in both topologies.
+- **Crons, the scheduler, Clerk auth, or `crypto.subtle` HMAC fail in self-hosted Convex:** stop and bring it to the owner, recommending B. Application code doesn't change; only URLs and keys do. This switch is never made silently.
 
 ## 6. Architecture
 
@@ -127,7 +142,7 @@ Every inbound edge validates its input and authenticates the caller.
 
 | Table | Key fields | Notes |
 |---|---|---|
-| `users` | `tokenIdentifier` (unique idx), `role: "user"\|"admin"`, `trustedLender: bool`, `displayName`, `email`, `createdAt`, `lastSeenAt` | Upserted from the verified identity on the first authenticated mutation. `email` is PII and is only ever sent to n8n as a notification recipient, never returned to another user. Role lives **here**, not in Clerk metadata (ASVS 8.3.2: changes apply immediately). |
+| `users` | `tokenIdentifier` (unique idx), `role: "user"\|"admin"`, `trustedLender: bool`, `displayName`, `email`, `createdAt`, `lastSeenAt`, `anonymizedAt?` | Upserted from the verified identity on the first authenticated mutation. `email` is PII and is only ever sent to n8n as a notification recipient, never returned to another user. Role lives **here**, not in Clerk metadata (ASVS 8.3.2: changes apply immediately). |
 | `tools` | `ownerId`, `name`, `category` (enum), `condition` (enum), `description`, `createdAt`, `updatedAt`, `removedAt?`, `removedBy?`, `removalReason?` | Indexes on owner and category. Length limits: name 1–80, description ≤ 500. Categories and conditions are fixed allow-lists. |
 | `loans` | `toolId`, `lenderId` (denormalized at request time), `borrowerId`, `startDate`, `endDate`, `status`, `decidedAt?`, `returnedAt?`, `version` | Indexes on tool+status, borrower, lender, status+endDate. `version` increments on every transition, which feeds the outbox idempotency key. |
 | `outbox` | `eventKey` (unique idx, `${loanId}:${version}`), `kind`, `payload` (minimal, §6.7), `status: pending\|delivered\|dead`, `attempts`, `nextAttemptAt`, `lastError?` | Written in the **same transaction** as the loan transition. Delivered by a scheduled internal action. |
@@ -200,6 +215,7 @@ It gets its own unit tests, including a tampered-signature case, an expired case
   - → **Remove Duplicates (across executions) keyed on `eventId`** — still to verify in Layer 0; if it isn't available, record a processed-event key through Convex instead
   - → Send Email (plain text)
 - **n8n signing** of outbound calls: a Code or Set node builds the body string, the Crypto node computes its HMAC with credential `lendloop-n2c`, and the HTTP Request node sends **the same string as a raw body**. Whether the raw-body send is byte-exact is **unverified**, so Layer 0 proves it against Convex.
+  - **Envelope fallback** (if the raw body isn't byte-exact): the body becomes `{"payload": "<canonical JSON string>"}`, and the signature covers the UTF-8 bytes of the `payload` string. A JSON string value survives re-serialization of the outer object unchanged. Convex parses the outer object, verifies the payload, and only then parses the payload. If the fallback is used, it applies in both directions so there is a single protocol.
 - **Outbound allow-list (13.2.4, 13.2.5).** Convex only ever `fetch`es `N8N_WEBHOOK_BASE_URL`, which is validated at startup against an allow-list of hosts. n8n only calls the Convex site URL and Mailpit.
 - The Webhook and HTTP endpoints accept POST only. Convex's HTTP router registers explicit routes and methods, and everything else gets a 404 or 405 (4.1.4, 3.5.3).
 
@@ -218,6 +234,7 @@ It gets its own unit tests, including a tampered-signature case, an expired case
 - **Reminders.**
   - The schedule runs daily at a fixed UTC time, with workflow timezone `UTC`, `GENERIC_TIMEZONE=UTC`, and "Run the most recent missed execution" turned on.
   - The write-back is `recordReminder(loanId, forDate)`, which is idempotent on the pair. Re-runs on the same day never create duplicates and never send a second email: the overdue list leaves out loans that already have a `sent` reminder for `forDate`.
+  - The overdue endpoint returns only loans overdue by 1 to 7 days. When a loan passes day 7, a Convex cron writes a single escalation outbox row with `eventKey` `${loanId}:escalation`, so the lender gets exactly one email through the request-notification workflow.
 - **Idempotency.** Every write-back mutation does an indexed lookup followed by an insert inside one transaction, and returns the existing record on a repeat call.
 
 ### 6.7 Data minimization (ASVS 14.x)
@@ -242,15 +259,18 @@ A daily Convex cron enforces these defaults; the builder may tune the numbers bu
 
 | Data | Deleted after |
 |---|---|
-| Closed loans (returned, declined or cancelled) | 180 days |
+| Closed loans (returned, not returned, declined or cancelled) | 180 days |
 | Reminders and automation events | 90 days |
 | Delivered outbox rows | 30 days |
 | Dead outbox rows | 90 days |
 | Expired nonces | when they expire |
-| Soft-removed tools | 30 days |
+| Soft-removed tools | 30 days, and only once all their loans are closed |
 | Audit events | 365 days |
+| Users with no activity for 12 months and no open loans or active listings | **Anonymized**: `email` and `displayName` are wiped and `anonymizedAt` is set. Their closed loans show "deleted user". |
 
-Every deletion run is itself audited, with counts only.
+Every deletion and anonymization run is itself audited, with counts only.
+
+The operator can also anonymize a user on request with `npx convex run internal/admin:anonymizeUser`. That command first closes the user's open requests, cancels their future approved loans with notifications, and soft-removes their listings, then wipes the personal fields. It's audited. This covers people who delete their Clerk account, since Clerk can't notify local Convex (owner-approved 2026-12-01).
 
 ### 6.9 Web tier (ASVS V3, V13.4)
 
@@ -309,7 +329,7 @@ The full matrix of all 345 ASVS 5.0 requirements, each marked owned, inherited, 
 | F-11 Overdue reminders and write-back | 4.1.4, 4.1.5, 8.3.3, 2.3.3, 16.5.3 |
 | F-12 Automation activity on loan (bonus) | 14.2.6, 8.2.2 |
 | F-13 Automation error visibility | 16.3.4, 16.5.2, 16.2.1 |
-| F-14 Retention | 14.2.7, 16.4.2 |
+| F-14 Retention and user anonymization | 14.2.7, 14.2.4, 16.4.2, 16.3.3 |
 
 **Known gaps** (these go in the matrix and the production note, never get hidden):
 - 13.3.3 (crypto in an isolated security module)
@@ -327,7 +347,7 @@ The full matrix of all 345 ASVS 5.0 requirements, each marked owned, inherited, 
 - V4.3 (no GraphQL)
 - V10.4 and 10.6 (we're not an authorization server or OpenID provider)
 
-Convex's sync WebSocket (V4.4) is listed as inherited.
+Convex's sync WebSocket (V4.4) is a **gap locally**, because self-hosted Convex runs plain `ws://`. In production it's inherited, since Convex Cloud uses `wss://`.
 
 ## 8. Testing strategy
 
@@ -349,7 +369,7 @@ Convex's sync WebSocket (V4.4) is listed as inherited.
    Write up the results. **If anything fails, stop and bring it to the owner** before Layer 1 (fallback: topology B).
 1. **Core app:** schema, authz module and wrappers, all features F-01 to F-09 without step-up, DTOs, validation, the audit log, authz matrix tests, and a minimal UI.
 2. **Automation:** outbox, signing protocol, both workflows plus the error workflow, idempotent write-backs, F-12 and F-13, integration tests, and workflow exports with a secret scan.
-3. **Docs (submittable):** README (setup, env vars, architecture diagram, security and data-minimization decisions), the production note, and first versions of the security docs and ASVS matrix.
+3. **Docs (submittable):** README (setup, env vars, architecture diagram, security and data-minimization decisions), the production note, and first versions of the security docs and ASVS matrix. Also a short page of **talking points** for the application email's required "security/privacy consideration in a healthcare or similar context" note. They're facts drawn from this build, and the owner writes the email themselves.
 4. **L3 hardening:** step-up (F-09), CSP reporting and the full header set, rate limits and human timing, retention cron, key rotation, admin session termination, supply-chain CI, an optional TLS mesh inside compose, and finishing the ASVS matrix with evidence links.
 
 ## 10. Left to the builder
