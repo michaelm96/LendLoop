@@ -80,15 +80,15 @@ function UserRow({ u }: { u: AdminUserDto }) {
   const sr = <span className="sr-only"> {u.displayName}</span>;
 
   // The server actions run Convex first, then Clerk (spec §4.8); a failed ban leaves the user locked out of LendLoop.
-  async function suspension(op: "ban" | "unban", call: () => Promise<AdminActionResult>, done: string) {
-    const r = await submit(call, (res) => (res.clerk !== "failed" ? done : op === "ban" ? BAN_FAILED : UNBAN_FAILED));
+  async function suspension(op: "ban" | "unban", call: () => Promise<AdminActionResult>, done: string, action?: string) {
+    const r = await submit(call, (res) => (res.clerk !== "failed" ? done : op === "ban" ? BAN_FAILED : UNBAN_FAILED), action);
     setBanFailed(op === "ban" && r?.ok === true && r.clerk === "failed");
     return r;
   }
 
   async function onSuspend(e: FormEvent) {
     e.preventDefault();
-    if ((await suspension("ban", () => suspendUserAction(u.id, reason), "User suspended."))?.ok) setReason("");
+    if ((await suspension("ban", () => suspendUserAction(u.id, reason), "User suspended.", "admin.suspendUser"))?.ok) setReason("");
   }
 
   return (

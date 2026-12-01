@@ -5,12 +5,15 @@ import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { addDays, isIsoDate } from "../convex/lib/dates";
 import { LIMITS } from "../convex/lib/domain";
+import { effectiveToday } from "../lib/today";
 import { btnPrimary, field } from "../lib/ui";
 import { ResultMessage, useSubmit } from "./ResultMessage";
 
-// `today` is the server's UTC date (users.me), not the browser's, so a user ahead of UTC never picks a date the
-// server calls past (Review Focus 1). The pickers mirror the server's limits; the server still decides.
-export default function RequestForm({ toolId, toolName, today }: { toolId: Id<"tools">; toolName: string; today: string }) {
+// `serverToday` is the server's UTC date (users.me), not the browser's local one, so a user ahead of UTC never picks
+// a date the server calls past (Review Focus 1); effectiveToday moves it on if the tab outlives it. The pickers
+// mirror the server's limits; the server still decides.
+export default function RequestForm({ toolId, toolName, today: serverToday }: { toolId: Id<"tools">; toolName: string; today: string }) {
+  const today = effectiveToday(serverToday);
   const request = useMutation(api.loans.request);
   const { pending, outcome, submit } = useSubmit();
   const [start, setStart] = useState("");
@@ -23,7 +26,7 @@ export default function RequestForm({ toolId, toolName, today }: { toolId: Id<"t
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
     setInvalid(false);
-    const r = await submit(() => request({ toolId, startDate: start, endDate: end }), "Request sent.");
+    const r = await submit(() => request({ toolId, startDate: start, endDate: end }), "Request sent.", "loans.request");
     if (r?.ok) {
       setStart("");
       setEnd("");

@@ -81,7 +81,7 @@ export default function MyListingsPage() {
                 <ListingRow
                   tool={t}
                   pending={pending}
-                  onDelete={() => submit(() => remove({ toolId: t.id }), `Deleted ${t.name}.`)}
+                  onDelete={() => submit(() => remove({ toolId: t.id }), `Deleted ${t.name}.`, "tools.remove")}
                   onSaved={(text) => setOutcome({ ok: true, text })}
                 />
               </li>

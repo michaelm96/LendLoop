@@ -5,6 +5,7 @@ import type { Id } from "../convex/_generated/dataModel";
 import type { LoanDto } from "../convex/lib/dto";
 import type { Result } from "../convex/lib/errors";
 import { PHASE_LABEL, STATUS_LABEL } from "../lib/labels";
+import { effectiveToday } from "../lib/today";
 import { btn } from "../lib/ui";
 import { ResultMessage, useSubmit } from "./ResultMessage";
 import { TrustedBadge } from "./ToolCard";
@@ -12,7 +13,9 @@ import { TrustedBadge } from "./ToolCard";
 type LoanMutation = (args: { loanId: Id<"loans"> }) => Promise<Result<unknown>>;
 
 // Shows only the actions the lifecycle allows (spec §4 item 1) for this party; Convex enforces the same rules.
-export default function LoanRow({ loan, as, today }: { loan: LoanDto; as: "borrower" | "lender"; today: string }) {
+// Dates are checked against effectiveToday, not the loan's phase, which is as stale as the query that computed it.
+export default function LoanRow({ loan, as, today: serverToday }: { loan: LoanDto; as: "borrower" | "lender"; today: string }) {
+  const today = effectiveToday(serverToday);
   const { pending, outcome, submit } = useSubmit();
   const cancel = useMutation(api.loans.cancel);
   const approve = useMutation(api.loans.approve);
@@ -21,13 +24,13 @@ export default function LoanRow({ loan, as, today }: { loan: LoanDto; as: "borro
   const markNotReturned = useMutation(api.loans.markNotReturned);
 
   const lender = as === "lender";
-  const { status, startDate } = loan;
+  const { status, startDate, endDate } = loan;
   const actions: [string, LoanMutation, string][] = [];
   if (status === "requested" && lender) actions.push(["Approve", approve, "Request approved."], ["Decline", decline, "Request declined."]);
   if (status === "requested" && !lender) actions.push(["Cancel request", cancel, "Request cancelled."]);
   if (status === "approved" && today < startDate) actions.push(["Cancel loan", cancel, "Loan cancelled."]);
   if (status === "approved" && lender && startDate <= today) actions.push(["Mark returned", markReturned, "Marked as returned."]);
-  if (loan.phase === "overdue" && lender) actions.push(["Mark not returned", markNotReturned, "Closed as not returned."]);
+  if (status === "approved" && lender && endDate < today) actions.push(["Mark not returned", markNotReturned, "Closed as not returned."]);
 
   return (
     <li className="space-y-2 rounded border border-neutral-300 p-3 dark:border-neutral-700">
