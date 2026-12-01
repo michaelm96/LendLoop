@@ -1,0 +1,97 @@
+# LendLoop
+
+A neighbourhood tool-lending app (Next.js 16, Clerk, Convex self-hosted, n8n). Built to an OWASP ASVS 5.0 Level 3 bar.
+
+This README is the **setup section only**. Architecture, security decisions and the production note arrive with Layer 3.
+
+## Prerequisites
+
+- Docker (Docker Desktop, OrbStack or Colima)
+- Node 22
+- A Clerk **development** app (dashboard.clerk.com)
+
+## 1. Install and start the stack
+
+```bash
+npm ci
+bash scripts/gen-secrets.sh        # writes .env with generated secrets; refuses to overwrite an existing .env
+docker compose up -d --wait
+bash scripts/smoke-infra.sh        # checks every service is up
+```
+
+All ports bind to 127.0.0.1 only.
+
+## 2. Configure Convex
+
+```bash
+docker compose exec convex-backend ./generate_admin_key.sh
+```
+
+Copy `.env.local.example` to `.env.local` and set these (the admin key is the output of the command above):
+
+```
+CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210
+CONVEX_SELF_HOSTED_ADMIN_KEY=<admin key>
+NEXT_PUBLIC_CONVEX_URL=http://127.0.0.1:3210
+```
+
+Also add your Clerk keys (Clerk dashboard → API keys): `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY`. Never commit them; `.env.local` is gitignored.
+
+Then tell Convex which Clerk instance issues tokens, and push the functions (leave `convex dev` running while you develop):
+
+```bash
+npx convex env set CLERK_JWT_ISSUER_DOMAIN https://<your-instance>.clerk.accounts.dev
+npx convex dev
+```
+
+## 3. Clerk dashboard settings
+
+1. **Integrations → Convex → Activate.**
+2. **Sessions → Customize session token**, set the claims to
+   `{"aud":"convex","name":"{{user.first_name}}","email":"{{user.primary_email_address}}"}`.
+   The `aud` claim is managed by the integration.
+3. **Multi-factor**: enable **Authenticator application** and **Backup codes**, and turn **ON "Require multi-factor authentication"**. This is free on development instances and paid in production.
+4. **User & authentication → Email**: under **Sign-in with email**, turn **OFF** "Email verification code" and "Email verification link". Keep password sign-in on.
+5. Google sign-in stays enabled (owner decision). Automated tests cannot cover it, so check by hand that MFA is enforced for Google users:
+   1. Sign in with Google on the hosted sign-in page.
+   2. You must land on "Two-step verification setup".
+   3. Cancel.
+   4. Open `/user`. It must not let you in.
+   5. Enroll with a **fresh** QR code. Never share or screenshot it.
+
+## 4. Create the first admin
+
+1. Run the app (step 5) and sign in once, so `users.ensure` creates your row.
+2. Promote yourself:
+
+```bash
+npx convex run internal/admin:setRole '{"email":"<your exact stored email>","role":"admin"}'
+```
+
+`REDACT_LOGS_TO_CLIENT=true` is set, so a failed `npx convex run` prints only "Server Error". Read the real error code with `npx convex logs`.
+
+Other operator commands (internal; only the deployment admin key can run them), used as `npx convex run internal/admin:<name> '<args>'`:
+
+| Command | Args | Effect |
+|---|---|---|
+| `setRole` | `{"email": "...", "role": "user" \| "admin"}` | Change a user's role |
+| `suspendUser` | `{"email": "...", "reason": "..."}` | Suspend (may target an admin); returns `clerkUserId` |
+| `unsuspendUser` | `{"email": "..."}` | Lift a suspension (admins included); returns `clerkUserId` |
+| `anonymizeUser` | `{"userId": "<users id>"}` | Close open activity, remove listings, wipe personal fields |
+
+After an operator suspension, also **ban the user in the Clerk dashboard** (use the returned `clerkUserId`), and unban on unsuspend. The Convex flag is authoritative; the ban blocks sign-in and revokes sessions.
+
+## 5. Run the app
+
+```bash
+npm run dev                          # http://localhost:3000
+npm run build && npm run start       # production build
+```
+
+The production build **requires the Convex backend to be running**, because `/` is statically generated.
+
+## 6. Tests
+
+- `npm test`: unit and integration tests (Vitest).
+- `npm run test:e2e`: Playwright. Needs the stack running and `CLERK_SECRET_KEY` in `.env.local`. It creates and deletes `+clerk_test` users in your Clerk dev instance and takes about 3 minutes.
+- `npm run check`: lint, typecheck, unit tests and E2E in one command.

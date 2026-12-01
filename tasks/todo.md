@@ -7,7 +7,7 @@
 ## Layer 0: Infrastructure and feasibility spike
 Plan: `docs/superpowers/plans/2026-12-01-lendloop-layer0-1.md`, Tasks 1–2
 - [x] Task 1: pinned docker-compose (self-hosted Convex, n8n with runners, Postgres, Mailpit), ports bound to localhost only
-- [x] Task 2: spike probes P1–P16, then `docs/spike/layer0-results.md`, then the gate (PROCEED or STOP)
+- [x] Task 2: spike probes P1–P17, then `docs/spike/layer0-results.md`, then the gate (PROCEED or STOP)
 
 ## Layer 1: Core app
 Plan: same file, Tasks 3–11
@@ -19,7 +19,7 @@ Plan: same file, Tasks 3–11
 - [x] Task 8: admin functions, operator `setRole`, `anonymizeUser`
 - [x] Task 9: UI
 - [x] Task 10: E2E, API-level authorization checks, accessibility
-- [ ] Task 11: `npm run check`, README setup, close the layer
+- [x] Task 11: `npm run check`, README setup, close the layer
 
 ## Layer 2: n8n automation (plan to be written after the spike)
 - [ ] Outbox delivery action with backoff (1 m, 5 m, 30 m, 2 h, 6 h), then `dead`, plus a cron sweeper for stuck rows
@@ -48,4 +48,12 @@ Plan: same file, Tasks 3–11
 - [ ] Optional: TLS between services inside compose (Caddy internal CA)
 
 ## Review
-_(filled in at the end of each layer)_
+### Layers 0–1 (closed 2026-12-02)
+Changes from the plan, and why:
+- **Account suspension added** (admin and operator): the Convex `suspendedAt` flag is authoritative, with a Clerk ban as a manual second layer (P17: a pre-ban token stays valid up to 60 s). It covers admin session termination (7.4.5), so that item left Layer 4.
+- **Google sign-in kept** (owner decision). Automated tests can't cover it, so the README gives a manual MFA-enforcement check.
+- **MFA enforced at the Convex API layer**: a session without completed MFA is rejected there, not only in the UI (fix `efff5d7`).
+- **`operatorMutation`** wrapper for CLI-only commands (`setRole`, `suspendUser`, `unsuspendUser`, `anonymizeUser`): audited, internal, addressed by email with loud failure on ambiguity.
+- **Auto-decline audit**: declines done automatically by cascades (suspension, anonymization) write audit rows like manual actions.
+- **Core rulings**: audited `check`/`run` wrappers with an authorization matrix harness; roles read from the table on every call (8.3.2); UTC dates and central input validation; Clerk email codes turned off and Client Trust handled in E2E setup (P8, P9).
+- Spike grew from P1–P16 to P17 (Clerk ban).
