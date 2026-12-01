@@ -1,6 +1,6 @@
 // The only place that resolves the caller (spec §6.3). Role and suspension come from the users table on
 // every call, never from token claims (ASVS 8.3.2).
-import type { Auth } from "convex/server";
+import type { Auth, UserIdentity } from "convex/server";
 import type { DatabaseReader } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { AppError } from "./errors";
@@ -14,9 +14,14 @@ export class SuspendedCallerError extends AppError {
   }
 }
 
+// Clerk also issues tokens to a pending session (MFA not set up yet), with claim sts "pending". Only "active" is a
+// completed sign-in, so anything else (missing included) is denied: MFA is enforced here, not only in the UI.
+export const isActiveSession = (identity: UserIdentity) => identity.sts === "active";
+
 export async function getCaller(ctx: { auth: Auth; db: DatabaseReader }): Promise<Doc<"users">> {
   const identity = await ctx.auth.getUserIdentity();
   if (identity === null) throw new AppError("UNAUTHENTICATED", "no identity");
+  if (!isActiveSession(identity)) throw new AppError("UNAUTHENTICATED", "session_pending");
   const user = await ctx.db
     .query("users")
     .withIndex("by_token", (q) => q.eq("tokenIdentifier", identity.tokenIdentifier))

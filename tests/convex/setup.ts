@@ -6,10 +6,11 @@ import type { Id } from "../../convex/_generated/dataModel";
 
 export const modules = import.meta.glob("../../convex/**/*.ts");
 
+// sts "active": a completed Clerk session (MFA done). Convex denies any other session status (getCaller, users.ensure).
 export const IDENTITIES = {
-  owner: { subject: "user_owner", name: "Olive Owner", email: "owner@example.test" },
-  other: { subject: "user_other", name: "Oscar Other", email: "other@example.test" },
-  admin: { subject: "user_admin", name: "Ada Admin", email: "admin@example.test" },
+  owner: { subject: "user_owner", name: "Olive Owner", email: "owner@example.test", sts: "active" },
+  other: { subject: "user_other", name: "Oscar Other", email: "other@example.test", sts: "active" },
+  admin: { subject: "user_admin", name: "Ada Admin", email: "admin@example.test", sts: "active" },
 } as const;
 export type Who = keyof typeof IDENTITIES;
 export const WHO = Object.keys(IDENTITIES) as Who[];

@@ -71,7 +71,7 @@ describe("query wrappers", () => {
 
   it("identity without users row → NOT_PROVISIONED", async () => {
     const t = makeT();
-    const err = await convexErrorOf(t.withIdentity({ subject: "user_ghost", name: "Ghost" }).query(api.users.me, {}));
+    const err = await convexErrorOf(t.withIdentity({ subject: "user_ghost", name: "Ghost", sts: "active" }).query(api.users.me, {}));
     expect(err.data).toEqual({ code: "NOT_PROVISIONED" });
     expect(await t.run((ctx) => ctx.db.query("users").collect())).toHaveLength(0);
   });
@@ -243,7 +243,7 @@ describe("mutation wrappers", () => {
   it("identity without users row: NOT_PROVISIONED is logged only and writes nothing", async () => {
     const t = makeProbeT();
     const logs = captureLogs();
-    const res = await t.withIdentity({ subject: "user_ghost" }).mutation(probe.allow, { targetId: "t-1" });
+    const res = await t.withIdentity({ subject: "user_ghost", sts: "active" }).mutation(probe.allow, { targetId: "t-1" });
     expect(res).toEqual({ ok: false, code: "NOT_PROVISIONED" });
     expect(await snapshot(t)).toEqual(Object.fromEntries(TABLES.map((n) => [n, []])));
     const deny = logs.find((l) => l.event === "authz.deny");
@@ -518,5 +518,58 @@ describe("log encoder", () => {
       },
     });
     expect(() => log("warn", "authz.deny", { evil })).not.toThrow();
+  });
+});
+
+// A pending Clerk session (setup-mfa not done) still gets a session token, with sts "pending" (found by Task 10's
+// E2E). Only sts "active" is a completed sign-in, so every non-public entry point denies anything else, fail closed.
+describe("session status: only an active (MFA-complete) session reaches the API", () => {
+  // sts undefined: the claim is absent, not present-but-undefined.
+  const session = (sts: string | undefined, who: keyof typeof IDENTITIES = "owner") => {
+    const { subject, name, email } = IDENTITIES[who];
+    return sts === undefined ? { subject, name, email } : { subject, name, email, sts };
+  };
+  const page1 = { paginationOpts: { numItems: 10, cursor: null } };
+  const tool = { name: "Drill", category: "power_tools", condition: "good", description: "d" } as const;
+
+  it.each([["pending"], [undefined], ["ACTIVE"], ["expired"]])("users.ensure with sts %s → UNAUTHENTICATED, no row, log only", async (sts) => {
+    const t = makeT();
+    const logs = captureLogs();
+    expect(await t.withIdentity(session(sts)).mutation(api.users.ensure, {})).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect(await snapshot(t)).toEqual(Object.fromEntries(TABLES.map((n) => [n, []])));
+    expect(logs.find((l) => l.event === "authz.deny")).toMatchObject({ code: "UNAUTHENTICATED", reason: "session_pending", fn: "users.ensure" });
+  });
+
+  it.each([["pending"], [undefined]])("users.me for a provisioned user with sts %s → UNAUTHENTICATED", async (sts) => {
+    const t = makeT();
+    await seedUsers(t);
+    const logs = captureLogs();
+    expect((await convexErrorOf(t.withIdentity(session(sts)).query(api.users.me, {}))).data).toEqual({ code: "UNAUTHENTICATED" });
+    expect(logs.find((l) => l.event === "authz.deny")).toMatchObject({ code: "UNAUTHENTICATED", reason: "session_pending" });
+  });
+
+  it.each([["pending"], [undefined]])("a userMutation (tools.create) with sts %s → UNAUTHENTICATED, no write, no audit row", async (sts) => {
+    const t = makeT();
+    await seedUsers(t);
+    const before = await snapshot(t);
+    captureLogs();
+    expect(await t.withIdentity(session(sts)).mutation(api.tools.create, tool)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect(await snapshot(t)).toEqual(before);
+  });
+
+  it("an adminQuery (admin.listLoans) with a pending session → UNAUTHENTICATED, even for an admin", async () => {
+    const t = makeT();
+    await seedUsers(t);
+    captureLogs();
+    expect((await convexErrorOf(t.withIdentity(session("pending", "admin")).query(api.admin.listLoans, page1))).data).toEqual({ code: "UNAUTHENTICATED" });
+  });
+
+  it("sts active passes every entry point", async () => {
+    const t = makeT();
+    await seedUsers(t);
+    expect(await t.withIdentity(session("active")).mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    expect((await t.withIdentity(session("active")).query(api.users.me, {})).displayName).toBe("Olive Owner");
+    expect((await t.withIdentity(session("active")).mutation(api.tools.create, tool)).ok).toBe(true);
+    expect((await t.withIdentity(session("active", "admin")).query(api.admin.listLoans, page1)).page).toEqual([]);
   });
 });

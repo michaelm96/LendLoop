@@ -130,7 +130,7 @@ describe("tools.create", () => {
   it("identity without a users row: NOT_PROVISIONED, log only", async () => {
     const { t } = await setup();
     const before = (await auditRows(t)).length;
-    expect(await t.withIdentity({ subject: "ghost" }).mutation(api.tools.create, BASE)).toEqual({ ok: false, code: "NOT_PROVISIONED" });
+    expect(await t.withIdentity({ subject: "ghost", sts: "active" }).mutation(api.tools.create, BASE)).toEqual({ ok: false, code: "NOT_PROVISIONED" });
     expect((await auditRows(t)).length).toBe(before);
   });
 
@@ -472,7 +472,7 @@ describe("tools.browse", () => {
     const { t, users } = await setup();
     expect((await as(t, "other").query(api.tools.browse, page(10))).page).toEqual([]);
     expect(await denyCode(t.query(api.tools.browse, page(10)))).toEqual({ code: "UNAUTHENTICATED" });
-    expect(await denyCode(t.withIdentity({ subject: "ghost" }).query(api.tools.browse, page(10)))).toEqual({ code: "NOT_PROVISIONED" });
+    expect(await denyCode(t.withIdentity({ subject: "ghost", sts: "active" }).query(api.tools.browse, page(10)))).toEqual({ code: "NOT_PROVISIONED" });
     await setSuspended(t, users.other, 1);
     expect(await denyCode(as(t, "other").query(api.tools.browse, page(10)))).toEqual({ code: "ACCOUNT_SUSPENDED" });
   });

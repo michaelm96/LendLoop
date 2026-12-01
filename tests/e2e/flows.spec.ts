@@ -305,17 +305,15 @@ test("MFA session task: a new user without TOTP lands on MFA setup and reaches n
   await expect(page.getByRole("heading", { name: "Browse tools" })).toBeVisible();
 });
 
-test("KNOWN DEFECT: Convex rejects a pending (MFA not enrolled) session token", async ({ as }) => {
-  // Found by Task 10: Clerk issues a session token for a pending setup-mfa session (claim sts:"pending"), and Convex
-  // accepts it, so a user who never enrolled MFA can call the API directly. The UI never sends that token
-  // (ConvexProviderWithClerk treats pending as signed out). Expected to fail until getCaller/users.ensure deny
-  // sts !== "active"; Playwright reports an unexpected pass once fixed, and then this marker must go.
-  test.fail(true, "KNOWN DEFECT: Convex accepts pending-session tokens (sts:pending)");
+test("Convex rejects a pending (MFA not enrolled) session token", async ({ as }) => {
+  // Clerk still issues a session token to a pending setup-mfa session (claim sts:"pending"). The UI never sends it
+  // (ConvexProviderWithClerk treats pending as signed out), so this calls the API directly: MFA must hold there too.
   const page = await as(null);
   expect(await signIn(page, "nomfa-api")).toEqual({ ok: true, sessionStatus: "pending", task: "setup-mfa" });
   const pending = convexAs(await tokenOf(page));
-  expect((await pending.mutation(api.users.ensure, {})).ok).toBe(false);
-  expect(await deniedCode(pending.query(api.users.me, {}))).not.toBe("no-throw");
+  expect(await pending.mutation(api.users.ensure, {})).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+  expect(await deniedCode(pending.query(api.users.me, {}))).toBe("UNAUTHENTICATED");
+  expect(await deniedCode(pending.query(api.tools.browse, { paginationOpts: { numItems: 10, cursor: null } }))).toBe("UNAUTHENTICATED");
 });
 
 test("no serious accessibility violations", async ({ as }) => {

@@ -5,7 +5,7 @@ import { ConvexError, type ObjectType, type PropertyValidators } from "convex/va
 import { internalMutation, mutation, query, type DatabaseReader, type DatabaseWriter } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
-import { SuspendedCallerError, assertAdmin, getCaller } from "./authz";
+import { SuspendedCallerError, assertAdmin, getCaller, isActiveSession } from "./authz";
 import { todayUtc } from "./dates";
 import { AppError, type Result } from "./errors";
 import { log } from "./log";
@@ -201,6 +201,10 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
       const identity = await ctx.auth.getUserIdentity();
       if (identity === null) {
         log("warn", "authz.deny", { requestId, fn: def.action, decision: "deny", code: "UNAUTHENTICATED", reason: "no identity" });
+        return { ok: false, code: "UNAUTHENTICATED" };
+      }
+      if (!isActiveSession(identity)) {
+        log("warn", "authz.deny", { requestId, fn: def.action, decision: "deny", code: "UNAUTHENTICATED", reason: "session_pending" });
         return { ok: false, code: "UNAUTHENTICATED" };
       }
       let data: R;
