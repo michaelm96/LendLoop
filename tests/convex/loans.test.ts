@@ -360,10 +360,24 @@ describe("loans.request", () => {
     expect(await allLoans(t)).toHaveLength(3);
   });
 
-  it.each(["declined", "cancelled", "returned", "notReturned"] as const)("an overlapping %s loan of the same borrower does not block", async (status) => {
-    const { t, toolId, seed } = await setup();
-    await seed(status, "2026-12-12", "2026-12-15");
-    await requestOk(t, "borrower", toolId, "2026-12-12", "2026-12-15");
+  it.each(["approved", "declined", "cancelled", "returned", "notReturned"] as const)(
+    "an overlapping %s loan of the same borrower does not block",
+    async (status) => {
+      const { t, toolId, seed } = await setup();
+      await seed(status, "2026-12-12", "2026-12-15");
+      await requestOk(t, "borrower", toolId, "2026-12-12", "2026-12-15");
+    },
+  );
+
+  it("a re-request over the borrower's own approved loan is accepted, then refused at approval by the approved-overlap rule", async () => {
+    const { t, ids, toolId, seed } = await setup();
+    const held = await seed("approved", "2026-12-12", "2026-12-15");
+    const again = await requestOk(t, "borrower", toolId, "2026-12-12", "2026-12-15");
+    const before = await Promise.all([getLoan(t, held), getLoan(t, again)]);
+    expect(await run(t, "lender", "approve", again)).toEqual({ ok: false, code: "CONFLICT" });
+    expect(await Promise.all([getLoan(t, held), getLoan(t, again)])).toEqual(before);
+    expect(await rowsFor(t, "loans.approve")).toEqual([{ ...denyRow(ids.lender, "loans.approve"), reason: `loan ${again}: overlaps approved loan ${held}` }]);
+    expect(await outbox(t)).toEqual([outRow(again, 1, "request_created", ids.lender)]);
   });
 
   it("the validator rejects smuggled fields and bad ids; nothing is stored", async () => {
@@ -762,6 +776,43 @@ describe("loans.markReturned / markNotReturned", () => {
       denyRow(ids.lender, "loans.notReturned"),
       allowRow(ids.lender, "loans.notReturned", endedYesterday),
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// The lender's cleanup paths must stay open whatever happened to the borrower or the tool: spec §4.8 (in-progress
+// loans of a suspended or anonymized user stay open) and §4.5 (in-progress loans on an admin-removed tool stay open).
+// Only approve re-checks party and tool state; these pin that the closing actions do not.
+const CLOSE: { action: Action; from: Status; dates: [string, string]; to: Status; stamp?: "decidedAt" | "returnedAt"; notify?: NotificationKind }[] = [
+  { action: "decline", from: "requested", dates: ["2026-12-12", "2026-12-14"], to: "declined", stamp: "decidedAt", notify: "request_declined" },
+  { action: "markReturned", from: "approved", dates: ["2026-12-07", "2026-12-13"], to: "returned", stamp: "returnedAt" },
+  { action: "markNotReturned", from: "approved", dates: ["2026-12-01", "2026-12-07"], to: "notReturned" },
+];
+
+async function expectClosed(t: T, ids: Record<P, Id<"users">>, id: Id<"loans">, before: Doc<"loans">, c: (typeof CLOSE)[number]) {
+  expect(await run(t, "lender", c.action, id)).toEqual({ ok: true, data: null });
+  expect(await getLoan(t, id)).toEqual({ ...before, status: c.to, version: 2, ...(c.stamp ? { [c.stamp]: NOWISH } : {}) });
+  // The outbox row is still enqueued for an inactive borrower; Layer 2 delivery marks it skipped (spec §6.2).
+  expect(await outbox(t)).toEqual(c.notify ? [outRow(id, 2, c.notify, ids.borrower)] : []);
+  expect(await rowsFor(t, ACTION[c.action])).toEqual([allowRow(ids.lender, ACTION[c.action], id)]);
+}
+
+describe("closing paths stay open (spec §4.5, §4.8)", () => {
+  it.each(CLOSE.flatMap((c) => (["suspended", "anonymized"] as const).map((state) => ({ ...c, state }))))(
+    "$action still works when the borrower is $state",
+    async (c) => {
+      const { t, ids, seed } = await setup();
+      const id = await seed(c.from, ...c.dates);
+      await t.run((ctx) => ctx.db.patch(ids.borrower, c.state === "suspended" ? { suspendedAt: 5 } : { anonymizedAt: 5, displayName: undefined, email: undefined }));
+      await expectClosed(t, ids, id, (await getLoan(t, id))!, c);
+    },
+  );
+
+  it.each(CLOSE.filter((c) => c.action !== "decline"))("$action still works on a soft-removed tool", async (c) => {
+    const { t, ids, toolId, seed } = await setup();
+    const id = await seed(c.from, ...c.dates);
+    await t.run((ctx) => ctx.db.patch(toolId, { removedAt: 5, removedBy: ids.admin, removalReason: "admin" }));
+    await expectClosed(t, ids, id, (await getLoan(t, id))!, c);
   });
 });
 
