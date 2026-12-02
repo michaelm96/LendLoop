@@ -190,17 +190,30 @@ export type Reminder = { loanId: string; forDate: string; status: string; execut
 export type AutomationEvent = { kind: string; detail: string; at: number };
 
 // ---- n8n ----
-const n8nSql = (sql: string) => compose("exec", "-T", "n8n-postgres", "psql", "-U", "n8n", "-d", "n8n", "-tAc", sql).trim();
-export type Execution = { id: number; workflowId: string; mode: string; status: string };
-export const lastExecutionId = () => Number(n8nSql("select coalesce(max(id), 0) from execution_entity"));
-export const executionsAfter = (id: number): Execution[] =>
-  n8nSql(`select id, "workflowId", mode, status from execution_entity where id > ${Math.trunc(id)} order by id`)
+// Read-only by construction: the session refuses any write.
+const n8nSql = (sql: string) =>
+  compose("exec", "-T", "-e", "PGOPTIONS=-c default_transaction_read_only=on", "n8n-postgres", "psql", "-U", "n8n", "-d", "n8n", "-tAc", sql).trim();
+const rows = (sql: string) =>
+  n8nSql(sql)
     .split("\n")
     .filter(Boolean)
-    .map((l) => {
-      const [i, workflowId, mode, status] = l.split("|");
-      return { id: Number(i), workflowId, mode, status };
-    });
+    .map((l) => l.split("|"));
+export type Execution = { id: number; workflowId: string; mode: string; status: string };
+export const lastExecutionId = () => Number(n8nSql("select coalesce(max(id), 0) from execution_entity"));
+// The runs n8n kept, above `id`. Since R16 it keeps failed runs only: a successful one is soft-deleted as it ends
+// (deletedAt set) and hard-deleted at the next prune tick, so it never shows here.
+export const executionsAfter = (id: number): Execution[] =>
+  rows(`select id, "workflowId", mode, status from execution_entity where id > ${Math.trunc(id)} and "deletedAt" is null order by id`).map(
+    ([i, workflowId, mode, status]) => ({ id: Number(i), workflowId, mode, status }),
+  );
+// Every stored run whose data holds `text` (R16, 14.2.7). It reads execution_data itself, whose rows go only with their
+// execution (ON DELETE CASCADE), so a soft-deleted run still counts: its data is in Postgres until the hard delete.
+export function executionsHolding(text: string): { id: number; kept: boolean }[] {
+  if (!/^[\w.+@-]+$/.test(text)) throw new Error("executionsHolding: the text goes into SQL, so only [A-Za-z0-9_.+@-]");
+  return rows(`select d."executionId", e."deletedAt" is null from execution_data d join execution_entity e on e.id = d."executionId" where strpos(d.data, '${text}') > 0 order by 1`).map(
+    ([id, kept]) => ({ id: Number(id), kept: kept === "t" }),
+  );
+}
 export const workflowIds = () =>
   compose("exec", "-T", "n8n", "n8n", "list:workflow")
     .split("\n")
@@ -213,10 +226,13 @@ export const credentialCount = () => Number(n8nSql("select count(*) from credent
 export type OverdueLoan = { loanId: string; borrowerEmail: string; borrowerDisplayName: string; toolName: string; endDate: string };
 export type OverdueRun = {
   exitCode: number;
-  execution?: Execution; // this run's row in n8n
+  execution?: Execution; // this run's row, if n8n kept it: a failed run only (R16)
   errorRuns: Execution[]; // error-workflow executions started during it
-  list?: { forDate: string; loans: OverdueLoan[] }; // what /n8n/overdue returned (a successful run only)
-  items: Record<string, number[]>; // items per output, per node (a successful run only)
+  // From the run's own JSON on stdout (a successful run only):
+  status?: string;
+  executionId?: string; // its id, from Sign list's signed body (eventId `overdue-<id>`)
+  list?: { forDate: string; loans: OverdueLoan[] }; // what /n8n/overdue returned
+  items: Record<string, number[]>; // items per output, per node
 };
 
 // Runs lendloopOverdue1 now through its Manual Trigger (R15). `n8n execute` is a second n8n process in the container:
@@ -224,7 +240,8 @@ export type OverdueRun = {
 // internal JS runner allowed only `crypto`, as the external one is (infra/n8n/n8n-task-runners.json). Same workflow,
 // credentials and Convex routes as the schedule. The CLI exits as soon as the run ends, which cuts off an error
 // workflow it started (left `running`, later `crashed`): for a CLI run, an error-mode execution appearing is the
-// evidence of a failure, never a Convex event or an ops@ email.
+// evidence of a failure, never a Convex event or an ops@ email. n8n keeps no successful run (R16), so a success is
+// read from the CLI itself: exit 0 and the run's JSON, which n8n prints only for a run without an error (execute.js).
 export function runOverdue(): OverdueRun {
   const before = lastExecutionId();
   const env = ["N8N_RUNNERS_MODE=internal", "N8N_RUNNERS_BROKER_PORT=5690", "NODE_FUNCTION_ALLOW_BUILTIN=crypto"].flatMap((e) => ["-e", e]);
@@ -234,19 +251,30 @@ export function runOverdue(): OverdueRun {
     timeout: 240_000,
   });
   const after = executionsAfter(before);
-  const run: OverdueRun = {
-    exitCode: r.status ?? -1,
+  const exitCode = r.status ?? -1;
+  return {
+    exitCode,
     execution: after.find((e) => e.workflowId === "lendloopOverdue1" && e.mode === "cli"),
     errorRuns: after.filter((e) => e.workflowId === "lendloopErrorWf1"),
-    items: {},
+    ...(exitCode === 0 ? cliRun(r.stdout) : { items: {} }),
   };
-  const at = r.stdout.indexOf("\n{\n"); // --rawOutput prints the run as JSON after n8n's start-up lines
-  if (run.exitCode !== 0 || at < 0) return run;
+}
+
+// What `n8n execute --rawOutput` printed for a run: n8n's start-up lines, then the run as JSON.
+export function cliRun(stdout: string): Pick<OverdueRun, "status" | "executionId" | "list" | "items"> {
+  const at = stdout.indexOf("\n{\n");
+  if (at < 0) return { items: {} };
   type NodeRun = { data?: { main: ({ json: unknown }[] | null)[] } };
-  const runData = (JSON.parse(r.stdout.slice(at + 1)) as { data: { resultData: { runData: Record<string, NodeRun[]> } } }).data.resultData.runData;
-  run.items = Object.fromEntries(Object.entries(runData).map(([n, runs]) => [n, (runs[0].data?.main ?? []).map((o) => o?.length ?? 0)]));
-  run.list = runData["List overdue"]?.[0].data?.main[0]?.[0]?.json as OverdueRun["list"];
-  return run;
+  const out = JSON.parse(stdout.slice(at + 1)) as { status: string; data: { resultData: { runData: Record<string, NodeRun[]> } } };
+  const runData = out.data.resultData.runData;
+  const first = (node: string) => runData[node]?.[0].data?.main[0]?.[0]?.json;
+  const signed = first("Sign list") as { body?: string } | undefined;
+  return {
+    status: out.status,
+    executionId: /^overdue-(\d+)$/.exec((JSON.parse(signed?.body ?? "{}") as { eventId?: string }).eventId ?? "")?.[1],
+    list: first("List overdue") as OverdueRun["list"],
+    items: Object.fromEntries(Object.entries(runData).map(([n, runs]) => [n, (runs[0].data?.main ?? []).map((o) => o?.length ?? 0)])),
+  };
 }
 
 // n8n is back and its Code nodes run again (the runners reconnected): a signed claim for an already delivered row is

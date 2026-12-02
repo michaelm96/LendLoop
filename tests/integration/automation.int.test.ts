@@ -27,6 +27,7 @@ import {
   credentialCount,
   healthy,
   executionsAfter,
+  executionsHolding,
   lastExecutionId,
   mail,
   mailStays,
@@ -179,6 +180,9 @@ describe("Convex → n8n webhook (C2N)", () => {
       return runs.length > 0 ? runs : undefined;
     });
     expect(failed).toHaveLength(1);
+    // The control for the R16 erasure check in the end-to-end test: n8n keeps a failed run with its data
+    // (SAVE_ON_ERROR=all), and the same lookup finds the recipient's address in it.
+    expect(executionsHolding(to)).toEqual([{ id: failed[0].id, kept: true }]);
     const execution = `execution=${failed[0].id}`;
     const event = await until("the n8n_error event for that run", 60_000, () =>
       convexData<AutomationEvent>("automationEvents").find((e) => e.kind === "n8n_error" && e.detail.endsWith(` ${execution}`)),
@@ -308,7 +312,8 @@ describe("n8n → Convex routes (N2C)", () => {
 });
 
 describe("end to end: request → outbox → n8n → Mailpit", () => {
-  it("emails the lender exactly once with only their own data, the row is delivered, and a re-sent delivered event sends nothing", async () => {
+  // Poll bounds: waitForMail 120 s + delivered 60 s + mailStays 30 s + n8n's hard delete 1 020 s = 1 230 s.
+  it("emails the lender exactly once with only their own data, the row is delivered, a re-sent delivered event sends nothing, and n8n keeps neither run", { timeout: 1_320_000 }, async () => {
     const toolName = mark("Notify Drill");
     const { loanId, startDate, endDate } = await request(toolName);
 
@@ -340,6 +345,12 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
     expect(reply(resent)).toEqual(NOT_CLAIMABLE);
     await mailStays(lender.email, toolName, 1, 30_000);
     expect(rowOf(loanId)?.status).toBe("delivered");
+
+    // R16 (14.2.7): both runs (the send and the refused re-send) succeeded, so n8n keeps neither. Their data, which holds
+    // the lender's address, is soft-deleted as each run ends and stays in Postgres only until n8n's next hard-delete
+    // tick (EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL, 15 min by default), then no row holds the address at all.
+    expect(executionsHolding(lender.email).filter((e) => e.kept)).toEqual([]);
+    await until("n8n to hard-delete every run that held the lender's address", 1_020_000, () => (executionsHolding(lender.email).length === 0 ? true : undefined), 30_000);
   });
 });
 
@@ -351,8 +362,11 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
     const s = seedOverdueLoan(`task8-${runId}`, forDate);
     seeded.push(s);
 
+    // R16: a successful run leaves n8n no row, so its status and id come from the CLI's JSON. A failed run is always
+    // kept (SAVE_ON_ERROR=all), so "no kept row" is part of the proof that it succeeded.
     const first = runOverdue();
-    expect([first.exitCode, first.execution?.status, first.errorRuns]).toEqual([0, "success", []]);
+    expect([first.exitCode, first.status, first.execution, first.errorRuns]).toEqual([0, "success", undefined, []]);
+    expect(first.executionId).toMatch(/^\d+$/);
     expect(first.list?.forDate).toBe(forDate);
     // The list carries exactly these fields for the loan: the borrower's own email is the only email (14.2.6).
     expect(first.list?.loans.find((l) => l.loanId === s.loanId)).toEqual({
@@ -372,12 +386,14 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
     expect(msg.Text).toContain(`Hi ${s.borrowerName},`);
     expect(msg.Text).toContain(`Your loan of the tool "${s.toolName}" ended on ${s.endDate}.`);
     const reminders = () => convexData<Reminder>("reminders").filter((r) => r.loanId === s.loanId);
-    expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: String(first.execution?.id) })]);
+    expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: first.executionId })]);
 
     // The second run is a quiet day for this loan (and, since every listed loan was reminded, for all of them):
     // Split Out emits nothing, the run succeeds, and no error workflow starts.
     const second = runOverdue();
-    expect([second.exitCode, second.execution?.status, second.errorRuns]).toEqual([0, "success", []]);
+    expect([second.exitCode, second.status, second.execution, second.errorRuns]).toEqual([0, "success", undefined, []]);
+    expect(second.executionId).toMatch(/^\d+$/);
+    expect(second.executionId).not.toBe(first.executionId);
     expect(second.list).toEqual({ forDate, loans: [] });
     expect(second.items["Split loans"]).toEqual([0]);
 
@@ -385,7 +401,7 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
     const step = (stepName: string) => ({ eventId: `${s.loanId}:reminder:${forDate}`, loanId: s.loanId, forDate, step: stepName, executionId: "task8-duplicate" });
     expect(reply(await signedPost(route("reminders"), "LENDLOOP_N2C_KEY", N2C_ID, step("claim")))).toEqual({ status: 200, body: { send: false } });
     expect(reply(await signedPost(route("reminders"), "LENDLOOP_N2C_KEY", N2C_ID, step("sent")))).toEqual({ status: 200, body: {} });
-    expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: String(first.execution?.id) })]);
+    expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: first.executionId })]);
     await mailStays(s.borrowerEmail, s.toolName, 1, 10_000);
   });
 });

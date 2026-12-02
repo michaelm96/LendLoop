@@ -81,6 +81,14 @@ services:
       N8N_SECURE_COOKIE: "false"
       WEBHOOK_URL: http://n8n:5678/
       N8N_PAYLOAD_SIZE_MAX: "0.0625" # R55: MiB (65 536 bytes); global, so it also caps the editor's /rest calls, not just webhooks
+      # R16: run data holds recipient emails and names that anonymizeUser never reaches. A successful run is not kept
+      # (soft-deleted as it ends, gone at the next hard-delete tick); a failed one is kept for debugging and ages out.
+      EXECUTIONS_DATA_SAVE_ON_SUCCESS: none
+      EXECUTIONS_DATA_SAVE_ON_ERROR: all
+      EXECUTIONS_DATA_PRUNE: "true"
+      EXECUTIONS_DATA_MAX_AGE: "168" # hours (7 days): failed runs hold the same personal data
+      # 3.4.1 has no inline mode (v3 removed "default"); Verify's raw body stays inline because no workflow sets binaryMode "combined" (workflow-exports.test.ts)
+      N8N_DEFAULT_BINARY_DATA_MODE: filesystem
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
       interval: 5s
@@ -112,6 +120,9 @@ services:
     image: axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d # v1.34.1
     ports:
       - "127.0.0.1:8025:8025"
+    environment: # dev-only, but it keeps every delivered email: bound it by count and by age
+      MP_MAX_MESSAGES: "500"
+      MP_MAX_AGE: 7d
     healthcheck:
       test: ["CMD", "/mailpit", "readyz"]
       interval: 5s

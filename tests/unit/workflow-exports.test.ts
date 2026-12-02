@@ -486,11 +486,15 @@ describe("notify replies (R13)", () => {
 });
 
 describe("workflow settings", () => {
-  it("notify and overdue report to the error workflow; every workflow runs in UTC", () => {
-    expect(wf(NOTIFY).settings.errorWorkflow).toBe(ERRORS);
-    expect(wf(OVERDUE).settings.errorWorkflow).toBe(ERRORS);
-    expect(wf(ERRORS).settings.errorWorkflow).toBeUndefined();
-    for (const w of workflows) expect([w.settings.timezone, w.settings.executionOrder], w.id).toEqual(["UTC", "v1"]);
+  // Exactly these keys: in 3.4.1 a workflow setting overrides the compose env (to-save-settings.js). A saveData*
+  // setting of "DEFAULT" even keeps successful runs under SAVE_ON_SUCCESS=none (it yields the env string "none", which is
+  // truthy), and binaryMode "combined" moves the Webhook's raw body out of line (convert-binary-data.js), so Verify
+  // refuses every request (401) and notifications go dead.
+  it("are exactly: UTC, v1 order, notify and overdue report to the error workflow; nothing overrides retention or binary mode", () => {
+    const base = { executionOrder: "v1", timezone: "UTC" };
+    expect(wf(NOTIFY).settings).toEqual({ ...base, errorWorkflow: ERRORS });
+    expect(wf(OVERDUE).settings).toEqual({ ...base, errorWorkflow: ERRORS });
+    expect(wf(ERRORS).settings).toEqual(base);
   });
   it("the Schedule Trigger is 1.4, daily at 08:00, misfirePolicy coalesce_owner", () => {
     const [t] = ofType(wf(OVERDUE), "scheduleTrigger");
