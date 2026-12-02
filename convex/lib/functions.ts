@@ -364,8 +364,10 @@ const NONCE_TTL_MS = 2 * WINDOW_MS;
 // actor "n8n" with no actorId. The nonce is consumed first, in the same transaction as the effect (ASVS 15.4.2):
 // a replay never reaches check; a deny commits the nonce, with the log line as its only record (no audit row);
 // any throw rolls the nonce back with everything else, so n8n can retry the same request.
+// `action` may be derived from the (already validated) payload, e.g. one name per step: every log line and the audit row
+// of that call then carry it.
 export function serviceMutation<A extends PropertyValidators, P extends Plan, O>(def: {
-  action: string;
+  action: string | ((args: ObjectType<A>) => string);
   args: A;
   check: (ctx: ReadCtx, args: ObjectType<A>, meta: { eventId: string }) => Promise<P>; // read-only; throw AppError to deny
   run: (
@@ -380,7 +382,7 @@ export function serviceMutation<A extends PropertyValidators, P extends Plan, O>
     handler: async (ctx, { nonce, eventId, requestId, payload }: ServiceArgs<ObjectType<A>>): Promise<ServiceResult<O>> => {
       const now = Date.now();
       const today = todayUtc(now);
-      const fn = def.action;
+      const fn = typeof def.action === "string" ? def.action : def.action(payload);
       try {
         if (await ctx.db.query("usedNonces").withIndex("by_nonce", (q) => q.eq("nonce", nonce)).first()) {
           log("warn", "n8n.replay", { requestId, fn, eventId });
@@ -407,6 +409,8 @@ export function serviceMutation<A extends PropertyValidators, P extends Plan, O>
   return tag(m as RegisteredMutation<"internal", ServiceArgs<ObjectType<A>>, Promise<ServiceResult<O>>>, "serviceMutation");
 }
 
+type OptionalKey<P> = { [K in keyof P]-?: object extends Pick<P, K> ? K : never }[keyof P] & string;
+
 const GENERIC = { 400: "bad_request", 401: "unauthorized", 500: "server_error" } as const;
 const respond = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
@@ -416,11 +420,13 @@ const respond = (status: number, body: unknown) =>
 // config, signature, UTF-8, envelope (key ID, +/-WINDOW_MS, nonce, eventId), the route's field allow-list (ASVS 2.2.1),
 // then the service mutation. Callers only ever get a generic body (ASVS 16.5.1); every rejection logs a categorical
 // reason, never a body, payload, key, signature or nonce (ASVS 16.3.2, 16.3.3).
+// P comes from `mutation` alone (NoInfer), so the compiler holds `fields` to exactly the mutation's payload keys and
+// `optional` to its optional ones: whatever the allow-list passes, the args validator accepts (a 400, never a 500).
 export function n8nRoute<P, O>(def: {
   action: string;
   mutation: FunctionReference<"mutation", "internal", ServiceArgs<P>, ServiceResult<O>>;
-  fields: Record<string, FieldCheck>;
-  optional?: string[];
+  fields: NoInfer<{ [K in keyof P & string]-?: FieldCheck }>;
+  optional?: NoInfer<OptionalKey<P>[]>;
 }): PublicHttpAction {
   const h = httpAction(async (ctx, request) => {
     const requestId = crypto.randomUUID(); // one per request, passed to the mutation (ASVS 16.2.1)

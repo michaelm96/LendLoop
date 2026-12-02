@@ -2,15 +2,17 @@
 // signs it and POSTs it to the n8n webhook; settle records the outcome. n8n claims each email right before sending
 // (row `sending`) and confirms after through the notifications route, which shares markDelivered/markFailed with settle.
 // Every row change happens in one mutation, gated on status and attempt, so a stale actor can't corrupt a row (ASVS 2.3.3).
-import { v } from "convex/values";
+import { v, type VString } from "convex/values";
 import { internal } from "./_generated/api";
 import type { DatabaseReader } from "./_generated/server";
 import { systemAction, systemMutation, systemQuery } from "./lib/functions";
 import { log } from "./lib/log";
-import { FETCH_TIMEOUT_MS, LEASE_MS, MAX_ATTEMPTS, SWEEP_BATCH, markDelivered, markFailed, webhookUrl } from "./lib/outbox";
+import { FETCH_TIMEOUT_MS, LEASE_MS, MAX_ATTEMPTS, SWEEP_BATCH, markDelivered, markFailed, webhookUrl, type LastError } from "./lib/outbox";
 import { SIGNATURE_HEADER, buildBody, hmacHex } from "./lib/signing";
 
 const ref = { id: v.id("outbox"), attempt: v.number() };
+// Typed for the compiler only (settle is internal: deliver is its one caller); a template literal has no validator.
+const vLastError = v.string() as VString<LastError>;
 
 const due = async (db: DatabaseReader, status: "sending" | "pending", now: number, n: number) =>
   n > 0 ? db.query("outbox").withIndex("by_status_next", (q) => q.eq("status", status).lte("nextAttemptAt", now)).take(n) : [];
@@ -41,7 +43,7 @@ export const payload = systemQuery({
   handler: async ({ db }, { id, attempt }) => {
     const row = await db.get(id);
     if (row === null || row.status !== "pending" || row.attempts !== attempt) return { state: "stale" as const };
-    const skip = (reason: string) => ({ state: "skip" as const, reason });
+    const skip = (reason: LastError) => ({ state: "skip" as const, reason });
     const loan = await db.get(row.loanId);
     if (loan === null) return skip("loan_missing");
     const tool = await db.get(loan.toolId); // a soft-removed tool still has a name: its cancellation emails go out
@@ -73,7 +75,7 @@ export const payload = systemQuery({
 
 export const settle = systemMutation({
   action: "outbox.settle",
-  args: { ...ref, outcome: v.union(v.literal("delivered"), v.literal("skipped"), v.literal("failed")), error: v.optional(v.string()) },
+  args: { ...ref, outcome: v.union(v.literal("delivered"), v.literal("skipped"), v.literal("failed")), error: v.optional(vLastError) },
   handler: async ({ db, now, requestId }, { id, attempt, outcome, error }) => {
     const row = await db.get(id);
     if (row === null) return;
@@ -132,7 +134,7 @@ export const deliver = systemAction({
   handler: async ({ runQuery, runMutation, now, requestId }, { id, attempt }): Promise<null> => {
     const p = await runQuery(internal.outbox.payload, { id, attempt });
     if (p.state === "stale") return null;
-    const settle = (outcome: "delivered" | "skipped" | "failed", error?: string): Promise<null> =>
+    const settle = (outcome: "delivered" | "skipped" | "failed", error?: LastError): Promise<null> =>
       runMutation(internal.outbox.settle, { id, attempt, outcome, error });
     if (p.state === "skip") return settle("skipped", p.reason);
     // Validated on every delivery, before signing (Web Crypto refuses an empty HMAC key).

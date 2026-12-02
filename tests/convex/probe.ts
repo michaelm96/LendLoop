@@ -261,7 +261,7 @@ export const systemRun = systemAction({
 // Mounted as convex/http by the n8nRoute tests. The ref is typed the way codegen types a real internal.* ref,
 // so tsc checks n8nRoute's mutation parameter against a real serviceMutation now, not first in Task 5.
 type InternalRef<F> = F extends RegisteredMutation<"internal", infer A, Promise<infer R>> ? FunctionReference<"mutation", "internal", A, R> : never;
-const serviceRef = anyApi.testProbe.service as InternalRef<typeof service>;
+export const serviceRef = anyApi.testProbe.service as InternalRef<typeof service>;
 
 export const probeHttp = httpRouter();
 probeHttp.route({

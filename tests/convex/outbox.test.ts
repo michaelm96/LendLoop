@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
-import { BACKOFF_MS, FETCH_TIMEOUT_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS, SWEEP_BATCH, markFailed, retryDelay } from "../../convex/lib/outbox";
+import { BACKOFF_MS, FETCH_TIMEOUT_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS, SWEEP_BATCH, markFailed, retryDelay, type LastError } from "../../convex/lib/outbox";
 import { SIGNATURE_HEADER, hmacHex } from "../../convex/lib/signing";
 import { IDENTITIES, as, makeT, seedUsers, type T, type Users } from "./setup";
 
@@ -87,7 +87,7 @@ const patchRow = (t: T, id: Id<"outbox">, p: Partial<Row>) => t.run((ctx) => ctx
 const events = (t: T) => t.run((ctx) => ctx.db.query("automationEvents").collect());
 const scheduled = (t: T) => t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
 const sweep = (t: T) => t.mutation(internal.outbox.sweep, {});
-const settle = (t: T, a: { id: Id<"outbox">; attempt: number; outcome: "delivered" | "skipped" | "failed"; error?: string }) =>
+const settle = (t: T, a: { id: Id<"outbox">; attempt: number; outcome: "delivered" | "skipped" | "failed"; error?: LastError }) =>
   t.mutation(internal.outbox.settle, a);
 const payload = (t: T, id: Id<"outbox">, attempt: number) => t.query(internal.outbox.payload, { id, attempt });
 // Fires every deliver already scheduled and waits for it. Under a frozen clock convex-test moves the transaction clock
@@ -519,7 +519,7 @@ describe("sending rows (n8n holds the claim)", () => {
     return s;
   }
 
-  it.each([["http_500"], ["timeout"], ["network"], ["config"], ["http_409"]])("a Convex-side failed settle (%s) → no change", async (error) => {
+  it.each<[LastError]>([["http_500"], ["timeout"], ["network"], ["config"], ["http_409"]])("a Convex-side failed settle (%s) → no change", async (error) => {
     const { t, id } = await sending();
     const before = await rowOf(t, id);
     await settle(t, { id, attempt: 1, outcome: "failed", error });

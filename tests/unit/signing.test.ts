@@ -256,6 +256,15 @@ describe("field helpers", () => {
     expect(t("a​b")).toBe(false);
     expect(t("a\tb\n")).toBe(true);
   });
+  // Convex can't carry a lone surrogate in a function argument, so it must stop at the field check (a 400), never
+  // reach runMutation (a 500).
+  it("text rejects lone surrogates and keeps paired ones", () => {
+    const t = text(0, 10);
+    expect(t("a\uD800")).toBe(false);
+    expect(t("\uDC00b")).toBe(false);
+    expect(t("\uDC00\uD800")).toBe(false);
+    expect(t("\uD83D\uDE00")).toBe(true);
+  });
   it("oneOf is strict", () => {
     const o = oneOf("a", 1);
     expect(o("a")).toBe(true);

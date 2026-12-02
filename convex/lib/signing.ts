@@ -1,7 +1,7 @@
 // HMAC-signed JSON protocol between Convex and n8n (both directions). Web Crypto only, so it runs in
 // Convex actions and HTTP actions. Header: `x-lendloop-signature: v1=<64 lowercase hex>` over the raw body bytes.
 import { isIsoDate } from "./dates";
-import { FORBIDDEN } from "./validation";
+import { FORBIDDEN, LONE_SURROGATE } from "./validation";
 
 export const SIGNATURE_HEADER = "x-lendloop-signature";
 export const MAX_BODY_BYTES = 16384; // enforced by the HTTP route; exported here so there is one number
@@ -48,7 +48,8 @@ export const text =
   (v) => {
     if (typeof v !== "string") return false;
     const n = [...v].length;
-    return n >= min && n <= max && !FORBIDDEN.test(v);
+    // A lone surrogate can't cross into a Convex function argument: refused here, it is a 400 instead of a 500.
+    return n >= min && n <= max && !FORBIDDEN.test(v) && !LONE_SURROGATE.test(v);
   };
 export const oneOf =
   (...values: unknown[]): FieldCheck =>

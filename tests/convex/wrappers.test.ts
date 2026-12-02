@@ -4,9 +4,10 @@ import { ConvexError } from "convex/values";
 import { api } from "../../convex/_generated/api";
 import { todayUtc } from "../../convex/lib/dates";
 import { encodeLogValue, log } from "../../convex/lib/log";
-import { MAX_BODY_BYTES, SIGNATURE_HEADER, buildBody, hmacHex } from "../../convex/lib/signing";
+import { n8nRoute } from "../../convex/lib/functions";
+import { MAX_BODY_BYTES, SIGNATURE_HEADER, buildBody, hmacHex, oneOf, text } from "../../convex/lib/signing";
 import { FORBIDDEN } from "../../convex/lib/validation";
-import { metaSwitch } from "./probe";
+import { metaSwitch, serviceRef } from "./probe";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 
 const probe = anyApi.testProbe;
@@ -974,6 +975,21 @@ describe("n8nRoute", () => {
     expect(await nonces(t)).toEqual([]);
   });
 
+  // Checked by tsc (npm run typecheck): each @ts-expect-error fails the build if its line ever compiles (R8).
+  it("the compiler ties fields and optional to the mutation's payload keys", () => {
+    const mode = oneOf("allow");
+    const note = text(0, 20);
+    expect(n8nRoute({ action: "t", mutation: serviceRef, fields: { mode, note }, optional: ["note"] })).toBeTypeOf("function");
+    // @ts-expect-error a payload key (note) without a field check
+    n8nRoute({ action: "t", mutation: serviceRef, fields: { mode } });
+    // @ts-expect-error a field check for a key the payload doesn't have
+    n8nRoute({ action: "t", mutation: serviceRef, fields: { mode, note, extra: mode } });
+    // @ts-expect-error mode is required by the mutation, so the route may not treat it as optional
+    n8nRoute({ action: "t", mutation: serviceRef, fields: { mode, note }, optional: ["mode"] });
+    // @ts-expect-error optional names a key the payload doesn't have
+    n8nRoute({ action: "t", mutation: serviceRef, fields: { mode, note }, optional: ["extra"] });
+  });
+
   it("a body of exactly MAX_BODY_BYTES is accepted", async () => {
     const t = makeRouteT();
     const res = await post(t, padTo(bodyFor({ mode: "allow" }), MAX_BODY_BYTES));
@@ -1000,7 +1016,8 @@ describe("n8nRoute", () => {
     ["run throws a foreign ConvexError → 500", { payload: { mode: "runForeign" } }, 500, "unexpected_error"],
   ])("%s", async (_label, c, status, reason) => {
     const t = makeRouteT();
-    const body = c.body ?? bodyFor(c.payload ?? { mode: "allow" }, { now: c.now, keyId: c.keyId });
+    // P4YLD: a distinctive payload value, asserted absent from every log line below.
+    const body = c.body ?? bodyFor({ note: "P4YLD", ...(c.payload ?? { mode: "allow" }) }, { now: c.now, keyId: c.keyId });
     const sig = c.sig === undefined ? await sign(body) : c.sig;
     for (const [k, val] of c.env ?? []) vi.stubEnv(k, val);
     const logs = captureLogs();
@@ -1018,7 +1035,7 @@ describe("n8nRoute", () => {
     expect(await events(t)).toEqual([]);
     // Never the key, the signature, the nonce or a payload value in a log line.
     const logged = JSON.stringify(logs);
-    for (const secret of [KEY, sig?.slice(3), typeof body === "string" ? (JSON.parse(body) as { nonce: string }).nonce : undefined, "S3CRET", "probe bug"]) {
+    for (const secret of [KEY, sig?.slice(3), typeof body === "string" ? (JSON.parse(body) as { nonce: string }).nonce : undefined, "P4YLD", "S3CRET", "probe bug"]) {
       if (secret) expect(logged).not.toContain(secret);
     }
   });

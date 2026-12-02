@@ -1,0 +1,125 @@
+// n8n's write-backs (spec §6.3 service subject, §6.6): four narrow operations, each a serviceMutation reached only
+// through its signed route in convex/http.ts. None acts for a user or reaches data beyond its purpose (ASVS 8.3.3).
+// check (read-only) makes every decision and puts it in the plan and the audit reason; run applies exactly that
+// decision. So a claim, a confirmation or a failure is one atomic step gated on the row's current state, and a
+// stale or concurrent call can't corrupt a row or send twice (ASVS 2.3.3, 15.4.2). Business-rule denials are
+// AppErrors from check: a 400 with the generic body, never a 500 (ASVS 16.5.3).
+import { v } from "convex/values";
+import { addDays, daysBetween } from "./lib/dates";
+import { AppError } from "./lib/errors";
+import { serviceMutation } from "./lib/functions";
+import { SEND_LEASE_MS, markDelivered, markFailed } from "./lib/outbox";
+import { cleanText } from "./lib/validation";
+
+const vStep = v.union(v.literal("claim"), v.literal("sent"), v.literal("failed"));
+const OVERDUE_DAYS = 7; // overdue = approved with endDate in [today−7, today−1]
+const OVERDUE_MAX = 200; // per list; the rest come up on a later run (spec §6.6)
+// A reminder claim holds for the same 600 s as an outbox send lease; after that it may be re-claimed (Decision 2).
+const REMINDER_LEASE_MS = SEND_LEASE_MS;
+
+// POST /n8n/notifications. The envelope eventId is the outbox eventKey. n8n claims right before sending and confirms
+// after, so each attempt sends at most one email: only the pending row on that attempt (set by the sweep) can be
+// claimed; sent counts whatever the attempt; failed applies only to n8n's own claim on that attempt.
+export const notificationStep = serviceMutation({
+  action: ({ step }) => `n8n.notification_${step}`,
+  args: { step: vStep, attempt: v.number() },
+  check: async ({ db }, { step, attempt }, { eventId }) => {
+    const row = await db.query("outbox").withIndex("by_eventKey", (q) => q.eq("eventKey", eventId)).first();
+    if (row === null) throw new AppError("NOT_FOUND", "outbox_row_missing");
+    const apply =
+      step === "claim"
+        ? row.status === "pending" && row.attempts === attempt
+        : step === "sent"
+          ? row.status === "pending" || row.status === "sending"
+          : row.status === "sending" && row.attempts === attempt;
+    const reason = `attempt=${attempt} ${step === "claim" ? "granted" : "applied"}=${apply}`;
+    return { row, apply, audit: { targetType: "outbox", targetId: row._id, reason } };
+  },
+  run: async ({ db, now, requestId }, { step }, { row, apply }) => {
+    if (step === "claim") {
+      if (apply) await db.patch(row._id, { status: "sending", nextAttemptAt: now + SEND_LEASE_MS });
+      return { send: apply };
+    }
+    if (apply && step === "sent") await markDelivered(db, row, now);
+    if (apply && step === "failed") await markFailed(db, row, now, "send_failed", requestId);
+    return {};
+  },
+});
+
+// POST /n8n/overdue. Oldest endDate first; the cap counts listed loans, so loans already reminded never hide later ones.
+// Each item carries exactly these 5 fields: the borrower's own email is the only email, and no lender data (ASVS 14.2.6).
+export const overdue = serviceMutation({
+  action: "n8n.list_overdue",
+  args: {},
+  check: async ({ db, now, today }) => {
+    const loans = [];
+    const window = db
+      .query("loans")
+      .withIndex("by_status_end", (q) => q.eq("status", "approved").gte("endDate", addDays(today, -OVERDUE_DAYS)).lte("endDate", addDays(today, -1)));
+    for await (const loan of window) {
+      const borrower = await db.get(loan.borrowerId);
+      if (borrower === null || borrower.anonymizedAt !== undefined || !borrower.email) continue;
+      const reminder = await db.query("reminders").withIndex("by_loan_date", (q) => q.eq("loanId", loan._id).eq("forDate", today)).first();
+      if (reminder?.status === "sent" || (reminder?.status === "sending" && now - reminder.recordedAt < REMINDER_LEASE_MS)) continue;
+      const tool = await db.get(loan.toolId); // a soft-removed tool keeps its name; a missing one can't be described
+      if (tool === null) continue;
+      loans.push({ loanId: loan._id, borrowerEmail: borrower.email, borrowerDisplayName: borrower.displayName || "Neighbor", toolName: tool.name, endDate: loan.endDate });
+      if (loans.length === OVERDUE_MAX) break;
+    }
+    return { loans, audit: { targetType: "loans", reason: `count=${loans.length}` } };
+  },
+  run: async ({ today }, _args, { loans }) => ({ forDate: today, loans }),
+});
+
+// POST /n8n/reminders. Claim before sending, then sent or failed, all on the (loanId, forDate) row. forDate may be
+// yesterday: a run that started before UTC midnight writes back after it.
+export const reminderStep = serviceMutation({
+  action: ({ step }) => `n8n.reminder_${step}`,
+  args: { loanId: v.string(), forDate: v.string(), step: vStep, executionId: v.string() },
+  check: async ({ db, now, today }, { loanId, forDate, step }) => {
+    const id = db.normalizeId("loans", loanId);
+    if (id === null) throw new AppError("INVALID_INPUT", "loan_id_invalid");
+    if (forDate !== today && forDate !== addDays(today, -1)) throw new AppError("INVALID_INPUT", "for_date_not_today_or_yesterday");
+    const loan = await db.get(id);
+    if (loan === null) throw new AppError("NOT_FOUND", "loan_missing");
+    const late = daysBetween(loan.endDate, forDate);
+    if (loan.status !== "approved" || late < 1 || late > OVERDUE_DAYS) throw new AppError("CONFLICT", "loan_not_overdue_1_to_7_days");
+    const row = await db.query("reminders").withIndex("by_loan_date", (q) => q.eq("loanId", id).eq("forDate", forDate)).first();
+    const apply =
+      step === "claim"
+        ? row === null || row.status === "failed" || (row.status === "sending" && now - row.recordedAt >= REMINDER_LEASE_MS)
+        : step === "sent"
+          ? row?.status !== "sent" // no row too: the claim reply was lost, but the email went out
+          : row?.status === "sending";
+    const reason = `${step === "claim" ? "granted" : "applied"}=${apply}`;
+    return { loanId: id, row, apply, audit: { targetType: "reminders", targetId: `${id}:${forDate}`, reason } };
+  },
+  run: async ({ db, now }, { forDate, step, executionId }, { loanId, row, apply }) => {
+    if (apply) {
+      const status = step === "claim" ? "sending" : step;
+      if (row === null) await db.insert("reminders", { loanId, forDate, status, executionId, recordedAt: now });
+      else await db.patch(row._id, { status, executionId, recordedAt: now });
+      if (step !== "claim") await db.insert("automationEvents", { loanId, kind: `reminder_${step}`, source: "n8n", detail: `forDate=${forDate}`, at: now });
+    }
+    return step === "claim" ? { send: apply } : {};
+  },
+});
+
+const clean = (s: string) => cleanText(s, { min: 1, max: 100, multiline: false });
+
+// POST /n8n/automation-errors: n8n's error workflow reports a failed execution, never a payload or PII. The envelope
+// eventId links the loan when its prefix before the first `:` is a loan id (a notification or reminder run); a report
+// with no event uses `err-<executionId>`, which links nothing. Each report is its own occurrence (R4).
+export const recordError = serviceMutation({
+  action: "n8n.record_error",
+  args: { workflow: v.string(), executionId: v.string(), node: v.string(), errorClass: v.string() },
+  check: async ({ db }, a, { eventId }) => {
+    const detail = `workflow=${clean(a.workflow)} node=${clean(a.node)} error=${clean(a.errorClass)} execution=${clean(a.executionId)}`;
+    const loanId = db.normalizeId("loans", eventId.split(":")[0]);
+    return { detail, loanId, audit: { targetType: "automationEvents" } };
+  },
+  run: async ({ db, now }, _args, { detail, loanId }) => {
+    await db.insert("automationEvents", { ...(loanId === null ? {} : { loanId }), kind: "n8n_error", source: "n8n", detail, at: now });
+    return {};
+  },
+});

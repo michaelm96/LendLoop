@@ -86,10 +86,13 @@ export default defineSchema({
   reminders: defineTable({
     loanId: v.id("loans"),
     forDate: v.string(),
-    status: v.union(v.literal("sent"), v.literal("failed")),
+    // sending (n8n holds the claim, recordedAt = claim time) → sent | failed; a sending row 600 s old may be re-claimed.
+    status: v.union(v.literal("sending"), v.literal("sent"), v.literal("failed")),
     executionId: v.string(),
     recordedAt: v.number(),
-  }).index("by_loan_date", ["loanId", "forDate"]),
+  })
+    .index("by_loan_date", ["loanId", "forDate"])
+    .index("by_recorded", ["recordedAt"]),
 
   automationEvents: defineTable({
     loanId: v.optional(v.id("loans")),

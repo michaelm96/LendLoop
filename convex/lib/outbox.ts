@@ -11,6 +11,22 @@ export const SEND_LEASE_MS = 600_000; // n8n holds a `sending` row this long
 export const SWEEP_BATCH = 25;
 export const FETCH_TIMEOUT_MS = 60_000;
 
+// Every outbox lastError, a category and never a response body (ASVS 16.3.4). A union, so passing the requestId where
+// the error goes does not compile.
+export type LastError =
+  | "config"
+  | "timeout"
+  | "network"
+  | "send_failed"
+  | "send_unconfirmed"
+  | "loan_missing"
+  | "tool_missing"
+  | "recipient_missing"
+  | "recipient_anonymized"
+  | "no_email"
+  | "lender_inactive"
+  | `http_${number}`;
+
 // Backoff after failed attempt 1-5, with ±10 % jitter (rand in [0, 1)) so rows that failed together don't retry together.
 export function retryDelay(attempt: number, rand: number): number {
   if (!Number.isInteger(attempt) || attempt < 1 || attempt > BACKOFF_MS.length) throw new Error(`no backoff for attempt ${attempt}`);
@@ -34,6 +50,7 @@ export function webhookUrl(base: string | undefined): string | null {
 
 type Row = Doc<"outbox">;
 
+// Callers must gate on status first (a delivery counts whatever its attempt): this helper checks nothing.
 export async function markDelivered(db: DatabaseWriter, row: Row, now: number): Promise<void> {
   await db.patch(row._id, { status: "delivered", nextAttemptAt: now });
   const loan = await db.get(row.loanId);
@@ -43,9 +60,9 @@ export async function markDelivered(db: DatabaseWriter, row: Row, now: number): 
   await db.insert("automationEvents", { loanId: row.loanId, kind, source: "convex", detail: `kind=${row.kind}`, at: now });
 }
 
-// `error` is a category (config, timeout, network, http_<status>, send_failed, send_unconfirmed), never a response body
-// (ASVS 16.3.4). requestId correlates the log line with the caller's (spec §6.12).
-export async function markFailed(db: DatabaseWriter, row: Row, now: number, error: string, requestId: string): Promise<void> {
+// Callers must gate on status and attempt first: this helper checks nothing. requestId correlates
+// the log line with the caller's (spec §6.12).
+export async function markFailed(db: DatabaseWriter, row: Row, now: number, error: LastError, requestId: string): Promise<void> {
   const attempt = row.attempts;
   // Attempt 6, and any malformed value (not an integer 1-5: only a buggy caller or a data edit makes one), goes dead.
   // Never a throw: the sweep handles expired send leases first, so one bad row would stall every delivery (ASVS 16.5.2).
