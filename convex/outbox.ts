@@ -146,8 +146,9 @@ export const deliver = systemAction({
     const sent = await post(url, body, `v1=${await hmacHex(key, body)}`);
     if (typeof sent !== "number") return settle("failed", sent);
     if (sent >= 200 && sent < 300) return settle("delivered");
-    // A 502 means n8n already reported its own failed step (send_failed, with backoff); settling here would overwrite
-    // that and back off twice. If that report was lost, the row is still `sending` and the send lease recovers it.
+    // n8n replies 502 only after Convex granted its claim (the n8n contract), and its own failed step records send_failed
+    // with backoff, so settling here would back off twice. If that failed call was lost, the row is still `sending` and
+    // the send lease recovers it; if the row is still `pending` (no claim of n8n's landed), the 120 s Convex lease does.
     if (sent === 502) {
       log("info", "outbox.left_to_n8n", { requestId, outboxId: id, attempt });
       return null;

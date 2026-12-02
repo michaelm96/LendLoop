@@ -1,0 +1,617 @@
+{
+  "id": "lendloopOverdue1",
+  "name": "LendLoop - daily overdue reminders",
+  "active": false,
+  "nodes": [
+    {
+      "id": "314366fc-6ef8-4b2e-acab-911709096caa",
+      "position": [
+        0,
+        200
+      ],
+      "name": "Daily 08:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 8,
+              "triggerAtMinute": 0
+            }
+          ]
+        },
+        "misfirePolicy": "coalesce_owner"
+      }
+    },
+    {
+      "id": "90f01671-bf8f-42d6-ac30-b476ec65f5ba",
+      "position": [
+        220,
+        200
+      ],
+      "name": "Sign list",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// The signed body for POST /n8n/overdue (no payload fields). The HMAC node after this signs it with lendloop-n2c.\nconst crypto = require('crypto');\nconst body = JSON.stringify({\n  v: 1,\n  keyId: 'n2c-1',\n  issuedAt: new Date().toISOString(),\n  nonce: crypto.randomBytes(16).toString('hex'),\n  eventId: `overdue-${$execution.id}`,\n});\nreturn [{ json: { body } }];"
+      }
+    },
+    {
+      "id": "8687ec62-9982-4cf9-a04b-1f6c4f1bc8a1",
+      "position": [
+        440,
+        200
+      ],
+      "name": "HMAC list",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "credentials": {
+        "crypto": {
+          "id": "lendloopCredN2C1",
+          "name": "lendloop-n2c"
+        }
+      },
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "sig",
+        "encoding": "hex"
+      }
+    },
+    {
+      "id": "27408fb2-9bd5-4949-a67a-268bd50f987f",
+      "position": [
+        660,
+        200
+      ],
+      "name": "List overdue",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "POST",
+        "url": "http://convex-backend:3211/n8n/overdue",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "=v1={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "18bc8fae-6627-4794-a5c1-c665fdf0535f",
+      "position": [
+        880,
+        200
+      ],
+      "name": "Split loans",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1.1,
+      "parameters": {
+        "fieldToSplitOut": "loans",
+        "include": "selectedOtherFields",
+        "fieldsToInclude": "forDate",
+        "options": {
+          "destinationFieldName": "loan"
+        }
+      }
+    },
+    {
+      "id": "5ecb54c0-e7c3-4ca6-ad1d-e9dfc365c381",
+      "position": [
+        1100,
+        200
+      ],
+      "name": "Sign claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "language": "javaScript",
+        "jsCode": "// The signed body for POST /n8n/reminders, step \"claim\", for one overdue loan. The HMAC node after this signs it\n// with lendloop-n2c. A failed step counts only from the execution that claimed, so executionId is this run's id.\nconst crypto = require('crypto');\nconst { loan, forDate } = $json;\nconst body = JSON.stringify({\n  v: 1,\n  keyId: 'n2c-1',\n  issuedAt: new Date().toISOString(),\n  nonce: crypto.randomBytes(16).toString('hex'),\n  eventId: `${loan.loanId}:reminder:${forDate}`,\n  loanId: loan.loanId,\n  forDate,\n  step: 'claim',\n  executionId: String($execution.id),\n});\nreturn { json: { body } };"
+      }
+    },
+    {
+      "id": "17817b53-bbe8-44b7-a8bd-80e2ea1d60c2",
+      "position": [
+        1320,
+        200
+      ],
+      "name": "HMAC claim",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "credentials": {
+        "crypto": {
+          "id": "lendloopCredN2C1",
+          "name": "lendloop-n2c"
+        }
+      },
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "sig",
+        "encoding": "hex"
+      }
+    },
+    {
+      "id": "d55de257-8fab-4bcd-aa52-11b290370cb9",
+      "position": [
+        1540,
+        200
+      ],
+      "name": "Claim",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "http://convex-backend:3211/n8n/reminders",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "=v1={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "da725555-6517-47f6-ac14-072b55ba20cf",
+      "position": [
+        1760,
+        200
+      ],
+      "name": "Is granted",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "028cf7ca-a04d-4c1e-acce-2b97e4a7f97a",
+              "leftValue": "={{ $json.send === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "79cf8667-dac2-4844-a5d0-924fbfe5ef1e",
+      "position": [
+        1980,
+        200
+      ],
+      "name": "Compose",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "language": "javaScript",
+        "jsCode": "// The plain-text overdue reminder to the borrower, from the loan's own fields only. CR and LF are stripped from every\n// interpolated value; the recipient must be exactly one address.\nconst SINGLE_ADDRESS = /^[^\\s@<>()[\\]\\\\,;:\"\\p{Cc}\\p{Cf}]+@[^\\s@<>()[\\]\\\\,;:\"\\p{Cc}\\p{Cf}]+$/u;\nconst { loan } = $('Split loans').item.json;\nif (typeof loan.borrowerEmail !== 'string' || loan.borrowerEmail.length > 254 || !SINGLE_ADDRESS.test(loan.borrowerEmail)) {\n  throw new Error('recipient is not one address');\n}\nconst one = (v) => String(v).replace(/[\\r\\n]+/g, ' ');\nconst tool = one(loan.toolName);\nreturn {\n  json: {\n    to: loan.borrowerEmail,\n    subject: `Please return ${tool}`,\n    text: `Hi ${one(loan.borrowerDisplayName)},\\n\\nYour loan of ${tool} ended on ${one(loan.endDate)}. Please return it to the lender as soon as you can.\\n\\nLendLoop\\n`,\n  },\n};"
+      }
+    },
+    {
+      "id": "f96df932-e06d-41a2-a928-e7ff06529dcd",
+      "position": [
+        2200,
+        200
+      ],
+      "name": "Send Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "smtp": {
+          "id": "lendloopCredSmtp",
+          "name": "lendloop-smtp"
+        }
+      },
+      "parameters": {
+        "fromEmail": "LendLoop <noreply@lendloop.test>",
+        "emailFormat": "text",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "text": "={{ $json.text }}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "d00a413a-a41a-42aa-a19e-18fc44e0f068",
+      "position": [
+        2420,
+        0
+      ],
+      "name": "Sign sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "language": "javaScript",
+        "jsCode": "// The signed body for POST /n8n/reminders, step \"sent\", for one overdue loan. The HMAC node after this signs it\n// with lendloop-n2c. A failed step counts only from the execution that claimed, so executionId is this run's id.\nconst crypto = require('crypto');\nconst { loan, forDate } = $('Split loans').item.json;\nconst body = JSON.stringify({\n  v: 1,\n  keyId: 'n2c-1',\n  issuedAt: new Date().toISOString(),\n  nonce: crypto.randomBytes(16).toString('hex'),\n  eventId: `${loan.loanId}:reminder:${forDate}`,\n  loanId: loan.loanId,\n  forDate,\n  step: 'sent',\n  executionId: String($execution.id),\n});\nreturn { json: { body } };"
+      }
+    },
+    {
+      "id": "f012bf37-44db-48c5-a76c-b9e970cdc810",
+      "position": [
+        2640,
+        0
+      ],
+      "name": "HMAC sent",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "crypto": {
+          "id": "lendloopCredN2C1",
+          "name": "lendloop-n2c"
+        }
+      },
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "sig",
+        "encoding": "hex"
+      }
+    },
+    {
+      "id": "97f0c0e6-65f5-4ddd-a417-536baa430f67",
+      "position": [
+        2860,
+        0
+      ],
+      "name": "Sent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "http://convex-backend:3211/n8n/reminders",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "=v1={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "458ce5a4-e42f-487b-a173-eb3059d813a0",
+      "position": [
+        2420,
+        400
+      ],
+      "name": "Sign failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "language": "javaScript",
+        "jsCode": "// The signed body for POST /n8n/reminders, step \"failed\", for one overdue loan. The HMAC node after this signs it\n// with lendloop-n2c. A failed step counts only from the execution that claimed, so executionId is this run's id.\nconst crypto = require('crypto');\nconst { loan, forDate } = $('Split loans').item.json;\nconst body = JSON.stringify({\n  v: 1,\n  keyId: 'n2c-1',\n  issuedAt: new Date().toISOString(),\n  nonce: crypto.randomBytes(16).toString('hex'),\n  eventId: `${loan.loanId}:reminder:${forDate}`,\n  loanId: loan.loanId,\n  forDate,\n  step: 'failed',\n  executionId: String($execution.id),\n});\nreturn { json: { body } };"
+      }
+    },
+    {
+      "id": "4e7f5647-6f27-48b2-a7a7-3496280cd0f4",
+      "position": [
+        2640,
+        400
+      ],
+      "name": "HMAC failed",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "crypto": {
+          "id": "lendloopCredN2C1",
+          "name": "lendloop-n2c"
+        }
+      },
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "sig",
+        "encoding": "hex"
+      }
+    },
+    {
+      "id": "e6c190de-11a1-4a93-a3d4-61b8ac9e224a",
+      "position": [
+        2860,
+        400
+      ],
+      "name": "Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "http://convex-backend:3211/n8n/reminders",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "=v1={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Daily 08:00 UTC": {
+      "main": [
+        [
+          {
+            "node": "Sign list",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign list": {
+      "main": [
+        [
+          {
+            "node": "HMAC list",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC list": {
+      "main": [
+        [
+          {
+            "node": "List overdue",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "List overdue": {
+      "main": [
+        [
+          {
+            "node": "Split loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split loans": {
+      "main": [
+        [
+          {
+            "node": "Sign claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign claim": {
+      "main": [
+        [
+          {
+            "node": "HMAC claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC claim": {
+      "main": [
+        [
+          {
+            "node": "Claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim": {
+      "main": [
+        [
+          {
+            "node": "Is granted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Is granted": {
+      "main": [
+        [
+          {
+            "node": "Compose",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose": {
+      "main": [
+        [
+          {
+            "node": "Send Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sign failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email": {
+      "main": [
+        [
+          {
+            "node": "Sign sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sign failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign sent": {
+      "main": [
+        [
+          {
+            "node": "HMAC sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC sent": {
+      "main": [
+        [
+          {
+            "node": "Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign failed": {
+      "main": [
+        [
+          {
+            "node": "HMAC failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC failed": {
+      "main": [
+        [
+          {
+            "node": "Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "errorWorkflow": "lendloopErrorWf1"
+  },
+  "pinData": {}
+}

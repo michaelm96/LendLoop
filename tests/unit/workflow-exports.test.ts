@@ -1,0 +1,829 @@
+// @vitest-environment node
+// The n8n workflow exports (Task 7): structure, secrets, wiring, and the Code nodes' JS run in a sandbox that mirrors
+// the 3.4.1 JS task runner (same prelude and wrapper, `require` limited to crypto), against the Convex protocol code.
+import nodeCrypto from "node:crypto";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import vm from "node:vm";
+import { describe, expect, it } from "vitest";
+import vectors from "../fixtures/signing-vectors.json";
+import { LOAN_STATUSES } from "../../convex/lib/domain";
+import { MAX_ATTEMPTS } from "../../convex/lib/outbox";
+import { WINDOW_MS, buildBody, hmacHex, isoDate, oneOf, parseSigned, text, verifySignature, type FieldCheck } from "../../convex/lib/signing";
+import { vNotificationKind } from "../../convex/schema";
+
+type Json = Record<string, unknown>;
+type Item = { json: Json; binary?: Record<string, { data: string; mimeType: string; id?: string }> };
+type Edge = { node: string; type: string; index: number };
+type Node = {
+  id: string;
+  name: string;
+  type: string;
+  typeVersion: number;
+  parameters: Json;
+  credentials?: Record<string, unknown>;
+  onError?: string;
+  retryOnFail?: boolean;
+  maxTries?: number;
+  waitBetweenTries?: number;
+  webhookId?: string;
+};
+type Workflow = { id: string; name: string; active: boolean; nodes: Node[]; connections: Record<string, { main: Edge[][] }>; settings: Json };
+
+const DIR = new URL("../../n8n/workflows/", import.meta.url);
+const files = existsSync(DIR) ? readdirSync(DIR).filter((f) => f.endsWith(".json")).sort() : [];
+const raw: Record<string, string> = Object.fromEntries(files.map((f) => [f, readFileSync(new URL(f, DIR), "utf8")]));
+const workflows: Workflow[] = files.map((f) => JSON.parse(raw[f]));
+
+const NOTIFY = "lendloopNotify01";
+const OVERDUE = "lendloopOverdue1";
+const ERRORS = "lendloopErrorWf1";
+const CONVEX = "http://convex-backend:3211/n8n/";
+const SIG_HEADER = "X-LendLoop-Signature";
+const KINDS = vNotificationKind.members.map((m) => m.value);
+const NOW = Date.parse("2026-06-01T12:00:00.000Z");
+const C2N_KEY = "test-c2n-secret-é";
+const N2C_KEY = "test-n2c-secret";
+
+function wf(id: string): Workflow {
+  const w = workflows.find((x) => x.id === id);
+  if (w === undefined) throw new Error(`workflow ${id} missing from n8n/workflows`);
+  return w;
+}
+const node = (w: Workflow, name: string): Node => {
+  const n = w.nodes.find((x) => x.name === name);
+  if (n === undefined) throw new Error(`${w.id}: no node named ${name}`);
+  return n;
+};
+const ofType = (w: Workflow, type: string) => w.nodes.filter((n) => n.type === `n8n-nodes-base.${type}`);
+const outputs = (w: Workflow, name: string): Edge[][] => w.connections[name]?.main ?? [];
+const inbound = (w: Workflow, name: string) =>
+  Object.entries(w.connections).flatMap(([from, c]) =>
+    c.main.flatMap((edges, output) => edges.filter((e) => e.node === name).map(() => ({ from, output }))),
+  );
+// Nodes reachable from `starts`, never following an edge in `cut` ("<node>#<output>").
+function reach(w: Workflow, starts: { from: string; output?: number }[], cut = new Set<string>()): Set<string> {
+  const seen = new Set<string>();
+  const todo: string[] = [];
+  const follow = (from: string, output?: number) =>
+    outputs(w, from).forEach((edges, i) => {
+      if ((output === undefined || output === i) && !cut.has(`${from}#${i}`)) for (const e of edges) todo.push(e.node);
+    });
+  for (const s of starts) follow(s.from, s.output);
+  while (todo.length) {
+    const n = todo.pop()!;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    follow(n);
+  }
+  return seen;
+}
+const isTrigger = (n: Node) => /Trigger$|\.webhook$/.test(n.type);
+const userEmailNodes = (w: Workflow) => ofType(w, "emailSend").filter((n) => n.parameters.toEmail !== "ops@lendloop.test");
+
+// ---- sandbox: the runner's createVmExecutableCode prelude and wrapper (n8n-runners 3.4.1, js-task-runner.js) ----
+const PRELUDE = [
+  "globalThis.global = globalThis",
+  "var module = { exports: {} }",
+  "Object.getPrototypeOf = () => ({})",
+  "Reflect.getPrototypeOf = () => ({})",
+  "Object.setPrototypeOf = () => false",
+  "Reflect.setPrototypeOf = () => false",
+  "delete Error.prepareStackTrace",
+  "delete Error.captureStackTrace",
+  'Object.defineProperty(Error, "prepareStackTrace", { configurable: false, writable: false, value: undefined })',
+  'Object.defineProperty(Error, "captureStackTrace", { configurable: false, writable: false, value: undefined })',
+  "Object.defineProperty = () => ({})",
+  "Object.defineProperties = () => ({})",
+  "[Object, Function, Array, String, Number, Boolean, RegExp, Error, TypeError, RangeError, SyntaxError, ReferenceError, Promise, Symbol, Map, Set, WeakMap, WeakSet, Date, JSON, Math, Reflect, ArrayBuffer, DataView, Int8Array, Uint8Array, Float32Array, Float64Array].forEach((constructor) => { try { Object.freeze(constructor); } catch {} })",
+];
+// A fixed clock inside the context only, installed before the prelude freezes Date.
+const FIXED_CLOCK =
+  "(() => { const R = Date; const N = __NOW; globalThis.Date = class extends R { constructor(...a) { if (a.length === 0) super(N); else super(...a); } static now() { return N; } }; })()";
+
+type Run = { input?: Item[]; nodes?: Record<string, Item[]>; now?: number; executionId?: string };
+
+async function runCode(code: string, mode: unknown, r: Run): Promise<Item[]> {
+  const input = r.input ?? [{ json: {} }];
+  const perItem = mode === "runOnceForEachItem";
+  const out: Item[] = [];
+  for (let i = 0; i < (perItem ? input.length : 1); i++) {
+    const ref = (name: string) => {
+      const items = r.nodes?.[name];
+      if (items === undefined) throw new Error(`node not shimmed: ${name}`);
+      return { first: () => items[0], all: () => items, item: items[i] };
+    };
+    const context = vm.createContext({
+      __isExecutionContext: true,
+      __NOW: r.now ?? NOW,
+      require: (m: string) => {
+        if (m !== "crypto") throw new Error(`Cannot find module '${m}'`);
+        return nodeCrypto;
+      },
+      Buffer,
+      TextEncoder,
+      TextDecoder,
+      btoa,
+      atob,
+      $input: { first: () => input[0], all: () => input, item: input[i] },
+      $json: input[i].json,
+      items: input,
+      $: ref,
+      $execution: { id: r.executionId ?? "4242" },
+    });
+    vm.runInContext(FIXED_CLOCK, context);
+    const result = await vm.runInContext(`${PRELUDE.join("; ")}; module.exports = async function VmCodeWrapper() {${code}\n}()`, context);
+    const plain = JSON.parse(JSON.stringify(result ?? null));
+    out.push(...(Array.isArray(plain) ? plain : [plain]));
+  }
+  return out;
+}
+const runNode = (w: Workflow, name: string, r: Run) => {
+  const n = node(w, name);
+  return runCode(String(n.parameters.jsCode), n.parameters.mode, r);
+};
+
+// ---- the protocol rules each route applies (convex/http.ts), used as an oracle ----
+const step = oneOf("claim", "sent", "failed");
+const attemptCheck: FieldCheck = (v) => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= MAX_ATTEMPTS;
+const label = text(1, 100);
+const ROUTES: Record<string, Record<string, FieldCheck>> = {
+  notifications: { step, attempt: attemptCheck },
+  overdue: {},
+  reminders: {
+    loanId: (v) => typeof v === "string" && /^[a-z0-9]{1,64}$/.test(v),
+    forDate: isoDate,
+    step,
+    executionId: (v) => typeof v === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(v),
+  },
+  "automation-errors": { workflow: label, executionId: label, node: label, errorClass: label },
+};
+// The C2N payload (convex/outbox.ts payload): Verify must accept what Convex sends and nothing else.
+const SINGLE_ADDRESS = /^[^\s@<>()[\]\\,;:"\p{Cc}\p{Cf}]+@[^\s@<>()[\]\\,;:"\p{Cc}\p{Cf}]+$/u;
+const C2N_FIELDS: Record<string, FieldCheck> = {
+  kind: oneOf(...KINDS),
+  recipientEmail: (v) => text(3, 254)(v) && SINGLE_ADDRESS.test(v as string),
+  recipientDisplayName: label,
+  counterpartyDisplayName: label,
+  toolName: label,
+  startDate: isoDate,
+  endDate: isoDate,
+  status: oneOf(...LOAN_STATUSES),
+  attempt: attemptCheck,
+};
+
+const PAYLOAD = {
+  kind: "request_created",
+  recipientEmail: "lena+tools@example.test",
+  recipientDisplayName: "Lena Lender",
+  counterpartyDisplayName: "Bo Borrower",
+  toolName: "Cordless drill",
+  startDate: "2026-06-03",
+  endDate: "2026-06-05",
+  status: "requested",
+  attempt: 1,
+};
+const EVENT_ID = "k57abcdef:v1:j97uvwxyz";
+
+// What n8n hands Verify for a POST: the Webhook item (headers, raw body as base64 binary) and the HMAC node's output.
+async function verify(body: string | Buffer, header: string | null | undefined, o: { now?: number; computed?: string | null } = {}) {
+  const bytes = typeof body === "string" ? Buffer.from(body, "utf8") : body;
+  const computed = o.computed === undefined ? await hmacHex(C2N_KEY, new Uint8Array(bytes)) : o.computed;
+  const headers: Json = { "content-type": "application/json" };
+  if (header !== undefined && header !== null) headers["x-lendloop-signature"] = header;
+  const hook: Item = { json: { headers, body: {} }, binary: { data: { data: bytes.toString("base64"), mimeType: "application/json" } } };
+  const hmacOut: Item = { json: { headers, body: {}, ...(computed === null ? {} : { computed }) } };
+  const [out] = await runNode(wf(NOTIFY), "Verify", { input: [hmacOut], nodes: { Webhook: [hook] }, now: o.now });
+  return out.json;
+}
+const signed = async (body: string, o: { now?: number } = {}) => verify(body, `v1=${await hmacHex(C2N_KEY, body)}`, o);
+const c2nBody = (over: Json = {}, envOver: Json = {}) => {
+  const b = JSON.parse(buildBody("c2n-1", EVENT_ID, PAYLOAD, NOW));
+  return JSON.stringify({ ...b, ...envOver, ...over });
+};
+
+describe("workflow files", () => {
+  it("are exactly the three LendLoop workflows, with the fixed ids and names", () => {
+    expect(files).toEqual(["lendloop-errors.json", "lendloop-notify.json", "lendloop-overdue.json"]);
+    expect(Object.fromEntries(workflows.map((w) => [w.id, w.name]))).toEqual({
+      [NOTIFY]: "LendLoop - request notification",
+      [OVERDUE]: "LendLoop - daily overdue reminders",
+      [ERRORS]: "LendLoop - error reporter",
+    });
+  });
+  it("are imported inactive (setup-automation.sh publishes them) and keep unique node names", () => {
+    for (const w of workflows) {
+      expect(w.active, w.id).toBe(false);
+      expect(new Set(w.nodes.map((n) => n.name)).size, w.id).toBe(w.nodes.length);
+      for (const from of Object.keys(w.connections)) node(w, from);
+      for (const c of Object.values(w.connections)) for (const edges of c.main) for (const e of edges) node(w, e.node);
+    }
+  });
+});
+
+describe("secrets", () => {
+  const walk = (v: unknown, visit: (k: string, v: unknown) => void): void => {
+    if (Array.isArray(v)) v.forEach((x) => walk(x, visit));
+    else if (v !== null && typeof v === "object")
+      for (const [k, x] of Object.entries(v)) {
+        visit(k, x);
+        walk(x, visit);
+      }
+  };
+  it("no hmacSecret or password key holds a value", () => {
+    for (const w of workflows)
+      walk(w, (k, v) => {
+        if (k === "hmacSecret" || k === "password") expect(v === "" || v === undefined || v === null, `${w.id}.${k}`).toBe(true);
+      });
+  });
+  it("no 64-hex-character string appears anywhere", () => {
+    for (const f of files) expect(/[0-9a-fA-F]{64}/.test(raw[f]), f).toBe(false);
+  });
+  it("credentials are referenced only as {id, name} with the allowed names", () => {
+    const allowed: Record<string, string[]> = {
+      crypto: ["lendloopCredC2N1/lendloop-c2n", "lendloopCredN2C1/lendloop-n2c"],
+      smtp: ["lendloopCredSmtp/lendloop-smtp"],
+    };
+    for (const w of workflows)
+      for (const n of w.nodes)
+        for (const [type, ref] of Object.entries(n.credentials ?? {})) {
+          expect(Object.keys(ref as Json).sort(), `${w.id}/${n.name}`).toEqual(["id", "name"]);
+          const { id, name } = ref as { id: string; name: string };
+          expect(allowed[type] ?? [], `${w.id}/${n.name}`).toContain(`${id}/${name}`);
+        }
+  });
+  it("only the inbound HMAC uses the C2N key; every other Crypto node signs with N2C", () => {
+    for (const w of workflows)
+      for (const n of ofType(w, "crypto")) {
+        const key = (n.credentials?.crypto as { name: string }).name;
+        expect(key, `${w.id}/${n.name}`).toBe(w.id === NOTIFY && n.name === "HMAC request" ? "lendloop-c2n" : "lendloop-n2c");
+      }
+  });
+  const envFile = new URL("../../.env", import.meta.url);
+  it.runIf(existsSync(envFile))("no LENDLOOP_*_KEY value from .env appears in any workflow file", () => {
+    const keys = readFileSync(envFile, "utf8")
+      .split("\n")
+      .map((l) => /^(LENDLOOP_[A-Z0-9_]*_KEY)=(.+)$/.exec(l.trim()))
+      .filter((m): m is RegExpExecArray => m !== null);
+    for (const [, name, value] of keys)
+      for (const f of files) expect(raw[f].includes(value), `${name} appears in ${f}`).toBe(false); // never print the value
+  });
+});
+
+describe("node settings", () => {
+  it("the Webhook is POST lendloop-notify, raw body, answered by Respond nodes", () => {
+    const hooks = workflows.flatMap((w) => ofType(w, "webhook"));
+    expect(hooks).toHaveLength(1);
+    const p = hooks[0].parameters;
+    expect([p.httpMethod, p.path, p.responseMode, (p.options as Json).rawBody]).toEqual(["POST", "lendloop-notify", "responseNode", true]);
+    expect(hooks[0].webhookId).toMatch(/^[0-9a-f-]{36}$/);
+  });
+  it("every HTTP Request is a signed raw POST to a Convex /n8n/ route that never follows redirects", () => {
+    for (const w of workflows)
+      for (const n of ofType(w, "httpRequest")) {
+        const p = n.parameters;
+        const where = `${w.id}/${n.name}`;
+        expect(String(p.url).startsWith(CONVEX), where).toBe(true);
+        expect([p.method, p.sendBody, p.contentType, p.rawContentType, p.body], where).toEqual(["POST", true, "raw", "application/json", "={{ $json.body }}"]);
+        expect(p.sendHeaders, where).toBe(true);
+        expect((p.headerParameters as { parameters: Json[] }).parameters, where).toEqual([{ name: SIG_HEADER, value: "=v1={{ $json.sig }}" }]);
+        expect((p.options as { redirect?: { redirect?: Json } }).redirect?.redirect?.followRedirects, where).toBe(false);
+      }
+  });
+  it("every Send Email is plain text from LendLoop, with no n8n attribution", () => {
+    for (const w of workflows)
+      for (const n of ofType(w, "emailSend")) {
+        const p = n.parameters;
+        expect([p.emailFormat, p.fromEmail, (p.options as Json).appendAttribution], `${w.id}/${n.name}`).toEqual([
+          "text",
+          "LendLoop <noreply@lendloop.test>",
+          false,
+        ]);
+        expect((n.credentials?.smtp as { name: string }).name).toBe("lendloop-smtp");
+      }
+  });
+  it("no workflow contains a Remove Duplicates node (Decision 2)", () => {
+    for (const w of workflows) expect(ofType(w, "removeDuplicates"), w.id).toHaveLength(0);
+  });
+  it("every Code node is JavaScript and requires nothing but crypto", () => {
+    for (const w of workflows)
+      for (const n of ofType(w, "code")) {
+        expect(n.parameters.language ?? "javaScript").toBe("javaScript");
+        const reqs = [...String(n.parameters.jsCode).matchAll(/require\(\s*['"]([^'"]+)['"]\s*\)/g)].map((m) => m[1]);
+        expect(reqs.every((r) => r === "crypto"), `${w.id}/${n.name}`).toBe(true);
+        expect(String(n.parameters.jsCode), `${w.id}/${n.name}`).not.toMatch(/\$env|process\.env|eval\(|new Function/);
+      }
+  });
+
+  describe("claims gate every email", () => {
+    // The only way into a user email is the true output of an IF on `send`, fed only by a claim call's success output.
+    const claimStep = async (w: Workflow, http: string) => {
+      const [crypto] = inbound(w, http);
+      const [builder] = inbound(w, crypto.from);
+      const [out] = await runNode(w, builder.from, fixtureRun(w));
+      return JSON.parse(String(out.json.body)).step;
+    };
+    for (const id of [NOTIFY, OVERDUE]) {
+      it(id, async () => {
+        const w = wf(id);
+        const gates = new Set<string>();
+        for (const n of ofType(w, "if")) {
+          if (!JSON.stringify(n.parameters).includes("$json.send")) continue;
+          const ins = inbound(w, n.name);
+          expect(ins, n.name).toHaveLength(1);
+          const http = node(w, ins[0].from);
+          expect(http.type, n.name).toBe("n8n-nodes-base.httpRequest");
+          expect(ins[0].output, `${n.name} is fed by the claim's success output`).toBe(0);
+          expect(String(http.parameters.url)).toMatch(/\/n8n\/(notifications|reminders)$/);
+          expect(await claimStep(w, http.name)).toBe("claim");
+          gates.add(`${n.name}#0`);
+        }
+        expect(gates.size).toBe(1);
+        const triggers = w.nodes.filter(isTrigger).map((n) => ({ from: n.name }));
+        const sends = userEmailNodes(w).map((n) => n.name);
+        expect(sends).toHaveLength(1);
+        for (const s of sends) {
+          expect(reach(w, triggers).has(s), `${s} reachable`).toBe(true);
+          expect(reach(w, triggers, gates).has(s), `${s} reachable without a granted claim`).toBe(false);
+        }
+      });
+    }
+  });
+});
+
+describe("retries and error handling", () => {
+  const cfg = (n: Node) => [n.retryOnFail ?? false, n.maxTries, n.waitBetweenTries, n.onError ?? "stopWorkflow"];
+  it("notify: claim 3 x 5000, email 3 x 5000, sent and failed 5 x 5000 that always continue", () => {
+    const w = wf(NOTIFY);
+    expect(cfg(node(w, "Claim"))).toEqual([true, 3, 5000, "continueErrorOutput"]);
+    expect(cfg(node(w, "Send Email"))).toEqual([true, 3, 5000, "continueErrorOutput"]);
+    expect(cfg(node(w, "Sent"))).toEqual([true, 5, 5000, "continueRegularOutput"]);
+    expect(cfg(node(w, "Failed"))).toEqual([true, 5, 5000, "continueRegularOutput"]);
+  });
+  it("overdue: the list call retries 3 x 5000; per-loan claim and email never retry (a retry re-runs every item)", () => {
+    const w = wf(OVERDUE);
+    expect(cfg(node(w, "List overdue"))).toEqual([true, 3, 5000, "stopWorkflow"]);
+    expect(cfg(node(w, "Claim"))).toEqual([false, undefined, undefined, "continueErrorOutput"]);
+    expect(cfg(node(w, "Send Email"))).toEqual([false, undefined, undefined, "continueErrorOutput"]);
+    expect(cfg(node(w, "Sent"))).toEqual([true, 5, 5000, "continueRegularOutput"]);
+    expect(cfg(node(w, "Failed"))).toEqual([true, 5, 5000, "continueRegularOutput"]);
+  });
+  it("errors: the report retries 3 x 5000 and falls back to the operator email", () => {
+    const w = wf(ERRORS);
+    expect(cfg(node(w, "Report"))).toEqual([true, 3, 5000, "continueErrorOutput"]);
+    expect(outputs(w, "Report")[1].map((e) => e.node)).toEqual(["Email operator"]);
+    expect(outputs(w, "HMAC report")[1].map((e) => e.node)).toEqual(["Email operator"]);
+    expect(node(w, "Email operator").parameters.toEmail).toBe("ops@lendloop.test");
+  });
+  it("overdue: a per-loan failure branch exists for both a compose error and a send error", () => {
+    const w = wf(OVERDUE);
+    expect(outputs(w, "Compose")[1].map((e) => e.node)).toEqual(["Sign failed"]);
+    expect(outputs(w, "Send Email")[0].map((e) => e.node)).toEqual(["Sign sent"]);
+    expect(outputs(w, "Send Email")[1].map((e) => e.node)).toEqual(["Sign failed"]);
+  });
+});
+
+describe("notify replies (R13)", () => {
+  const respond = (n: Node) => {
+    const o = n.parameters.options as { responseCode?: number };
+    return { code: o.responseCode ?? 200, body: JSON.parse(String(n.parameters.responseBody)) };
+  };
+  it("replies only 401, 409, 200 and 502, each with its generic JSON body", () => {
+    const w = wf(NOTIFY);
+    const all = ofType(w, "respondToWebhook").map((n) => {
+      expect(n.parameters.respondWith, n.name).toBe("json");
+      return [n.name, respond(n)] as const;
+    });
+    expect(Object.fromEntries(all)).toEqual({
+      "Respond 401": { code: 401, body: { error: "unauthorized" } },
+      "Respond 409 not claimable": { code: 409, body: { error: "not_claimable" } },
+      "Respond 409 claim failed": { code: 409, body: { error: "not_claimable" } },
+      "Respond 200": { code: 200, body: { sent: true } },
+      "Respond 502": { code: 502, body: { error: "send_failed" } },
+    });
+  });
+  it("wires each reply to its outcome", () => {
+    const w = wf(NOTIFY);
+    const ins = (n: string) => inbound(w, n).map((e) => `${e.from}#${e.output}`).sort();
+    expect(ins("Respond 401")).toEqual(["HMAC request#1", "Is valid#1", "Verify#1"]);
+    expect(ins("Respond 409 not claimable")).toEqual(["Is granted#1"]);
+    expect(ins("Respond 409 claim failed")).toEqual(["Claim#1", "HMAC claim#1", "Sign claim#1"]);
+    expect(ins("Respond 200")).toEqual(["Sent#0"]);
+    expect(ins("Respond 502")).toEqual(["Failed#0"]);
+    expect(ins("Sign failed")).toEqual(["Compose#1", "Send Email#1"]);
+    expect(ins("Sign sent")).toEqual(["Send Email#0"]);
+    // an unexpected claim failure still reaches the error workflow, after the 409 went out
+    expect(outputs(w, "Respond 409 claim failed")[0].map((e) => e.node)).toEqual(["Report claim failure"]);
+    expect(node(w, "Report claim failure").type).toBe("n8n-nodes-base.stopAndError");
+  });
+  it("after a granted claim every outcome replies 200 or 502, and nothing can stop the workflow first", () => {
+    const w = wf(NOTIFY);
+    const granted = reach(w, [{ from: "Is granted", output: 0 }]);
+    const replies = [...granted].filter((n) => node(w, n).type.endsWith("respondToWebhook")).sort();
+    expect(replies).toEqual(["Respond 200", "Respond 502"]);
+    for (const name of granted) {
+      const n = node(w, name);
+      if (n.type.endsWith("respondToWebhook")) continue;
+      expect(["continueRegularOutput", "continueErrorOutput"], `${name} onError`).toContain(n.onError);
+      const outs = outputs(w, name);
+      const want = n.onError === "continueErrorOutput" ? 2 : 1;
+      expect(outs.length, `${name} outputs`).toBe(want);
+      for (const o of outs) expect(o.length, `${name} output connected`).toBeGreaterThan(0);
+    }
+    // a 502 is only ever sent after a granted claim
+    const hook = [{ from: "Webhook" }];
+    expect(reach(w, hook, new Set(["Is granted#0"])).has("Respond 502")).toBe(false);
+    expect(reach(w, hook, new Set(["Is granted#0"])).has("Respond 200")).toBe(false);
+  });
+  it("every path from the Webhook ends at a reply: no node before a reply can stop the workflow", () => {
+    const w = wf(NOTIFY);
+    const afterReply = reach(
+      w,
+      ofType(w, "respondToWebhook").map((n) => ({ from: n.name })),
+    );
+    for (const name of reach(w, [{ from: "Webhook" }])) {
+      const n = node(w, name);
+      if (n.type.endsWith("respondToWebhook") || afterReply.has(name)) continue;
+      const outs = outputs(w, name);
+      if (n.type.endsWith(".if")) expect(outs.map((o) => o.length > 0), name).toEqual([true, true]);
+      else {
+        expect(["continueRegularOutput", "continueErrorOutput"], `${name} onError`).toContain(n.onError);
+        expect(outs.length, `${name} outputs`).toBe(n.onError === "continueErrorOutput" ? 2 : 1);
+        for (const o of outs) expect(o.length, `${name} output connected`).toBeGreaterThan(0);
+      }
+    }
+  });
+});
+
+describe("workflow settings", () => {
+  it("notify and overdue report to the error workflow; every workflow runs in UTC", () => {
+    expect(wf(NOTIFY).settings.errorWorkflow).toBe(ERRORS);
+    expect(wf(OVERDUE).settings.errorWorkflow).toBe(ERRORS);
+    expect(wf(ERRORS).settings.errorWorkflow).toBeUndefined();
+    for (const w of workflows) expect([w.settings.timezone, w.settings.executionOrder], w.id).toEqual(["UTC", "v1"]);
+  });
+  it("the Schedule Trigger is 1.4, daily at 08:00, misfirePolicy coalesce_owner", () => {
+    const [t] = ofType(wf(OVERDUE), "scheduleTrigger");
+    expect(t.typeVersion).toBe(1.4);
+    expect(t.parameters.misfirePolicy).toBe("coalesce_owner");
+    expect((t.parameters.rule as { interval: Json[] }).interval).toEqual([{ field: "days", daysInterval: 1, triggerAtHour: 8, triggerAtMinute: 0 }]);
+  });
+  it("the error reporter starts at an Error Trigger", () => {
+    expect(ofType(wf(ERRORS), "errorTrigger")).toHaveLength(1);
+  });
+});
+
+// ---- executable Code nodes ----
+
+describe("Verify (notify)", () => {
+  it("accepts every kind Convex sends, built and signed by convex/lib/signing", async () => {
+    for (const kind of KINDS) {
+      const body = buildBody("c2n-1", EVENT_ID, { ...PAYLOAD, kind }, NOW);
+      const r = await signed(body);
+      expect(r, kind).toEqual({ valid: true, eventId: EVENT_ID, ...PAYLOAD, kind });
+    }
+  });
+  it("accepts unicode names, a + address and every loan status", async () => {
+    for (const status of LOAN_STATUSES) {
+      const p = { ...PAYLOAD, status, recipientEmail: "zoë+x@exämple.test", counterpartyDisplayName: "Zoë 😀 Ü", toolName: "x".repeat(100) };
+      expect((await signed(buildBody("c2n-1", EVENT_ID, p, NOW))).valid, status).toBe(true);
+    }
+  });
+
+  describe("signature", () => {
+    for (const v of vectors) {
+      it(`golden vector ${v.name}: the signature stage accepts it (key ${JSON.stringify(v.key)})`, async () => {
+        const computed = await hmacHex(v.key, v.body);
+        expect(computed).toBe(v.signature); // the Crypto node's job, closed here with hmacHex
+        const r = await verify(v.body, `v1=${v.signature}`, { computed });
+        expect(r.valid).toBe(false); // the vectors are not full envelopes
+        expect(["bad_header", "no_hmac", "bad_signature", "too_large", "no_body", "error"]).not.toContain(r.reason);
+      });
+      it(`golden vector ${v.name}: a one-byte tamper is refused`, async () => {
+        const b = Buffer.from(v.body, "utf8");
+        b[b.length - 2] ^= 1;
+        const r = await verify(b, `v1=${v.signature}`, { computed: await hmacHex(v.key, new Uint8Array(b)) });
+        expect(r).toEqual({ valid: false, reason: "bad_signature" });
+      });
+    }
+    it("refuses a signature made with another key", async () => {
+      const body = c2nBody();
+      expect(await verify(body, `v1=${await hmacHex("other", body)}`)).toEqual({ valid: false, reason: "bad_signature" });
+    });
+    const good = async () => (await hmacHex(C2N_KEY, c2nBody())).toString();
+    const headers: [string, (s: string) => string | null][] = [
+      ["missing", () => null],
+      ["empty", () => ""],
+      ["63 hex", (s) => "v1=" + s.slice(1)],
+      ["65 hex", (s) => "v1=" + s + "0"],
+      ["uppercase", (s) => "v1=" + s.toUpperCase()],
+      ["v2 prefix", (s) => "v2=" + s],
+      ["no prefix", (s) => s],
+      ["leading space", (s) => " v1=" + s],
+      ["trailing newline", (s) => "v1=" + s + "\n"],
+      ["two signatures", (s) => `v1=${s},v1=${s}`],
+      ["non-hex", (s) => "v1=" + s.slice(0, 63) + "g"],
+    ];
+    for (const [name, h] of headers) {
+      it(`refuses header: ${name}`, async () => {
+        expect(await verify(c2nBody(), h(await good()))).toEqual({ valid: false, reason: "bad_header" });
+      });
+    }
+    it("refuses when the HMAC node produced nothing (e.g. no body)", async () => {
+      const body = c2nBody();
+      expect(await verify(body, `v1=${await hmacHex(C2N_KEY, body)}`, { computed: null })).toEqual({ valid: false, reason: "no_hmac" });
+      expect((await verify("", "v1=" + "0".repeat(64))).valid).toBe(false);
+    });
+    it("checks the format before comparing: the comparison is timingSafeEqual on equal-length buffers", () => {
+      const code = String(node(wf(NOTIFY), "Verify").parameters.jsCode);
+      expect(code).toContain("crypto.timingSafeEqual(");
+      expect(code.indexOf("/^v1=[0-9a-f]{64}$/")).toBeGreaterThan(-1);
+      expect(code.indexOf("/^v1=[0-9a-f]{64}$/")).toBeLessThan(code.indexOf("crypto.timingSafeEqual("));
+      expect(code).not.toMatch(/computed\s*===|===\s*computed/);
+    });
+  });
+
+  describe("envelope and payload: Verify agrees with parseSigned", () => {
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const cases: [string, string][] = [
+      ["valid", c2nBody()],
+      ["issuedAt -300000", c2nBody({}, { issuedAt: iso(NOW - WINDOW_MS) })],
+      ["issuedAt +300000", c2nBody({}, { issuedAt: iso(NOW + WINDOW_MS) })],
+      ["issuedAt -300001", c2nBody({}, { issuedAt: iso(NOW - WINDOW_MS - 1) })],
+      ["issuedAt +300001", c2nBody({}, { issuedAt: iso(NOW + WINDOW_MS + 1) })],
+      ["issuedAt no millis", c2nBody({}, { issuedAt: "2026-06-01T12:00:00Z" })],
+      ["issuedAt rollover", c2nBody({}, { issuedAt: "2026-02-30T12:00:00.000Z" })],
+      ["v 2", c2nBody({}, { v: 2 })],
+      ["v '1'", c2nBody({}, { v: "1" })],
+      ["keyId n2c-1", c2nBody({}, { keyId: "n2c-1" })],
+      ["keyId c2n-2", c2nBody({}, { keyId: "c2n-2" })],
+      ["nonce 31 hex", c2nBody({}, { nonce: "a".repeat(31) })],
+      ["nonce uppercase", c2nBody({}, { nonce: "A".repeat(32) })],
+      ["nonce non-hex", c2nBody({}, { nonce: "g".repeat(32) })],
+      ["nonce number", c2nBody({}, { nonce: 1 })],
+      ["eventId empty", c2nBody({}, { eventId: "" })],
+      ["eventId 200", c2nBody({}, { eventId: "e".repeat(200) })],
+      ["eventId 201", c2nBody({}, { eventId: "e".repeat(201) })],
+      ["eventId bidi", c2nBody({}, { eventId: "e\u202Ee" })],
+      ["unknown kind", c2nBody({ kind: "request_teleported" })],
+      ["kind case", c2nBody({ kind: "REQUEST_CREATED" })],
+      ["unknown field", c2nBody({ extra: 1 })],
+      ["__proto__ field", c2nBody().replace(/}$/, ',"__proto__":{"x":1}}')],
+      ["missing toolName", JSON.stringify({ ...JSON.parse(c2nBody()), toolName: undefined })],
+      ["attempt 1.5", c2nBody({ attempt: 1.5 })],
+      ["attempt '1'", c2nBody({ attempt: "1" })],
+      ["attempt 0", c2nBody({ attempt: 0 })],
+      ["attempt 6", c2nBody({ attempt: 6 })],
+      ["attempt 7", c2nBody({ attempt: 7 })],
+      ["startDate rollover", c2nBody({ startDate: "2026-02-30" })],
+      ["endDate datetime", c2nBody({ endDate: "2026-06-05T00:00:00Z" })],
+      ["status unknown", c2nBody({ status: "lost" })],
+      ["toolName empty", c2nBody({ toolName: "" })],
+      ["toolName 101", c2nBody({ toolName: "x".repeat(101) })],
+      ["toolName CR", c2nBody({ toolName: "a\rb" })],
+      ["toolName LF (text() allows it; Compose strips it)", c2nBody({ toolName: "a\nb" })],
+      ["display name bidi", c2nBody({ counterpartyDisplayName: "a\u202Eb" })],
+      ["display name zero width", c2nBody({ recipientDisplayName: "a\u200Bb" })],
+      ["display name lone surrogate", c2nBody({ recipientDisplayName: "a\uD800" })],
+      ["display name number", c2nBody({ recipientDisplayName: 7 })],
+      ["email two addresses", c2nBody({ recipientEmail: "a@x.test,b@y.test" })],
+      ["email comma, one @", c2nBody({ recipientEmail: "eve,a@x.test" })],
+      ["email semicolon", c2nBody({ recipientEmail: "a@x.test;b" })],
+      ["email with name", c2nBody({ recipientEmail: "Eve <e@x.test>" })],
+      ["email space", c2nBody({ recipientEmail: "a b@x.test" })],
+      ["email CRLF", c2nBody({ recipientEmail: "a@x.test\r\nBcc: e@y.test" })],
+      ["email no @", c2nBody({ recipientEmail: "ax.test" })],
+      ["email two @", c2nBody({ recipientEmail: "a@b@x.test" })],
+      ["email 255", c2nBody({ recipientEmail: `${"a".repeat(245)}@x.test.zz` })],
+      ["email 254", c2nBody({ recipientEmail: `${"a".repeat(244)}@x.test.zz` })],
+      ["array body", "[]"],
+      ["null body", "null"],
+      ["not json", "{"],
+    ];
+    for (const [name, body] of cases) {
+      it(name, async () => {
+        const want = parseSigned(body, { now: NOW, keyId: "c2n-1", fields: C2N_FIELDS });
+        const got = await signed(body);
+        expect(got.valid, String(got.reason)).toBe(want.ok);
+        if (want.ok) expect(got).toEqual({ valid: true, eventId: want.env.eventId, ...want.payload });
+        else expect(got).toEqual({ valid: false, reason: want.reason.split(":")[0] }); // same check, same order
+      });
+    }
+  });
+
+  it("refuses a body over 16384 bytes even when signed", async () => {
+    const body = c2nBody({ toolName: "x" }).replace(/}$/, `,"pad":"${"a".repeat(16384)}"}`);
+    expect(await signed(body)).toEqual({ valid: false, reason: "too_large" });
+  });
+  it("refuses a raw body held by reference (binary data mode changed): fails closed", async () => {
+    const body = c2nBody();
+    const computed = await hmacHex(C2N_KEY, body);
+    const headers = { "x-lendloop-signature": `v1=${computed}` };
+    const hook: Item = { json: { headers }, binary: { data: { data: "filesystem-v2", id: "filesystem-v2:abc", mimeType: "application/json" } } };
+    const [out] = await runNode(wf(NOTIFY), "Verify", { input: [{ json: { headers, computed } }], nodes: { Webhook: [hook] } });
+    expect(out.json.valid).toBe(false);
+  });
+  it("never throws: a missing Webhook binary is a refusal", async () => {
+    const headers = { "x-lendloop-signature": "v1=" + "a".repeat(64) };
+    const [out] = await runNode(wf(NOTIFY), "Verify", { input: [{ json: { headers, computed: "a".repeat(64) } }], nodes: { Webhook: [{ json: { headers } }] } });
+    expect(out.json).toEqual({ valid: false, reason: "no_body" });
+  });
+});
+
+// Fixture data every builder and composer reads.
+const LOAN = { loanId: "k57loanaaaa", borrowerEmail: "bo+r@example.test", borrowerDisplayName: "Bo Borrower", toolName: "Ladder", endDate: "2026-05-30" };
+const SPLIT_ITEM = { forDate: "2026-06-01", loan: LOAN }; // Split Out with destinationFieldName "loan" and forDate kept
+const ERROR_DATA = {
+  execution: {
+    id: "731",
+    url: "http://n8n:5678/workflow/x/executions/731",
+    error: { name: "NodeApiError", message: "550 mailbox unavailable for alice@example.test", stack: "Error: at alice@example.test" },
+    lastNodeExecuted: "Send Email",
+    mode: "webhook",
+  },
+  workflow: { id: NOTIFY, name: "LendLoop - request notification" },
+};
+function fixtureRun(w: Workflow): Run {
+  const verified = { valid: true, eventId: EVENT_ID, ...PAYLOAD, attempt: 3 };
+  return {
+    input: w.id === ERRORS ? [{ json: ERROR_DATA }] : w.id === OVERDUE ? [{ json: SPLIT_ITEM }] : [{ json: { send: true } }],
+    nodes: { Verify: [{ json: verified }], "Split loans": [{ json: SPLIT_ITEM }] },
+    executionId: "731",
+  };
+}
+
+describe("signed bodies n8n sends (n2c-1)", () => {
+  // Every builder: Code → Crypto (same body, `sig`) → HTTP to its route. The payload must pass that route's rules.
+  const builders = workflows.flatMap((w) =>
+    ofType(w, "httpRequest").map((http) => {
+      const [crypto] = inbound(w, http.name);
+      const [builder] = inbound(w, crypto?.from ?? "");
+      return { w, http, crypto: node(w, crypto.from), builder: node(w, builder.from) };
+    }),
+  );
+  it("covers every HTTP Request (8 signed calls)", () => {
+    expect(builders.map((b) => `${b.w.id}/${b.builder.name}`).sort()).toEqual([
+      `${ERRORS}/Sign report`,
+      `${NOTIFY}/Sign claim`,
+      `${NOTIFY}/Sign failed`,
+      `${NOTIFY}/Sign sent`,
+      `${OVERDUE}/Sign claim`,
+      `${OVERDUE}/Sign failed`,
+      `${OVERDUE}/Sign list`,
+      `${OVERDUE}/Sign sent`,
+    ]);
+  });
+  const expected: Record<string, Json> = {
+    [`${NOTIFY}/Sign claim`]: { eventId: EVENT_ID, step: "claim", attempt: 3 },
+    [`${NOTIFY}/Sign sent`]: { eventId: EVENT_ID, step: "sent", attempt: 3 },
+    [`${NOTIFY}/Sign failed`]: { eventId: EVENT_ID, step: "failed", attempt: 3 },
+    [`${OVERDUE}/Sign list`]: { eventId: "overdue-731" },
+    [`${OVERDUE}/Sign claim`]: { eventId: "k57loanaaaa:reminder:2026-06-01", loanId: "k57loanaaaa", forDate: "2026-06-01", step: "claim", executionId: "731" },
+    [`${OVERDUE}/Sign sent`]: { eventId: "k57loanaaaa:reminder:2026-06-01", loanId: "k57loanaaaa", forDate: "2026-06-01", step: "sent", executionId: "731" },
+    [`${OVERDUE}/Sign failed`]: { eventId: "k57loanaaaa:reminder:2026-06-01", loanId: "k57loanaaaa", forDate: "2026-06-01", step: "failed", executionId: "731" },
+    [`${ERRORS}/Sign report`]: { eventId: "err-731", workflow: "LendLoop - request notification", executionId: "731", node: "Send Email", errorClass: "NodeApiError" },
+  };
+  for (const { w, http, crypto, builder } of builders) {
+    const id = `${w.id}/${builder.name}`;
+    it(`${id}: envelope first, n2c-1, fresh 128-bit nonce, and a payload ${http.parameters.url} accepts`, async () => {
+      const route = String(http.parameters.url).slice(CONVEX.length);
+      expect(Object.keys(ROUTES)).toContain(route);
+      expect(crypto.parameters).toMatchObject({ action: "hmac", type: "SHA256", value: "={{ $json.body }}", dataPropertyName: "sig", encoding: "hex" });
+      const [a] = await runNode(w, builder.name, fixtureRun(w));
+      const [b] = await runNode(w, builder.name, fixtureRun(w));
+      const body = String(a.json.body);
+      const o = JSON.parse(body);
+      expect(Object.keys(o).slice(0, 5)).toEqual(["v", "keyId", "issuedAt", "nonce", "eventId"]);
+      expect([o.v, o.keyId, o.issuedAt]).toEqual([1, "n2c-1", new Date(NOW).toISOString()]);
+      expect(o.nonce).toMatch(/^[0-9a-f]{32}$/);
+      expect(JSON.parse(String(b.json.body)).nonce).not.toBe(o.nonce);
+      const r = parseSigned(body, { now: NOW, keyId: "n2c-1", fields: ROUTES[route] });
+      expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+      if (r.ok) expect({ eventId: r.env.eventId, ...r.payload }).toEqual(expected[id]);
+      // the Crypto node's HMAC, closed with hmacHex: what Convex verifies
+      const sig = await hmacHex(N2C_KEY, body);
+      expect(await verifySignature(N2C_KEY, new TextEncoder().encode(body), `v1=${sig}`)).toBe(true);
+    });
+  }
+});
+
+describe("Sign report (errors)", () => {
+  const report = async (data: Json) => {
+    const [out] = await runNode(wf(ERRORS), "Sign report", { input: [{ json: data }] });
+    const r = parseSigned(String(out.json.body), { now: NOW, keyId: "n2c-1", fields: ROUTES["automation-errors"] });
+    expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+    return { out, r: r as Extract<typeof r, { ok: true }> };
+  };
+  it("never sends the error message or stack (they may hold PII)", async () => {
+    const { out } = await report(ERROR_DATA);
+    const all = JSON.stringify(out.json);
+    expect(all).not.toContain("alice");
+    expect(all).not.toContain("550");
+    expect(Object.keys(out.json.report as Json).sort()).toEqual(["errorClass", "executionId", "node", "workflow"]);
+  });
+  it("a trigger failure (no execution) reports unknown fields instead of failing", async () => {
+    const { r } = await report({ trigger: { error: { name: "NodeOperationError", message: "x" }, mode: "trigger" }, workflow: { id: OVERDUE, name: "LendLoop - daily overdue reminders" } });
+    expect(r.payload).toEqual({ workflow: "LendLoop - daily overdue reminders", executionId: "unknown", node: "unknown", errorClass: "NodeOperationError" });
+    expect(r.env.eventId).toBe("err-unknown");
+  });
+  it("empty input reports unknown for every field", async () => {
+    const { r } = await report({});
+    expect(r.payload).toEqual({ workflow: "unknown", executionId: "unknown", node: "unknown", errorClass: "unknown" });
+  });
+  it("strips control and format characters and caps each field at 100 code points", async () => {
+    const { r } = await report({
+      execution: { id: "7\r\n31", error: { name: "Bad\u202EError\u0000" }, lastNodeExecuted: "😀".repeat(150) },
+      workflow: { name: "\u200B" + "w".repeat(300) },
+    });
+    expect(r.payload.executionId).toBe("731");
+    expect(r.payload.errorClass).toBe("BadError");
+    expect([...String(r.payload.node)].length).toBe(100);
+    expect(r.payload.workflow).toBe("w".repeat(100));
+  });
+  it("non-string values become unknown", async () => {
+    const { r } = await report({ execution: { id: 731, error: { name: { x: 1 } }, lastNodeExecuted: null }, workflow: { name: ["a"] } });
+    expect(r.payload).toEqual({ workflow: "unknown", executionId: "731", node: "unknown", errorClass: "unknown" });
+  });
+  it("the operator email carries only the four fields", () => {
+    const p = node(wf(ERRORS), "Email operator").parameters;
+    for (const f of [p.subject, p.text]) expect(String(f)).not.toMatch(/\$json\.execution|message|stack|\$\('Error Trigger'\)/);
+    for (const f of ["workflow", "executionId", "node", "errorClass"]) expect(String(p.text)).toContain(`report.${f}`);
+  });
+});
+
+describe("Compose (notify)", () => {
+  const compose = async (over: Json = {}) => {
+    const verified = { valid: true, eventId: EVENT_ID, ...PAYLOAD, ...over };
+    const [out] = await runNode(wf(NOTIFY), "Compose", { input: [{ json: { send: true } }], nodes: { Verify: [{ json: verified }] } });
+    return out.json as { to: string; subject: string; text: string };
+  };
+  it("has a plain-text template for each of the 9 kinds", async () => {
+    expect(KINDS).toHaveLength(9);
+    const subjects = new Set<string>();
+    for (const kind of KINDS) {
+      const m = await compose({ kind });
+      expect(m.to).toBe(PAYLOAD.recipientEmail);
+      expect(m.subject, kind).toContain(PAYLOAD.toolName);
+      expect(m.text, kind).toContain(PAYLOAD.toolName);
+      expect(m.text, kind).toContain(PAYLOAD.recipientDisplayName);
+      expect(m.text, kind).toContain(PAYLOAD.counterpartyDisplayName);
+      expect(m.text, kind).not.toContain("@"); // no email address in the body, the recipient's own included
+      expect(m.text, kind).not.toMatch(/<[a-z]/i); // plain text, no markup
+      subjects.add(m.subject);
+    }
+    expect(subjects.size).toBeGreaterThanOrEqual(8); // request_declined and request_auto_declined may share one
+  });
+  it("subjects hold no user text beyond the tool name", async () => {
+    for (const kind of KINDS) {
+      const m = await compose({ kind, recipientDisplayName: "RDN", counterpartyDisplayName: "CDN", startDate: "2031-01-02", endDate: "2031-01-03" });
+      for (const x of ["RDN", "CDN", "2031", PAYLOAD.recipientEmail]) expect(m.subject, kind).not.toContain(x);
+    }
+  });
+  it("strips CR and LF from every interpolated value", async () => {
+    for (const kind of KINDS) {
+      const m = await compose({ kind, toolName: "Drill\r\nBcc: evil@x.test", recipientDisplayName: "A\nB", counterpartyDisplayName: "C\rD" });
+      expect(m.subject, kind).not.toMatch(/[\r\n]/);
+      expect(m.to).not.toMatch(/[\r\n]/);
+      expect(m.text, kind).not.toMatch(/\r/);
+      expect(m.text.split("\n").some((l) => l.startsWith("Bcc:")), kind).toBe(false);
+      expect(m.text, kind).toContain("Drill Bcc: evil@x.test"); // user text stays, on one line
+    }
+  });
+  it("throws on an unknown kind (wired to the failed branch)", async () => {
+    await expect(compose({ kind: "nope" })).rejects.toThrow();
+  });
+});
+
+describe("Compose (overdue reminder)", () => {
+  const compose = async (over: Json = {}) => {
+    const item = { json: { ...SPLIT_ITEM, loan: { ...LOAN, ...over } } };
+    const [out] = await runNode(wf(OVERDUE), "Compose", { input: [{ json: { send: true } }], nodes: { "Split loans": [item] } });
+    return out.json as { to: string; subject: string; text: string };
+  };
+  it("emails the borrower only the loan's own fields", async () => {
+    const m = await compose();
+    expect(m.to).toBe(LOAN.borrowerEmail);
+    expect(m.subject).toContain("Ladder");
+    expect(m.subject).not.toContain("Bo Borrower");
+    for (const x of ["Ladder", "Bo Borrower", "2026-05-30"]) expect(m.text).toContain(x);
+    expect(m.text).not.toContain("@");
+    expect(m.text).not.toContain(LOAN.loanId);
+  });
+  it("strips CR and LF from every interpolated value", async () => {
+    const m = await compose({ toolName: "L\r\nBcc: e@x.test", borrowerDisplayName: "B\nC" });
+    expect(m.subject).not.toMatch(/[\r\n]/);
+    expect(m.text.split("\n").some((l) => l.startsWith("Bcc:"))).toBe(false);
+  });
+  for (const bad of ["a@x.test,b@y.test", "eve,a@x.test", "Eve <e@x.test>", "a b@x.test", "a@x.test\r\nBcc: e@y.test", "nobody", 7]) {
+    it(`throws on a recipient that is not one address: ${JSON.stringify(bad)}`, async () => {
+      await expect(compose({ borrowerEmail: bad })).rejects.toThrow();
+    });
+  }
+});
+
+describe("Split loans (overdue)", () => {
+  it("splits the list's loans and keeps forDate on each item", () => {
+    const p = node(wf(OVERDUE), "Split loans").parameters;
+    expect(p).toMatchObject({ fieldToSplitOut: "loans", include: "selectedOtherFields", fieldsToInclude: "forDate", options: { destinationFieldName: "loan" } });
+    expect(outputs(wf(OVERDUE), "List overdue")[0].map((e) => e.node)).toEqual(["Split loans"]);
+  });
+});
