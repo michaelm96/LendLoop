@@ -190,7 +190,7 @@ export type Reminder = { loanId: string; forDate: string; status: string; execut
 export type AutomationEvent = { kind: string; detail: string; at: number };
 
 // ---- n8n ----
-// Read-only by construction: the session refuses any write.
+// Read-only by default: the session starts every transaction read-only (a statement could still lift it; none here does).
 const n8nSql = (sql: string) =>
   compose("exec", "-T", "-e", "PGOPTIONS=-c default_transaction_read_only=on", "n8n-postgres", "psql", "-U", "n8n", "-d", "n8n", "-tAc", sql).trim();
 const rows = (sql: string) =>
@@ -209,11 +209,12 @@ export const executionsAfter = (id: number): Execution[] =>
 // The runs above `id` that n8n did not keep but has not hard-deleted yet: soft-deleted, their data still in Postgres.
 export const softDeletedAfter = (id: number): number[] =>
   rows(`select id from execution_entity where id > ${Math.trunc(id)} and "deletedAt" is not null order by id`).map(([i]) => Number(i));
-// Every stored run whose data holds `text` (R16, 14.2.7). It reads execution_data itself, whose rows go only with their
-// execution (ON DELETE CASCADE), so a soft-deleted run still counts: its data is in Postgres until the hard delete.
+// Every stored run whose data holds `text` (R16, 14.2.7), read from execution_data itself: a soft-deleted run still
+// counts (its data is in Postgres until the hard delete), and so does a data row whose execution row is gone, should the
+// ON DELETE CASCADE ever not hold (left join). `kept` = an execution row exists and isn't soft-deleted.
 export function executionsHolding(text: string): { id: number; kept: boolean }[] {
   if (!/^[\w.+@-]+$/.test(text)) throw new Error("executionsHolding: the text goes into SQL, so only [A-Za-z0-9_.+@-]");
-  return rows(`select d."executionId", e."deletedAt" is null from execution_data d join execution_entity e on e.id = d."executionId" where strpos(d.data, '${text}') > 0 order by 1`).map(
+  return rows(`select d."executionId", e.id is not null and e."deletedAt" is null from execution_data d left join execution_entity e on e.id = d."executionId" where strpos(d.data, '${text}') > 0 order by 1`).map(
     ([id, kept]) => ({ id: Number(id), kept: kept === "t" }),
   );
 }
@@ -230,7 +231,7 @@ export type OverdueLoan = { loanId: string; borrowerEmail: string; borrowerDispl
 export type OverdueRun = {
   exitCode: number;
   execution?: Execution; // this run's row, if n8n kept it: a failed run only (R16)
-  errorRuns: Execution[]; // error-workflow executions started during it
+  errorRuns: Execution[]; // kept (failed or cut-off) error-workflow runs started during it: a successful one isn't kept
   // From the run's own JSON on stdout (a successful run only):
   status?: string;
   executionId?: string; // its id, from Sign list's signed body (eventId `overdue-<id>`)

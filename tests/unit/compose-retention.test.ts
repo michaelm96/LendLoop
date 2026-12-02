@@ -31,4 +31,13 @@ describe("retention outside Convex (R16, R19)", () => {
     expect(values(COMPOSE, key)).toEqual([value]);
     expect(values(block(service), key)).toEqual([value]);
   });
+
+  // Each must stay at n8n's default, set nowhere in the file:
+  // - EXECUTIONS_TIMEOUT (default -1) is the fallback for every workflow without its own executionTimeout
+  //   (workflow-runner.js:419), so it would bring back R70's unconfirmed sends; EXECUTIONS_TIMEOUT_MAX only caps it.
+  // - N8N_EXECUTION_DATA_STORAGE_MODE defaults to "database" (n8n-core storage.config.js:30, read at :81): run data in
+  //   execution_data, where the integration erasure checks look. "filesystem", "s3" or "azure" would hide it from them.
+  it.each(["EXECUTIONS_TIMEOUT", "EXECUTIONS_TIMEOUT_MAX", "N8N_EXECUTION_DATA_STORAGE_MODE"])("%s is not set", (key) => {
+    expect(values(COMPOSE, key)).toEqual([]);
+  });
 });

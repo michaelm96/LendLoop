@@ -357,7 +357,7 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
     expect(executionsHolding(lender.email).filter((e) => e.kept)).toEqual([]);
     const unkept = softDeletedAfter(before);
     await until("n8n to hard-delete this test's unkept runs", 180_000, () => (softDeletedAfter(before).some((id) => unkept.includes(id)) ? undefined : true), 10_000);
-    expect(executionsHolding(lender.email)).toEqual([]);
+    expect(executionsHolding(lender.email)).toEqual([]); // no data row at all, even one whose execution row is gone (left join)
   });
 });
 
