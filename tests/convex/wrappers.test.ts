@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { anyApi } from "convex/server";
 import { ConvexError } from "convex/values";
-import { api } from "../../convex/_generated/api";
+import { api, internal } from "../../convex/_generated/api";
 import { todayUtc } from "../../convex/lib/dates";
 import { encodeLogValue, log } from "../../convex/lib/log";
 import { n8nRoute } from "../../convex/lib/functions";
@@ -988,6 +988,10 @@ describe("n8nRoute", () => {
     n8nRoute({ action: "t", mutation: serviceRef, fields: { mode, note }, optional: ["mode"] });
     // @ts-expect-error optional names a key the payload doesn't have
     n8nRoute({ action: "t", mutation: serviceRef, fields: { mode, note }, optional: ["extra"] });
+    // An empty payload takes exactly {}: `{}` as a type would let any extra field through (excess checks skip it).
+    expect(n8nRoute({ action: "t", mutation: internal.n8n.overdue, fields: {} })).toBeTypeOf("function");
+    // @ts-expect-error a field check for a route whose mutation takes an empty payload
+    n8nRoute({ action: "t", mutation: internal.n8n.overdue, fields: { extra: mode } });
   });
 
   it("a body of exactly MAX_BODY_BYTES is accepted", async () => {

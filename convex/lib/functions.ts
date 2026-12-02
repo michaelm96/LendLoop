@@ -422,10 +422,11 @@ const respond = (status: number, body: unknown) =>
 // reason, never a body, payload, key, signature or nonce (ASVS 16.3.2, 16.3.3).
 // P comes from `mutation` alone (NoInfer), so the compiler holds `fields` to exactly the mutation's payload keys and
 // `optional` to its optional ones: whatever the allow-list passes, the args validator accepts (a 400, never a 500).
+// An empty payload takes Record<string, never>: the mapped type would be `{}`, which skips excess-property checks.
 export function n8nRoute<P, O>(def: {
   action: string;
   mutation: FunctionReference<"mutation", "internal", ServiceArgs<P>, ServiceResult<O>>;
-  fields: NoInfer<{ [K in keyof P & string]-?: FieldCheck }>;
+  fields: NoInfer<[keyof P] extends [never] ? Record<string, never> : { [K in keyof P & string]-?: FieldCheck }>;
   optional?: NoInfer<OptionalKey<P>[]>;
 }): PublicHttpAction {
   const h = httpAction(async (ctx, request) => {

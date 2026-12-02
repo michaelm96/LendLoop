@@ -72,25 +72,30 @@ export const overdue = serviceMutation({
 });
 
 // POST /n8n/reminders. Claim before sending, then sent or failed, all on the (loanId, forDate) row. forDate may be
-// yesterday: a run that started before UTC midnight writes back after it.
+// yesterday: a run that started before UTC midnight writes back after it. Only a claim checks the loan's state (R14):
+// once n8n holds a claim the email may have gone out, so sent and failed are recorded even if the loan closed since.
 export const reminderStep = serviceMutation({
   action: ({ step }) => `n8n.reminder_${step}`,
   args: { loanId: v.string(), forDate: v.string(), step: vStep, executionId: v.string() },
-  check: async ({ db, now, today }, { loanId, forDate, step }) => {
+  check: async ({ db, now, today }, { loanId, forDate, step, executionId }) => {
     const id = db.normalizeId("loans", loanId);
     if (id === null) throw new AppError("INVALID_INPUT", "loan_id_invalid");
     if (forDate !== today && forDate !== addDays(today, -1)) throw new AppError("INVALID_INPUT", "for_date_not_today_or_yesterday");
     const loan = await db.get(id);
     if (loan === null) throw new AppError("NOT_FOUND", "loan_missing");
-    const late = daysBetween(loan.endDate, forDate);
-    if (loan.status !== "approved" || late < 1 || late > OVERDUE_DAYS) throw new AppError("CONFLICT", "loan_not_overdue_1_to_7_days");
+    if (step === "claim") {
+      const late = daysBetween(loan.endDate, forDate);
+      if (loan.status !== "approved" || late < 1 || late > OVERDUE_DAYS) throw new AppError("CONFLICT", "loan_not_overdue_1_to_7_days");
+    }
     const row = await db.query("reminders").withIndex("by_loan_date", (q) => q.eq("loanId", id).eq("forDate", forDate)).first();
     const apply =
       step === "claim"
         ? row === null || row.status === "failed" || (row.status === "sending" && now - row.recordedAt >= REMINDER_LEASE_MS)
         : step === "sent"
           ? row?.status !== "sent" // no row too: the claim reply was lost, but the email went out
-          : row?.status === "sending";
+          : // only the execution holding the claim: a late failed from one whose claim expired and was re-claimed would
+            // free the live claim, and the loan would be listed and sent again
+            row?.status === "sending" && row.executionId === executionId;
     const reason = `${step === "claim" ? "granted" : "applied"}=${apply}`;
     return { loanId: id, row, apply, audit: { targetType: "reminders", targetId: `${id}:${forDate}`, reason } };
   },

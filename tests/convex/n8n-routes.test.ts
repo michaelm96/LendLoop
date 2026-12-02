@@ -2,12 +2,12 @@
 // The clock is frozen. Before every call whose `now` matters, `at()` moves it to a fresh instant ahead of every commit
 // so far: convex-test then runs the transaction at exactly that instant (otherwise it creeps ~1 ms per commit).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { internal } from "../../convex/_generated/api";
+import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
 import { BACKOFF_MS, MAX_ATTEMPTS, SEND_LEASE_MS } from "../../convex/lib/outbox";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, WINDOW_MS, buildBody, hmacHex } from "../../convex/lib/signing";
-import { IDENTITIES, auditRows, makeT, seedUsers, type T, type Users } from "./setup";
+import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Users } from "./setup";
 
 const T0 = Date.UTC(2026, 11, 10, 12); // seeding happens here: today = 2026-12-10
 const T1 = T0 + 60_000; // the call under test, well ahead of every seed commit
@@ -907,14 +907,74 @@ describe("reminderStep", () => {
     if (status === 400) expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ code: "CONFLICT" })]);
   });
 
-  it.each(["requested", "declined", "cancelled", "returned", "notReturned"] as const)("a %s loan → 400 CONFLICT, nothing written", async (status) => {
+  it.each(["requested", "declined", "cancelled", "returned", "notReturned"] as const)("a claim on a %s loan → 400 CONFLICT, nothing written", async (status) => {
     const w = await world();
     const loanId = await insertLoan(w, day(-3), { status });
     at(T1);
-    expect((await remind(w.t, loanId, "sent")).status).toBe(400);
+    expect((await remind(w.t, loanId, "claim")).status).toBe(400);
     expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ code: "CONFLICT" })]);
     expect(await all(w.t, "reminders")).toEqual([]);
     expect(await all(w.t, "automationEvents")).toEqual([]);
+  });
+
+  // R14: the loan-state check gates the claim only. Once n8n holds a claim the email may have gone out, so its outcome
+  // is recorded even if the loan closed in between.
+  it.each([
+    ["sent", "reminder_sent"],
+    ["failed", "reminder_failed"],
+  ] as const)("a loan closed after the claim: %s is still recorded", async (step, kind) => {
+    const { w, loanId } = await fixture();
+    at(T1);
+    expect((await remind(w.t, loanId, "claim")).body).toEqual({ send: true });
+    expect(await as(w.t, "owner").mutation(api.loans.markReturned, { loanId })).toMatchObject({ ok: true });
+    at(T1 + 5_000);
+    expect(await remind(w.t, loanId, step)).toEqual({ status: 200, body: {} });
+    expect(await remindersOf(w.t, loanId)).toEqual([expect.objectContaining({ status: step, recordedAt: T1 + 5_000 })]);
+    expect(await reminderEvents(w.t)).toEqual([expect.objectContaining({ loanId, kind })]);
+    // ...but a new claim on the closed loan is refused
+    at(T1 + 6_000);
+    expect((await remind(w.t, loanId, "claim", { forDate: day(-1) })).status).toBe(400);
+    expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ fn: "n8n.reminder_claim", code: "CONFLICT" })]);
+  });
+
+  it("sent for a loan past its 7-day window is still recorded; a claim for it is not granted", async () => {
+    const { w, loanId } = await fixture(day(-9));
+    at(T1);
+    expect((await remind(w.t, loanId, "claim")).status).toBe(400);
+    expect((await remind(w.t, loanId, "sent")).status).toBe(200);
+    expect(await reminderEvents(w.t)).toEqual([expect.objectContaining({ kind: "reminder_sent" })]);
+  });
+
+  it("a late failed from an execution whose claim expired can't free the live re-claim (no double send)", async () => {
+    const { w, loanId } = await fixture();
+    at(T1);
+    expect((await remind(w.t, loanId, "claim", { executionId: "exec-A" })).body).toEqual({ send: true });
+    at(T1 + 600_000); // exec A is slow: its claim expires and exec B re-claims (Decision 2)
+    expect((await remind(w.t, loanId, "claim", { executionId: "exec-B" })).body).toEqual({ send: true });
+    const live = await remindersOf(w.t, loanId);
+    expect(live).toEqual([expect.objectContaining({ status: "sending", executionId: "exec-B", recordedAt: T1 + 600_000 })]);
+    at(T1 + 601_000);
+    expect(await remind(w.t, loanId, "failed", { executionId: "exec-A" })).toEqual({ status: 200, body: {} });
+    expect(await remindersOf(w.t, loanId)).toEqual(live);
+    expect(await reminderEvents(w.t)).toEqual([]);
+    expect((await auditRows(w.t)).find((r) => r.action === "n8n.reminder_failed")?.reason).toBe("applied=false");
+    // B's claim still hides the loan, so no later run that day can claim it and send a second email.
+    at(T1 + 602_000);
+    expect((await call(w.t, OVERDUE, "o-1", {})).body.loans).toEqual([]);
+    expect((await remind(w.t, loanId, "claim", { executionId: "exec-C" })).body).toEqual({ send: false });
+    // B's own failed applies.
+    at(T1 + 603_000);
+    expect(await remind(w.t, loanId, "failed", { executionId: "exec-B" })).toEqual({ status: 200, body: {} });
+    expect(await remindersOf(w.t, loanId)).toEqual([expect.objectContaining({ status: "failed", executionId: "exec-B" })]);
+    expect(await reminderEvents(w.t)).toEqual([expect.objectContaining({ kind: "reminder_failed" })]);
+  });
+
+  it.each(["claim", "sent", "failed"])("an unknown loan → 400 NOT_FOUND for %s", async (step) => {
+    const { w, loanId } = await fixture();
+    await w.t.run((ctx) => ctx.db.delete(loanId));
+    at(T1);
+    expect((await remind(w.t, loanId, step)).status).toBe(400);
+    expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ fn: `n8n.reminder_${step}`, code: "NOT_FOUND" })]);
   });
 
   it("an unknown loan → 400 NOT_FOUND; a malformed loanId → 400; another table's id → 400 INVALID_INPUT", async () => {
