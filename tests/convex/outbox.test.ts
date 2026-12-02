@@ -597,6 +597,36 @@ describe("malformed attempts never stall the sweep", () => {
     expect(logs.lines.filter((l) => String(l.event).startsWith("wrapper."))).toEqual([]);
   });
 
+  it.each(BAD.filter(([, a]) => !(a >= MAX_ATTEMPTS) && a !== 0))(
+    "a due pending row with attempts %s goes dead without a claim or a fetch, and a valid due row is still claimed",
+    async (_l, attempts) => {
+      const { t, users, loanId, id } = await setup();
+      await patchRow(t, id, { attempts, nextAttemptAt: T0 - 1 });
+      const other = await t.run((ctx) =>
+        ctx.db.insert("outbox", { eventKey: `${loanId}:other`, kind: "request_created", loanId, recipientId: users.owner, status: "pending", attempts: 0, nextAttemptAt: T0 - 1 }),
+      );
+      const calls = stubFetch(status(200));
+      await sweep(t);
+      const [ev] = await events(t);
+      expect(await events(t)).toHaveLength(1);
+      expect(ev).toMatchObject({ loanId, kind: "notification_dead", source: "convex", detail: `attempts=${attempts} lastError=timeout` });
+      expect(await rowOf(t, id)).toMatchObject({ status: "dead", lastError: "timeout", nextAttemptAt: ev.at });
+      expect(await rowOf(t, other)).toMatchObject({ status: "pending", attempts: 1 });
+      expect((await scheduled(t)).map((j) => j.args[0])).toEqual([{ id: other, attempt: 1 }]);
+      await drain(t);
+      expect(calls.map((c) => [c.json.eventId, c.json.attempt])).toEqual([[`${loanId}:other`, 1]]);
+    },
+  );
+
+  it("regression guard: a valid due pending row with attempts 0 is claimed as attempt 1", async () => {
+    const { t, id } = await setup();
+    expect((await rowOf(t, id)).attempts).toBe(0);
+    await sweep(t);
+    expect(await rowOf(t, id)).toMatchObject({ status: "pending", attempts: 1 });
+    expect((await scheduled(t)).map((j) => j.args[0])).toEqual([{ id, attempt: 1 }]);
+    expect(await events(t)).toEqual([]);
+  });
+
   it.each(BAD)("markFailed never throws for attempts %s, and the dead row keeps the error category passed in", async (_l, attempts) => {
     const { t, id } = await setup();
     await patchRow(t, id, { attempts });

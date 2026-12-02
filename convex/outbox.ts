@@ -23,8 +23,9 @@ export const sweep = systemMutation({
     const expired = await due(db, "sending", now, SWEEP_BATCH);
     for (const row of expired) await markFailed(db, row, now, "send_unconfirmed", requestId);
     for (const row of await due(db, "pending", now, SWEEP_BATCH - expired.length)) {
-      // Only an expired lease on attempt 6 leaves a due pending row at 6: that attempt never settled, so it timed out.
-      if (row.attempts >= MAX_ATTEMPTS) {
+      // An expired lease on attempt 6 leaves a due pending row at 6: that attempt never settled, so it timed out. A
+      // malformed value (not an integer 0-5) goes dead the same way, instead of being re-claimed forever (ASVS 16.5.2).
+      if (!(Number.isInteger(row.attempts) && row.attempts >= 0 && row.attempts < MAX_ATTEMPTS)) {
         await markFailed(db, row, now, "timeout", requestId);
         continue;
       }
