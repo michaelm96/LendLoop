@@ -104,7 +104,8 @@ export default defineSchema({
     at: v.number(),
   })
     .index("by_loan", ["loanId"])
-    .index("by_at", ["at"]),
+    .index("by_at", ["at"])
+    .index("by_kind_at", ["kind", "at"]), // n8n.overdue's once-per-day overdue_capped check: a point read
 
   // Append-only: nothing but the retention job may update or delete rows.
   auditEvents: defineTable({

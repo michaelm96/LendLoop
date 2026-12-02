@@ -847,6 +847,24 @@ describe("overdue", () => {
       expect((await capEvents(w.t)).map((e) => e.detail)).toEqual([`count=200 forDate=${TODAY}`, `count=200 forDate=${day(1)}`]);
     });
 
+    // Production's 08:00 list always follows other events that day (00:15 jobs.daily, deliveries since midnight): only
+    // an overdue_capped event at or after today's UTC midnight may suppress today's.
+    it("other events earlier today, and yesterday's cap event, do not suppress today's; a cap event at exactly midnight does", async () => {
+      const w = await world();
+      await seed(w, 200);
+      await w.t.run(async (ctx) => {
+        await ctx.db.insert("automationEvents", { kind: "lender_notified", source: "convex", detail: "kind=request_created", at: Date.parse(TODAY) + 1 });
+        await ctx.db.insert("automationEvents", { kind: "overdue_capped", source: "convex", detail: "count=200 forDate=yesterday", at: Date.parse(TODAY) - 1 });
+      });
+      await list(w);
+      expect((await capEvents(w.t)).map((e) => e.detail)).toEqual(["count=200 forDate=yesterday", `count=200 forDate=${TODAY}`]);
+      const w2 = await world();
+      await seed(w2, 200);
+      await w2.t.run((ctx) => ctx.db.insert("automationEvents", { kind: "overdue_capped", source: "convex", detail: "midnight", at: Date.parse(TODAY) }));
+      await list(w2);
+      expect((await capEvents(w2.t)).map((e) => e.detail)).toEqual(["midnight"]);
+    });
+
     it("199 listed → no event", async () => {
       const w = await world();
       await seed(w, 199);

@@ -427,8 +427,10 @@ describe("failures degrade safely", () => {
     await mailStays(lender.email, toolName, 1, 15_000);
   });
 
-  // Poll bounds: runOverdue 240 s + the operator email 120 s + restoring Convex (/version) 120 s = 480 s.
-  it("Convex down: a failed run can't be reported, so the operator gets the four-field email instead", { timeout: 540_000 }, async () => {
+  // runOverdue 240 s + the signed POST through n8n's 3 Claim tries 30 s (2 x 5 s waits; a stopped container leaves Docker's
+  // DNS, so each try fails at once) + operator email 120 s + `compose up --wait convex-backend` 120 s (healthcheck: 10 s
+  // start + 3 x (5 s + 30 s)) + convexUp 120 s = 630 s.
+  it("Convex down: a failed run can't be reported, so the operator gets the four-field email instead", { timeout: 660_000 }, async () => {
     const m = mark("Ops Fallback");
     const to = `ops-check-${runId}@lendloop.test`;
     compose("stop", "convex-backend");

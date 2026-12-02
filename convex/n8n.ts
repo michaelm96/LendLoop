@@ -71,9 +71,10 @@ export const overdue = serviceMutation({
       if (loans.length === OVERDUE_MAX) break;
     }
     // Every overdue_capped event at or after today's UTC midnight is today's: `at` and forDate come from the same now.
+    // A point read on (kind, at), so other events that day are never read (ASVS 16.5.2).
     const capped =
       loans.length === OVERDUE_MAX &&
-      (await db.query("automationEvents").withIndex("by_at", (q) => q.gte("at", Date.parse(today))).filter((q) => q.eq(q.field("kind"), "overdue_capped")).first()) === null;
+      (await db.query("automationEvents").withIndex("by_kind_at", (q) => q.eq("kind", "overdue_capped").gte("at", Date.parse(today))).first()) === null;
     return { loans, capped, audit: { targetType: "loans", reason: `count=${loans.length}` } };
   },
   run: async ({ db, now, today }, _args, { loans, capped }) => {
