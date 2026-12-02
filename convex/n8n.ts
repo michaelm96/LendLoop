@@ -138,7 +138,8 @@ export const reminderStep = serviceMutation({
 });
 
 // n8nRoute runs this for every /n8n/* request it refuses before the signature verifies (an oversize body or a bad
-// signature), never on the valid path, so n8n is never limited (R47; ASVS 16.3.x detection, 2.4.1). The n8nAuthProbe
+// signature), never on the valid path, so n8n is never limited (R47). Each probe is already logged as a reject line
+// (ASVS 16.3.1, 16.3.3); this is detection on top of that, never a limit. The n8nAuthProbe
 // bucket only drives the alarm: the first probe past it in a window writes one n8n_auth_failures event, found again by
 // a point read on (kind, at), as overdue_capped is. Nothing from the request is recorded. Accepted cost: each probe now
 // costs one mutation.

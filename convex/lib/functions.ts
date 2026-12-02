@@ -470,7 +470,7 @@ async function readCapped(request: Request): Promise<Uint8Array<ArrayBuffer> | n
 // config, signature, UTF-8, envelope (key ID, +/-WINDOW_MS, nonce, eventId), the route's field allow-list (ASVS 2.2.1),
 // then the service mutation. Callers only ever get a generic body (ASVS 16.5.1); every rejection logs a categorical
 // reason, never a body, payload, key, signature or nonce (ASVS 16.3.2, 16.3.3). A rejection at the size or signature
-// step is also a probe for the n8n_auth_failures alarm (ASVS 16.3.x detection); nothing on the valid path is limited.
+// step is also a probe for the n8n_auth_failures alarm, detection on top of that log line; nothing is limited.
 // P comes from `mutation` alone (NoInfer), so the compiler holds `fields` to exactly the mutation's payload keys and
 // `optional` to its optional ones: whatever the allow-list passes, the args validator accepts (a 400, never a 500).
 // An empty payload takes Record<string, never>: the mapped type would be `{}`, which skips excess-property checks.

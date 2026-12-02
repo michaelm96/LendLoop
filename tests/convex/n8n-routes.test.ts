@@ -1663,7 +1663,9 @@ describe("the n8n_auth_failures alarm (R47)", () => {
     expect(await alarms(w.t)).toEqual([]);
   });
 
-  it("concurrent probes past the threshold still write one event per window", async () => {
+  // convex-test runs transactions one at a time, so this is a burst, not a race; on the real backend the dedup read and
+  // the insert are in one transaction, and OCC retries a conflicting one.
+  it("a burst of probes sent at once past the threshold writes one event", async () => {
     const w = await world();
     at(START);
     await probes(w.t, 10);
