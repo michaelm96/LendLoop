@@ -17,6 +17,11 @@
 
 **Scope and order:** Tasks 1–8 deliver everything the posting requires from n8n. **Cut line after Task 8: Layer 3 (docs) can start there.** Tasks 9–11 are the bonus activity view, rate limits and retention. Task 12 closes the layer.
 
+**Merging (owner decision, 2026-12-02):**
+- At the cut line, run a whole-branch review of Tasks 1–8, plus the Task 8 integration tests.
+- When both are clean, merge PR #1 (`Michael/layer2-automation` → `master`) with a merge commit, which keeps the per-task commits.
+- Tasks 9–12 then go on a new branch that tracks its own remote ref, and land through a second PR.
+
 ## Decisions for the owner (review these first)
 
 Each decision says what it is, why, and what it costs if it's wrong.
@@ -687,6 +692,12 @@ Still unverified, so each has a probe step and a named fallback:
 
 ---
 **Cut line.** Everything the posting requires from n8n is done here. Layer 3 can start from this point. Tasks 9–11 continue Layer 2 (see Decision 9).
+
+**Before Task 9:**
+1. Run the whole-branch review of Tasks 1–8, using the final-review procedure on the most capable model, and its single fix wave.
+2. Confirm the Task 8 integration tests are green.
+3. Merge PR #1 into `master` with `gh pr merge 1 --merge`.
+4. Branch `Michael/layer2-hardening` from the merged `master`, push it with `-u` so it tracks its own remote ref, and open PR #2 for Tasks 9–12.
 
 ---
 
