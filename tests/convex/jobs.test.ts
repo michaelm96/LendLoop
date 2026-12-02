@@ -3,15 +3,30 @@ import { internal } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { addDays, todayUtc } from "../../convex/lib/dates";
 import { enqueueNotification } from "../../convex/lib/notify";
+import { ESCALATION_SCAN_LIMIT } from "../../convex/jobs";
 import { auditRows, makeT, seedUsers, type T } from "./setup";
 
 const NOW = Date.parse("2026-12-10T12:00:00Z");
 const TODAY = todayUtc(NOW);
+let warns: Record<string, unknown>[] = [];
 beforeEach(() => {
+  warns = [];
+  for (const m of ["log", "info", "warn", "error", "debug"] as const)
+    vi.spyOn(console, m).mockImplementation((...a: unknown[]) => {
+      try {
+        const o = JSON.parse(String(a[0]));
+        if (o && typeof o === "object" && "event" in o) warns.push(o);
+      } catch {
+        /* not ours */
+      }
+    });
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
 });
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 // convex-test advances the transaction clock about 1 ms per commit, so "now" is checked as a window.
 const nearNow = (ms: number | undefined) => {
   expect(ms! - NOW).toBeGreaterThanOrEqual(0);
@@ -74,6 +89,7 @@ describe("escalation", () => {
     const rows = await outbox(w.t);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ status: "skipped", lastError: "lender_inactive", nextAttemptAt: expect.any(Number), attempts: 0, kind: "overdue_escalation" });
+    nearNow(rows[0].nextAttemptAt);
     const ev = (await events(w.t)).filter((e) => e.kind === "escalation_skipped");
     expect(ev).toHaveLength(1);
     expect(ev[0]).toMatchObject({ loanId: id, source: "convex", detail: "lender_inactive" });
@@ -123,6 +139,37 @@ describe("escalation", () => {
     const late = await addLoan(w, "approved", "2026-11-01", "2026-11-05");
     await run(w.t);
     expect((await outbox(w.t)).some((r) => r.loanId === late)).toBe(true);
+  });
+
+  // Already-escalated, still-approved old loans (their lenders never act): the backlog that only grows.
+  const seedBacklog = (w: W, n: number) =>
+    w.t.run(async (ctx) => {
+      for (let i = 0; i < n; i++) {
+        const loanId = await ctx.db.insert("loans", { toolId: w.toolId, lenderId: w.users.owner, borrowerId: w.users.other, startDate: "2026-10-01", endDate: "2026-10-05", status: "approved", version: 1 });
+        await ctx.db.insert("outbox", { eventKey: `${loanId}:escalation`, kind: "overdue_escalation", loanId, recipientId: w.users.owner, status: "delivered", attempts: 1, nextAttemptAt: 1 });
+      }
+    });
+  const capWarnings = () => warns.filter((l) => l.event === "jobs.escalation_scan_capped");
+
+  it("a backlog above the scan ceiling does not hide a newly eligible loan, and the cap is logged once", async () => {
+    const w = await world();
+    await seedBacklog(w, ESCALATION_SCAN_LIMIT + 1);
+    const fresh = await addLoan(w, "approved", addDays(TODAY, -12), addDays(TODAY, -8));
+    await run(w.t);
+    expect((await outbox(w.t)).some((r) => r.eventKey === `${fresh}:escalation`)).toBe(true);
+    expect(capWarnings()).toHaveLength(1);
+    expect(capWarnings()[0]).toMatchObject({ level: "warn", limit: ESCALATION_SCAN_LIMIT, scanned: ESCALATION_SCAN_LIMIT, requestId: expect.any(String) });
+    expect((await runRows(w.t))[0].reason).toBe("escalated=1 skipped=0 expired=0");
+  });
+
+  it("the scan ceiling boundary: exactly the limit scanned is silent, one more is logged", async () => {
+    const w = await world();
+    await seedBacklog(w, ESCALATION_SCAN_LIMIT);
+    await run(w.t);
+    expect(capWarnings()).toHaveLength(0);
+    await seedBacklog(w, 1);
+    await run(w.t);
+    expect(capWarnings()).toHaveLength(1);
   });
 
   it("enqueueNotification refuses overdue_escalation", async () => {

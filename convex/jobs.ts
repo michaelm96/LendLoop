@@ -4,9 +4,11 @@
 import { writeAudit } from "./lib/audit";
 import { addDays } from "./lib/dates";
 import { systemMutation } from "./lib/functions";
+import { log } from "./lib/log";
 import { enqueueEscalation, transition } from "./lib/notify";
 
 const CAP = 200;
+export const ESCALATION_SCAN_LIMIT = 1000;
 
 export const daily = systemMutation({
   action: "jobs.daily",
@@ -14,12 +16,22 @@ export const daily = systemMutation({
   handler: async ({ db, now, today, requestId }) => {
     let escalated = 0;
     let skipped = 0;
-    // Reminders cover days 1-7, so escalation starts at day 8. Only newly handled loans count toward the cap, or 200
-    // already-escalated (still unreturned) loans would starve newer ones; the rest wait for the next run.
-    // shortcut: already-escalated loans are re-read each run, upgrade to a marker on the loan if they pile up.
-    const overdue = db.query("loans").withIndex("by_status_end", (q) => q.eq("status", "approved").lte("endDate", addDays(today, -8)));
+    // Reminders cover days 1-7, so escalation starts at day 8. Newest first: a loan that just became eligible is visited
+    // before the old escalated backlog. Only newly handled loans count toward CAP, or 200 already-escalated (still
+    // unreturned) loans would starve newer ones; the rest wait for the next run.
+    // shortcut: escalated loans stay `approved` until the lender or operator closes them, so the backlog only grows and is
+    // re-read each run. Past the Convex per-transaction read limit this mutation would throw every run and roll back
+    // expiry and the run row with it (ASVS 16.5.2), hence the ESCALATION_SCAN_LIMIT ceiling (logged). Upgrade: an
+    // escalation marker on the loan, so escalated loans drop out of the scan; do it when the warning first appears.
+    const overdue = db.query("loans").withIndex("by_status_end", (q) => q.eq("status", "approved").lte("endDate", addDays(today, -8))).order("desc");
+    let scanned = 0;
     for await (const loan of overdue) {
       if (escalated + skipped >= CAP) break;
+      if (scanned >= ESCALATION_SCAN_LIMIT) {
+        log("warn", "jobs.escalation_scan_capped", { requestId, scanned, limit: ESCALATION_SCAN_LIMIT });
+        break;
+      }
+      scanned++;
       const lender = await db.get(loan.lenderId);
       const active = lender !== null && lender.suspendedAt === undefined && lender.anonymizedAt === undefined;
       const res = await enqueueEscalation(db, loan, now, active);
