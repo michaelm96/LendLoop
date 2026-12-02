@@ -143,8 +143,9 @@ describe("validateToolInput", () => {
   });
 });
 
-// R45: anything a mail client would autolink. The rule: a URL scheme, `www.`, `@`, or a dot followed by 2-24 letters and
-// then the end or a non-letter; matched after NFKC, with U+3002 read as a dot.
+// R45: anything a mail client would autolink. The rule: a URL scheme, `www.`, `@`, a dot followed by 2-24 letters (each
+// with its combining marks) and then the end or a non-letter, or a dotted IPv4 address; matched after NFKC, with
+// default-ignorable characters removed and U+3002 read as a dot (R58).
 describe("hasLink", () => {
   const LINKS: [string, string][] = [
     // the brief's examples
@@ -183,6 +184,19 @@ describe("hasLink", () => {
     ["example\u3002com", "ideographic full stop 。 (IDNA reads it as a dot)"],
     ["example\uFF61com", "halfwidth ideographic full stop ｡ (NFKC → 。)"],
     ["example\u2024com", "one dot leader ․ (NFKC → .)"],
+    // R58 I1: invisible (default-ignorable) characters a URL parser drops, inside or right after the TLD
+    ["lendloop-help.c\u00ADom", "a soft hyphen inside the TLD"],
+    ["lendloop-help.\uFE0Fcom", "VS16 right after the dot"],
+    ["lendloop-help.\u034Fcom", "a combining grapheme joiner after the dot"],
+    ["lendloop-help.c\u180Bom", "Mongolian free variation selector 1 inside the TLD"],
+    ["lendloop-help.c\u{E0100}om", "a supplementary variation selector inside the TLD"],
+    // R58 M1: TLDs whose letters carry spacing combining marks
+    ["lendloop-help.\u092D\u093E\u0930\u0924", "x.भारत (Devanagari)"],
+    ["lendloop-help.\u09AD\u09BE\u09B0\u09A4", "x.ভারত (Bengali)"],
+    // R58 M2: a dotted IPv4 address
+    ["verify at 203.0.113.5/login", "an IPv4 address with a path"],
+    ["1.2.3.4", "an IPv4 address alone"],
+    ["Firmware 1.2.3.4", "a four-part version: refused too (an accepted false positive)"],
   ];
   const PLAIN: [string, string][] = [
     // the brief's examples
@@ -206,14 +220,19 @@ describe("hasLink", () => {
     ["wwwx", "www without its dot"],
     ["🔧".repeat(80), "80 emoji (max length)"],
     ["a".repeat(80), "80 letters (max length)"],
+    // R58 M7: a 25-letter run whose 25th letter is not ASCII is still too long for a TLD
+    [`a.${"b".repeat(24)}\u00E9`, "24 letters then é after the dot"],
+    // R58 M2: only four dotted numbers are an address
+    ["v1.2.3", "a three-part version"],
+    ["Sander 1.2.3", "a three-part version after a space"],
+    ["20.5V 4.0Ah", "a voltage and a capacity"],
+    ["v1.2.3.4", "a v-prefixed four-part version (no word boundary before the 1)"],
+    ["12.03.2026", "a date with a four-digit year"],
+    // R58 I1: ignorables are dropped only for matching; a name with them that holds no link is still none
+    ["Drill \u{1F527}\uFE0F", "an emoji with VS16"],
   ];
   it.each(LINKS)("%j is a link (%s)", (text) => expect(hasLink(text)).toBe(true));
   it.each(PLAIN)("%j is no link (%s)", (text) => expect(hasLink(text)).toBe(false));
-  it("only the matched copy is normalised: the caller's string is unchanged", () => {
-    const s = "example\uFF0Ecom";
-    hasLink(s);
-    expect(s).toBe("example\uFF0Ecom");
-  });
 });
 
 describe("validateToolInput refuses a name with a link (R45)", () => {

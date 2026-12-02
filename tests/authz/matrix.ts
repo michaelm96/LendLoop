@@ -116,7 +116,7 @@ export const MATRIX: Row[] = [
   {
     fn: "tools.create",
     kind: "mutation",
-    rule: "Provisioned, non-suspended caller. Creates a tool owned by the caller; name, category, condition and description are validated and normalized. A name with a link (a URL scheme, www., @, or a bare domain, matched after NFKC; R45) is INVALID_INPUT.",
+    rule: "Provisioned, non-suspended caller. Creates a tool owned by the caller; name, category, condition and description are validated and normalized. A name with a link (a URL scheme, www., @, a bare domain or a dotted IPv4 address, matched after NFKC with invisible default-ignorable characters removed; R45, R58) is INVALID_INPUT.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "allow",

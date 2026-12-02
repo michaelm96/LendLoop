@@ -312,13 +312,14 @@ export function operatorMutation<A extends PropertyValidators, P extends Plan, O
 
 // Layer 2 functions with no caller: crons and the outbox. Internal, so only the scheduler or another function reaches
 // them. They make no access decision and write no audit row by themselves: the function that uses one decides and
-// audits what it changes. Every throw is masked and rethrown, so a mutation rolls back. `limit` takes one token from a
-// global bucket (no key) in lib/limits.ts, in this mutation's transaction; only n8n.authProbe uses it.
+// audits what it changes. Every throw is masked and rethrown, so a mutation rolls back. `limit` takes one token from the
+// global n8nAuthProbe bucket (no key) in this mutation's transaction, for n8n.authProbe. It names that bucket only: a
+// per-user bucket called here would become one global row (R58 M6).
 export function systemMutation<A extends PropertyValidators, R>(def: {
   action: string;
   args: A;
   handler: (
-    ctx: { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string; limit: (name: LimitName) => Promise<{ ok: boolean }> },
+    ctx: { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string; limit: (name: "n8nAuthProbe") => Promise<{ ok: boolean }> },
     args: ObjectType<A>,
   ) => Promise<R>;
 }): RegisteredMutation<"internal", ObjectType<A>, Promise<R>> {
@@ -327,7 +328,7 @@ export function systemMutation<A extends PropertyValidators, R>(def: {
     handler: async (ctx, args: ObjectType<A>): Promise<R> => {
       const requestId = crypto.randomUUID();
       const now = Date.now();
-      const limit = (name: LimitName) => rateLimiter.limit(ctx, name);
+      const limit = (name: "n8nAuthProbe") => rateLimiter.limit(ctx, name);
       try {
         return await def.handler({ db: ctx.db, scheduler: ctx.scheduler, now, today: todayUtc(now), requestId, limit }, args);
       } catch (e) {

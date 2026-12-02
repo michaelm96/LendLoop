@@ -24,6 +24,12 @@ function passes(s: string, max: number, multiline: boolean): boolean {
   }
 }
 
+// Which fields the server would refuse. A name with a web address is refused (R45), so the name is highlighted and its
+// hint says why; a description may hold one (it is never mailed).
+export function badFields(v: { name: string; description: string }): { name: boolean; description: boolean } {
+  return { name: !passes(v.name, LIMITS.nameMax, false) || hasLink(v.name), description: !passes(v.description, LIMITS.descriptionMax, true) };
+}
+
 // Create when `tool` is absent; edit it otherwise. onSaved lets the caller close the form and announce the result.
 export default function ToolForm({ tool, onSaved, onCancel }: { tool?: ToolCardDto; onSaved?: (text: string) => void; onCancel?: () => void }) {
   const create = useMutation(api.tools.create);
@@ -36,7 +42,7 @@ export default function ToolForm({ tool, onSaved, onCancel }: { tool?: ToolCardD
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
-    const bad = { name: !passes(v.name, LIMITS.nameMax, false) || hasLink(v.name), description: !passes(v.description, LIMITS.descriptionMax, true) };
+    const bad = badFields(v);
     setInvalid(bad);
     if (bad.name || bad.description) {
       setOutcome({ ok: false, code: "INVALID_INPUT" });

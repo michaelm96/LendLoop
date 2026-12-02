@@ -1576,6 +1576,31 @@ describe("the n8n_auth_failures alarm (R47)", () => {
     ]);
   });
 
+  // R58 I4: an event written at the window's very first millisecond belongs to that window (the dedup read is `>=`).
+  it("an event exactly at the window start counts for that window: 11 probes then write no second one", async () => {
+    const w = await world();
+    await w.t.run((ctx) => ctx.db.insert("automationEvents", { kind: "n8n_auth_failures", source: "convex", detail: DETAIL, at: T1 }));
+    at(T1);
+    await probes(w.t, 11);
+    expect((await alarms(w.t)).map((e) => e.at)).toEqual([T1]);
+  });
+
+  // R58 I2: only a 400 or 401 before authentication is a probe. A 500 for the server's own missing configuration is not:
+  // the alarm must not fire on a misconfiguration.
+  it("config_missing (500) is no probe: 11 of them write no event and leave the bucket untouched", async () => {
+    const w = await world();
+    at(START);
+    vi.stubEnv("LENDLOOP_N2C_KEY", undefined);
+    for (let i = 0; i < 11; i++) await expectGeneric(await send(w.t, OVERDUE, bodyOf(`cfg-${i}`, {}), { key: OTHER_KEY }), 500);
+    expect(rejects().map((r) => r.reason)).toEqual(Array(11).fill("config_missing"));
+    expect(await alarms(w.t)).toEqual([]);
+    vi.stubEnv("LENDLOOP_N2C_KEY", KEY);
+    await probes(w.t, 10);
+    expect(await alarms(w.t)).toEqual([]);
+    await probe(w.t, 10);
+    expect(await alarms(w.t)).toHaveLength(1);
+  });
+
   it("valid signed requests succeed while the bucket is exhausted", async () => {
     const w = await world();
     at(START);

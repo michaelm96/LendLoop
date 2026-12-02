@@ -242,6 +242,22 @@ describe("n8n → Convex routes (N2C)", () => {
     expect(reply(await post(route("overdue"), over, await sign("LENDLOOP_N2C_KEY", over)))).toEqual(BAD_REQUEST);
   });
 
+  // R58 M5: the stream branch on the real runtime. A ReadableStream body goes out chunked with no content-length, so only
+  // the streamed cap can refuse it: 1 MiB → 400 with the generic body.
+  it("R46: a 1 MiB streamed body with no content-length → 400 with the generic body", async () => {
+    const chunk = new Uint8Array(64 * 1024).fill(0x20);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (sent >= 1 << 20) return c.close();
+        c.enqueue(chunk);
+        sent += chunk.length;
+      },
+    });
+    const res = await fetch(route("overdue"), { method: "POST", headers: { "content-type": "application/json" }, body, duplex: "half", redirect: "manual" } as RequestInit);
+    expect({ status: res.status, body: JSON.parse(await res.text()) as unknown }).toEqual(BAD_REQUEST);
+  });
+
   // R47 on the real runtime: refused probes raise one n8n_auth_failures event per minute window, and signed calls still
   // pass. The bucket is global and other tests probe too, so the test sends 25: a window boundary can't split 25 into
   // two runs of 10 or fewer. Any event in the window of the first probe counts, whoever raised it.

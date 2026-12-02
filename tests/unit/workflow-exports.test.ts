@@ -917,6 +917,20 @@ describe("Compose (notify)", () => {
     }
   });
 
+  // R58 M4: lookalike double quotes would close the quotes to a reader even though the ASCII ones stay paired. All of
+  // them (“ ” „ ‟ ＂ and ") become the double prime.
+  const LOOKALIKES = ['"', "\u201C", "\u201D", "\u201E", "\u201F", "\uFF02"];
+  it("R58: every double-quote lookalike inside a quoted value becomes ″", async () => {
+    const counterpartyDisplayName = `Pat${LOOKALIKES.join(" Support ")} call`;
+    for (const kind of KINDS) {
+      const m = await compose({ kind, toolName: `12${LOOKALIKES.join("")} saw`, counterpartyDisplayName });
+      const below = m.text.split("\n").slice(1).join("\n");
+      for (const f of [m.subject, below]) for (const c of LOOKALIKES.slice(1)) expect(f, `${kind} ${c}`).not.toContain(c);
+      expect(m.subject, kind).toContain(`"12${"\u2033".repeat(6)} saw"`);
+      expect(below, kind).toContain(`"Pat${Array(6).fill("\u2033").join(" Support ")} call"`);
+    }
+  });
+
   it("R48 with R45 and R56: the fallbacks Convex sends for a legacy name with a link", async () => {
     const m = await compose({ toolName: "(name hidden)", counterpartyDisplayName: "Neighbor", recipientDisplayName: "Neighbor" });
     expect(m.subject).toBe('New request for "(name hidden)"');
@@ -962,6 +976,11 @@ describe("Compose (overdue reminder)", () => {
     expect(greeting).toBe('Hi Bo "B",');
     const legacy = await compose({ toolName: "(name hidden)", borrowerDisplayName: "Neighbor" });
     expect([legacy.subject, legacy.text.split("\n")[0]]).toEqual(['Please return "(name hidden)"', "Hi Neighbor,"]);
+  });
+  it("R58: every double-quote lookalike in the tool name becomes ″", async () => {
+    const m = await compose({ toolName: `L${['"', "\u201C", "\u201D", "\u201E", "\u201F", "\uFF02"].join("")}x` });
+    expect(m.subject).toBe(`Please return "L${"\u2033".repeat(6)}x"`);
+    expect(m.text).toContain(`Your loan of the tool "L${"\u2033".repeat(6)}x" ended on`);
   });
   it("the recipient is at most 254 characters: 254 is sent, 255 throws", async () => {
     const at254 = `${"a".repeat(244)}@x.test.zz`;

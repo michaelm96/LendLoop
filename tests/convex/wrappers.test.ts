@@ -4,7 +4,8 @@ import { ConvexError } from "convex/values";
 import { api, internal } from "../../convex/_generated/api";
 import { todayUtc } from "../../convex/lib/dates";
 import { encodeLogValue, log } from "../../convex/lib/log";
-import { n8nRoute } from "../../convex/lib/functions";
+import { n8nRoute, systemMutation } from "../../convex/lib/functions";
+import { rateLimiter } from "../../convex/lib/limits";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, buildBody, hmacHex, oneOf, text } from "../../convex/lib/signing";
 import { FORBIDDEN } from "../../convex/lib/validation";
 import { metaSwitch, serviceRef } from "./probe";
@@ -814,6 +815,21 @@ describe("system wrappers", () => {
     expect(logs).toEqual([]);
   });
 
+  // Checked by tsc (npm run typecheck): the @ts-expect-error fails the build if the line ever compiles (R58 M6).
+  it("systemMutation's limit names only the global n8nAuthProbe bucket: a keyless per-user bucket doesn't compile", () => {
+    const fn = systemMutation({
+      action: "t",
+      args: {},
+      handler: async ({ limit }) => {
+        await limit("n8nAuthProbe");
+        // @ts-expect-error humanTiming is per user; called here it would become one global row
+        await limit("humanTiming");
+        return null;
+      },
+    });
+    expect(fn).toBeTypeOf("function");
+  });
+
   const FAILS = [
     ["Error", "error", "wrapper.unexpected_error", "Error"],
     ["AppError", "appError", "wrapper.unexpected_error", "AppError"],
@@ -1091,6 +1107,28 @@ describe("n8nRoute", () => {
       }
       await tooLarge(t, logs, res);
       expect(seen.cancelled).toBe(false);
+    });
+
+    // R58 I3: a client that goes away mid-body. The read throws, so the request is a generic 500 (as arrayBuffer() made
+    // it before R46), never a truncated body that would then fail its signature as a probe.
+    it("a body stream that errors mid-read → 500 generic, one unexpected_error reject line, no probe counted", async () => {
+      const t = makeRouteT();
+      const logs = captureLogs();
+      const counter = vi.spyOn(rateLimiter, "limit");
+      let pulls = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(c) {
+          if (pulls++ === 0) c.enqueue(new Uint8Array(100).fill(0x20));
+          else c.error(new Error("client went away P4YLD"));
+        },
+      });
+      await expectResponse(await postStream(t, stream, {}), 500, GENERIC[500]);
+      expect(rejects(logs)).toEqual([expect.objectContaining({ status: 500, reason: "unexpected_error", level: "error" })]);
+      expect(Object.keys(rejects(logs)[0]).sort()).toEqual(REJECT_KEYS);
+      expect(counter).not.toHaveBeenCalled();
+      expect(await nonces(t)).toEqual([]);
+      expect(await events(t)).toEqual([]);
+      expect(JSON.stringify(logs)).not.toContain("P4YLD");
     });
 
     it("content-length 0 with an empty body passes the cap (then fails as no signature: 401)", async () => {

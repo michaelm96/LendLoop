@@ -163,6 +163,16 @@ describe("tools.create", () => {
     for (const name of LINK_NAMES) expect(JSON.stringify(rows)).not.toContain(name);
   });
 
+  // hasLink folds and strips only the copy it matches (R58 M7): the name is stored as the owner wrote it (after NFC).
+  it("a fullwidth name and an emoji with VS16 that hold no link are stored exactly as written", async () => {
+    const { t } = await setup();
+    for (const name of ["\uFF24\uFF45\uFF37\uFF41\uFF4C\uFF54 \uFF12\uFF10\uFF36", "Drill \u{1F527}\uFE0F"]) {
+      const r = await as(t, "owner").mutation(api.tools.create, { ...BASE, name });
+      if (!r.ok) throw new Error(`create refused: ${r.code}`);
+      expect((await getTool(t, r.data.id))!.name).toBe(name);
+    }
+  });
+
   it("near misses pass: DeWalt 20V, v2.0, St. John, e.g., a link in the description", async () => {
     const { t } = await setup();
     for (const over of [{ name: "DeWalt 20V" }, { name: "Sander v2.0" }, { name: "St. John's ladder" }, { name: "e.g. a drill" }, { description: "Manual at bosch.de" }])
