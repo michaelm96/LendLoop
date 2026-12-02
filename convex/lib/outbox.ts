@@ -54,8 +54,10 @@ export function webhookUrl(base: string | undefined): string | null {
 type Row = Doc<"outbox">;
 
 // Whether a row may still be emailed, from the current loan, tool and recipient: a skip reason, or the documents the
-// email is built from. outbox.payload (Convex's delivery) and n8n's claim (the real send gate) both call it, so a late
-// claim can't send what payload would skip (R35; ASVS 2.3.1, 14.2.7). Reads only: it runs in a query and in a check.
+// email is built from. outbox.payload (Convex's delivery) and n8n's claim (the real send gate) both call it, and
+// outbox.deliver re-runs payload on n8n's 409, so nothing goes out that payload would now skip: payload's check and
+// n8n's send are apart in time, and the claim re-checks in the same transaction that takes the row (R35, R38; ASVS
+// 15.4.2, 2.3.1; 14.2.4, 14.2.7: an erased recipient gets nothing). Reads only: it runs in a query and in a check.
 export async function deliverability(
   db: DatabaseReader,
   row: Row,

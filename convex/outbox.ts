@@ -148,6 +148,14 @@ export const deliver = systemAction({
       log("info", "outbox.left_to_n8n", { requestId, outboxId: id, attempt });
       return null;
     }
+    // n8n replies 409 when Convex refused its claim. Up to the 60 s fetch timeout may pass between payload and that
+    // claim, so if the row stopped being deliverable since, the refusal is a skip with that reason, not a failure (attempt
+    // 6 would go dead). payload re-runs the shared check and is stale unless the row is still pending on this attempt;
+    // settle gates on that again (R38; ASVS 15.4.2).
+    if (sent === 409) {
+      const again = await runQuery(internal.outbox.payload, { id, attempt });
+      if (again.state === "skip") return settle("skipped", again.reason);
+    }
     return settle("failed", `http_${sent}`);
   },
 });

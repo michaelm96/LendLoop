@@ -22,10 +22,12 @@ const REMINDER_LEASE_MS = SEND_LEASE_MS;
 // POST /n8n/notifications. The envelope eventId is the outbox eventKey. n8n claims right before sending and confirms
 // after, so each attempt sends at most one email: only the pending row on that attempt (set by the sweep) can be
 // claimed, and only once (n8n's failed puts the row back to pending on the same attempt, so claimedAttempt remembers
-// it), and only while payload would still send it: a late first claim can land after a backoff in which the loan
-// closed, the lender was suspended or the recipient was erased (R35). Such a denial leaves the row for the next
-// sweep's payload to skip. sent counts whatever the attempt; failed applies only to n8n's own claim on that attempt.
-// Neither re-checks: once n8n holds a claim the email may be out, so it must be recordable.
+// it), and only while payload would still send it: a claim can land after the row stopped being deliverable (the
+// loan closed, the lender was suspended or the recipient was erased), late after a backoff (R35) or within deliver's
+// fetch (R38). Such a denial writes nothing: n8n answers a waiting deliver 409, and deliver re-runs payload and settles
+// the row skipped; otherwise the next sweep's payload skips it. sent counts whatever the attempt; failed applies only
+// to n8n's own claim on that attempt. Neither re-checks: once n8n holds a claim the email may be out, so it must be
+// recordable.
 export const notificationStep = serviceMutation({
   action: ({ step }) => `n8n.notification_${step}`,
   args: { step: vStep, attempt: v.number() },

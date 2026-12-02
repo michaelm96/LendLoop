@@ -513,6 +513,9 @@ describe("notificationStep", () => {
       recipient_suspended: (w) => w.t.run((ctx) => ctx.db.patch(w.users.owner, { suspendedAt: T1 })),
       recipient_anonymized: (w) => w.t.run((ctx) => ctx.db.patch(w.users.other, { anonymizedAt: T1, email: undefined, displayName: undefined })),
       loan_missing: (w, loanId) => w.t.run((ctx) => ctx.db.delete(loanId)),
+      tool_missing: (w) => w.t.run((ctx) => ctx.db.delete(w.toolId)),
+      recipient_missing: (w) => w.t.run((ctx) => ctx.db.delete(w.users.other)),
+      no_email: (w) => w.t.run((ctx) => ctx.db.patch(w.users.other, { email: undefined })), // users.ensure clears it too
     };
 
     it.each([
@@ -520,6 +523,9 @@ describe("notificationStep", () => {
       ["an escalation whose lender was suspended", "recipient_suspended", "overdue_escalation", "owner"],
       ["a request email whose recipient was anonymized (erased)", "recipient_anonymized", "request_approved", "other"],
       ["a request email whose loan was deleted", "loan_missing", "request_approved", "other"],
+      ["a request email whose tool was deleted", "tool_missing", "request_approved", "other"],
+      ["a request email whose recipient was deleted", "recipient_missing", "request_approved", "other"],
+      ["a request email whose recipient's email was cleared", "no_email", "request_approved", "other"],
     ] as const)("%s during the backoff: the late claim → send:false and changes nothing; the next sweep skips it (%s)", async (_l, reason, kind, to) => {
       const { w, loanId, id, eventKey, row } = await lateClaim(kind, to);
       await BREAK[reason](w, loanId);
@@ -617,6 +623,91 @@ describe("notificationStep", () => {
       expect(await get(w.t, id)).toEqual({ ...claimed, ...change, nextAttemptAt: T1 + 2_000 + delay });
       expect((await all(w.t, "automationEvents")).map((e) => [e.kind, e.detail])).toEqual(notified.map((k) => [k, "kind=overdue_escalation"]));
       expect(await reasonsOf(w.t, step)).toEqual([["outbox", "attempt=1 applied=true", "allow"]]);
+    });
+  });
+
+  // R38: on the live path Convex's deliver still waits on n8n when the claim is refused, and n8n answers 409. Up to the
+  // 60 s fetch timeout may pass between deliver's payload and that claim. On a 409 deliver re-runs payload: a row that
+  // stopped being deliverable is settled skipped with the real reason, so attempt 6 never goes dead for it; a still
+  // deliverable one keeps the http_409 failure; a row that moved on is left alone (ASVS 15.4.2).
+  describe("a claim refused while deliver waits (R38)", () => {
+    type During = (w: World, loanId: Id<"loans">, id: Id<"outbox">) => Promise<unknown>;
+    const returnLoan: During = (w, loanId) => w.t.run((ctx) => ctx.db.patch(loanId, { status: "returned" }));
+    // The sweep leases the next attempt of an escalation, and deliver POSTs it to the stubbed fetch, which plays n8n:
+    // `during` runs first (what happens between payload and the claim), then n8n claims through the signed route and
+    // answers 409 when refused, as the notify workflow does. `claims: false` is n8n failing to reach Convex (also 409).
+    async function live(attempts: number, o: { during?: During; claims?: boolean } = {}) {
+      vi.spyOn(Math, "random").mockReturnValue(0); // the lowest backoff: 0.9 × 60 s
+      vi.stubEnv("N8N_WEBHOOK_BASE_URL", "http://n8n:5678/webhook");
+      vi.stubEnv("LENDLOOP_C2N_KEY", "ab".repeat(32));
+      vi.stubEnv("LENDLOOP_C2N_KEY_ID", "c2n-1");
+      const w = await world();
+      const loanId = await insertLoan(w, day(-8));
+      const id = await insertOutbox(w, loanId, { kind: "overdue_escalation", recipientId: w.users.owner, eventKey: `${loanId}:escalation`, attempts });
+      const replies: unknown[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: unknown, init: RequestInit) => {
+          const { eventId, attempt } = JSON.parse(init.body as string);
+          await o.during?.(w, loanId, id);
+          if (o.claims === false) return new Response(null, { status: 409 });
+          const r = await notify(w.t, eventId, "claim", attempt);
+          replies.push(r);
+          return new Response(null, { status: r.body.send ? 200 : 409 });
+        }),
+      );
+      at(T1);
+      await w.t.mutation(internal.outbox.sweep, {});
+      const swept = (await get(w.t, id))!;
+      expect(swept).toMatchObject({ status: "pending", attempts: attempts + 1, nextAttemptAt: T1 + LEASE_MS });
+      vi.runOnlyPendingTimers();
+      await w.t.finishInProgressScheduledFunctions();
+      const claims = (await auditRows(w.t)).filter((r) => r.action === "n8n.notification_claim").map((r) => r.reason);
+      return { w, loanId, id, swept, replies, claims, row: (await get(w.t, id))!, events: await all(w.t, "automationEvents") };
+    }
+
+    it.each([0, 5])("from attempts %i: the loan returned between payload and the claim → claim refused, 409, and deliver settles it skipped (loan_not_overdue), never dead", async (attempts) => {
+      const { loanId, swept, replies, claims, row, events } = await live(attempts, { during: returnLoan });
+      const n = attempts + 1;
+      expect(replies).toEqual([{ status: 200, body: { send: false } }]);
+      expect(claims).toEqual([`attempt=${n} granted=false skip=loan_not_overdue`]);
+      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: "loan_not_overdue" })]);
+      expect(row).toEqual({ ...swept, status: "skipped", lastError: "loan_not_overdue", nextAttemptAt: events[0].at });
+      expect(linesOf("outbox.attempt_failed")).toEqual([]);
+    });
+
+    it("from attempts 0, still deliverable: n8n's 409 (it could not claim) stays an http_409 failure, backed off", async () => {
+      const { swept, claims, row, events } = await live(0, { claims: false });
+      expect(claims).toEqual([]);
+      expect(events).toEqual([]);
+      const [line] = linesOf("outbox.attempt_failed");
+      expect(line).toMatchObject({ attempt: 1, error: "http_409", status: "pending" });
+      expect(line.nextAttemptAt).toBe(Date.parse(line.at as string) + BACKOFF_MS[0] * 0.9);
+      expect(row).toEqual({ ...swept, status: "pending", lastError: "http_409", nextAttemptAt: line.nextAttemptAt });
+    });
+
+    it("from attempts 5, still deliverable: n8n's 409 stays an http_409 failure, and attempt 6 goes dead", async () => {
+      const { loanId, swept, row, events } = await live(5, { claims: false });
+      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_dead", source: "convex", detail: "attempts=6 lastError=http_409" })]);
+      expect(row).toEqual({ ...swept, status: "dead", lastError: "http_409", nextAttemptAt: events[0].at });
+    });
+
+    it("stale: the loan returned and the row re-leased to attempt 2 during deliver(1)'s fetch → claim(1) refused, 409, and deliver(1) changes nothing", async () => {
+      let leased: Doc<"outbox"> | null = null;
+      const { id, replies, claims, row, events } = await live(0, {
+        during: async (w, loanId, id) => {
+          await returnLoan(w, loanId, id);
+          at(T1 + LEASE_MS); // deliver(1) ran late, so its 120 s lease ran out mid-fetch
+          await w.t.mutation(internal.outbox.sweep, {});
+          leased = await get(w.t, id);
+        },
+      });
+      expect(leased).toMatchObject({ status: "pending", attempts: 2, nextAttemptAt: T1 + 2 * LEASE_MS });
+      expect(replies).toEqual([{ status: 200, body: { send: false } }]);
+      expect(claims).toEqual(["attempt=1 granted=false"]); // refused by row state: no re-check, plain reason
+      expect(row).toEqual(leased); // deliver(2), still queued, owns the row now
+      expect(events).toEqual([]);
+      expect(linesOf("outbox.settle_ignored")).toEqual([expect.objectContaining({ outboxId: id, attempt: 1, outcome: "failed", status: "pending", rowAttempt: 2 })]);
     });
   });
 
