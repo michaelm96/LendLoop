@@ -704,7 +704,9 @@ describe("session status: only an active (MFA-complete) session reaches the API"
 
 // Layer 2 wrappers (no caller identity): serviceMutation for n8n's signed write-backs, system* for crons and the outbox.
 const NONCE = "0123456789abcdef0123456789abcdef";
-const serviceArgs = (mode: string, eventId = "evt-1", nonce = NONCE) => ({ nonce, eventId, payload: { mode } });
+// n8nRoute mints the requestId and passes it in; these tests pass their own to prove serviceMutation uses it.
+const RID = "11111111-2222-4333-8444-555555555555";
+const serviceArgs = (mode: string, eventId = "evt-1", requestId = RID) => ({ nonce: NONCE, eventId, requestId, payload: { mode } });
 const nonces = (t: T) => t.run((ctx) => ctx.db.query("usedNonces").collect());
 const events = (t: T) => t.run((ctx) => ctx.db.query("automationEvents").collect());
 const EMPTY = Object.fromEntries(TABLES.map((n) => [n, []]));
@@ -714,10 +716,12 @@ describe("serviceMutation", () => {
   it("allow: returns data, consumes the nonce for 600 s and writes one n8n audit row with no actorId", async () => {
     const t = makeProbeT();
     const logs = captureLogs();
+    const uuid = vi.spyOn(crypto, "randomUUID");
     const res = await t.mutation(probe.service, serviceArgs("allow"));
     expect(res).toMatchObject({ ok: true, data: { eventId: "evt-1", checkEventId: "evt-1", writerMethodsOnCheckDb: [] } });
     const { now, today, requestId } = res.data;
-    expect(requestId).toMatch(UUID);
+    expect(requestId).toBe(RID);
+    expect(uuid).not.toHaveBeenCalled(); // it mints no id of its own: the caller's requestId is the only one
     expect(today).toBe(todayUtc(now));
     expect(await nonces(t)).toEqual([expect.objectContaining({ nonce: NONCE, expiresAt: now + 600_000 })]);
     expect(await events(t)).toHaveLength(1);
@@ -736,7 +740,7 @@ describe("serviceMutation", () => {
     const logs = captureLogs();
     // deny would deny and checkCrash would throw: REPLAY for both proves check never ran
     for (const mode of ["allow", "deny", "checkCrash"]) {
-      expect(await t.mutation(probe.service, serviceArgs(mode, "evt-2"))).toEqual({ ok: false, code: "REPLAY" });
+      expect(await t.mutation(probe.service, serviceArgs(mode, "evt-2", `req-${mode}`))).toEqual({ ok: false, code: "REPLAY" });
     }
     expect(await snapshot(t)).toEqual(before);
     const lines = logs.filter((l) => l.event === "n8n.replay");
@@ -744,8 +748,8 @@ describe("serviceMutation", () => {
     for (const l of lines) {
       expect(Object.keys(l).sort()).toEqual(["_method", "at", "event", "eventId", "fn", "level", "requestId"]);
       expect(l).toMatchObject({ level: "warn", fn: "probe.service", eventId: "evt-2" });
-      expect(l.requestId).toMatch(UUID);
     }
+    expect(lines.map((l) => l.requestId)).toEqual(["req-allow", "req-deny", "req-checkCrash"]);
     expect(logs.filter((l) => l.event !== "n8n.replay")).toEqual([]);
     expect(JSON.stringify(logs)).not.toContain(NONCE);
   });
@@ -762,7 +766,7 @@ describe("serviceMutation", () => {
       expect.objectContaining({ level: "warn", fn: "probe.service", actor: "n8n", eventId: "evt-1", decision: "deny", code: "CONFLICT", reason: "probe service deny" }),
     ]);
     expect(deny[0]).not.toHaveProperty("actorId");
-    expect(deny[0].requestId).toMatch(UUID);
+    expect(deny[0].requestId).toBe(RID);
     // The deny committed the nonce: the same request in allow mode is now a replay.
     expect(await t.mutation(probe.service, serviceArgs("allow"))).toEqual({ ok: false, code: "REPLAY" });
   });
@@ -779,8 +783,7 @@ describe("serviceMutation", () => {
     await expectMasked(t.mutation(probe.service, serviceArgs(mode)), "S3CRET");
     expect(await snapshot(t)).toEqual(EMPTY);
     const lines = wrapperLines(logs);
-    expect(lines).toEqual([expect.objectContaining({ event, errorName, fn: "probe.service", level: "error" })]);
-    expect(lines[0].requestId).toMatch(UUID);
+    expect(lines).toEqual([expect.objectContaining({ event, errorName, fn: "probe.service", level: "error", requestId: RID })]);
     expect(logs.filter((l) => l.event === "authz.deny" || l.event === "n8n.replay")).toEqual([]);
     expect(JSON.stringify(logs)).not.toMatch(/probe bug|must not deny|S3CRET/);
     // The rollback proof: the same nonce is still unused, so a retry in allow mode goes through.
@@ -789,7 +792,7 @@ describe("serviceMutation", () => {
 
   it("the payload validator refuses a field the service did not declare; nothing is written", async () => {
     const t = makeProbeT();
-    await expect(t.mutation(probe.service, { nonce: NONCE, eventId: "evt-1", payload: { mode: "allow", extra: 1 } })).rejects.toThrow();
+    await expect(t.mutation(probe.service, { ...serviceArgs("allow"), payload: { mode: "allow", extra: 1 } })).rejects.toThrow();
     expect(await snapshot(t)).toEqual(EMPTY);
   });
 });
@@ -870,7 +873,10 @@ describe("n8nRoute", () => {
   const BAD_SIG = `v1=${"0".repeat(64)}`;
   const INVALID_UTF8 = new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]);
   const GENERIC = { 400: '{"error":"bad_request"}', 401: '{"error":"unauthorized"}', 500: '{"error":"server_error"}' } as const;
-  const REJECT_KEYS = ["_method", "at", "event", "level", "reason", "route", "status"];
+  const REJECT_KEYS = ["_method", "at", "event", "level", "reason", "requestId", "route", "status"];
+  // n8nRoute's first act is minting the request's one requestId; pinning it proves the same id flows into the mutation.
+  const ROUTE_RID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+  const pinRequestId = () => vi.spyOn(crypto, "randomUUID").mockReturnValueOnce(ROUTE_RID);
   const makeRouteT = () =>
     makeT({
       "../../convex/testProbe.ts": () => import("./probe"),
@@ -910,10 +916,35 @@ describe("n8nRoute", () => {
     expect(await res.json()).toMatchObject({ eventId: "evt-1", checkEventId: "evt-1" });
     expect(rejects(logs)).toEqual([]);
     await expectResponse(await post(t, body), 401, GENERIC[401]);
-    expect(rejects(logs)).toEqual([expect.objectContaining({ route: "probe.route", status: 401, reason: "replay", level: "warn" })]);
-    expect(logs.filter((l) => l.event === "n8n.replay")).toHaveLength(1);
+    const reject = rejects(logs);
+    expect(reject).toEqual([expect.objectContaining({ route: "probe.route", status: 401, reason: "replay", level: "warn" })]);
+    // One requestId joins the route's reject line to the mutation's replay line (ASVS 16.2.1).
+    const replay = logs.filter((l) => l.event === "n8n.replay");
+    expect(replay).toHaveLength(1);
+    expect(reject[0].requestId).toMatch(UUID);
+    expect(replay[0].requestId).toBe(reject[0].requestId);
     expect(await auditRows(t)).toHaveLength(1);
     expect(await events(t)).toHaveLength(1);
+  });
+
+  // serviceMutation mints no id of its own (its allow test pins that), so the route's one mint is the only id there is.
+  it("an allowed request: the audit row and run's ctx carry the requestId the route minted", async () => {
+    const t = makeRouteT();
+    const uuid = pinRequestId();
+    const res = await post(t, bodyFor({ mode: "allow" }));
+    expect(res.status).toBe(200);
+    expect(uuid).toHaveBeenCalledTimes(1);
+    expect(((await res.json()) as { requestId: string }).requestId).toBe(ROUTE_RID);
+    expect(await auditRows(t)).toEqual([expect.objectContaining({ requestId: ROUTE_RID, actor: "n8n", decision: "allow" })]);
+  });
+
+  it("an unknown field's name is signer-supplied, so the reject reason is just unknown_field and the name is never logged", async () => {
+    const t = makeRouteT();
+    const logs = captureLogs();
+    await expectResponse(await post(t, bodyFor({ mode: "allow", "alice@example.test": "x" })), 400, GENERIC[400]);
+    expect(rejects(logs)).toEqual([expect.objectContaining({ status: 400, reason: "unknown_field" })]);
+    expect(JSON.stringify(logs)).not.toContain("alice");
+    expect(await nonces(t)).toEqual([]);
   });
 
   it("a body of exactly MAX_BODY_BYTES is accepted", async () => {
@@ -934,7 +965,7 @@ describe("n8nRoute", () => {
     ["a valid signature over invalid UTF-8 → 400", { body: INVALID_UTF8 }, 400, "bad_utf8"],
     ["issuedAt 300 001 ms old → 401", { now: Date.now() - 300_001 }, 401, "stale"],
     ["another key ID → 401", { keyId: "n2c-0" }, 401, "unknown_key"],
-    ["an undeclared payload field → 400", { payload: { mode: "allow", extra: "x" } }, 400, "unknown_field:extra"],
+    ["an undeclared payload field → 400", { payload: { mode: "allow", extra: "x" } }, 400, "unknown_field"],
     ["a missing payload field → 400", { payload: {} }, 400, "missing_field:mode"],
     ["a payload field that fails its check → 400", { payload: { mode: "checkCrash" } }, 400, "bad_field:mode"],
     ["a check deny → 400 with the code as the reason", { payload: { mode: "deny" } }, 400, "CONFLICT"],
@@ -950,6 +981,9 @@ describe("n8nRoute", () => {
     const lines = rejects(logs);
     expect(lines).toEqual([expect.objectContaining({ route: "probe.route", status, reason, level: status === 500 ? "error" : "warn" })]);
     expect(Object.keys(lines[0]).sort()).toEqual(REJECT_KEYS);
+    // Every line of the request (reject, config_missing, deny, wrapper.*) carries the one requestId.
+    expect(lines[0].requestId).toMatch(UUID);
+    expect([...new Set(logs.map((l) => l.requestId))]).toEqual([lines[0].requestId]);
     expect(logs.some((l) => l.event === "n8n.config_missing")).toBe(reason === "config_missing");
     // A deny commits the nonce; every other rejection writes nothing.
     expect(await nonces(t)).toHaveLength(reason === "CONFLICT" ? 1 : 0);
@@ -962,13 +996,15 @@ describe("n8nRoute", () => {
     }
   });
 
-  it("a mutation throw is masked at both layers: one wrapper line from the mutation, one from the route", async () => {
+  it("a mutation throw is masked at both layers, and the reject line and both wrapper lines share the route's requestId", async () => {
     const t = makeRouteT();
     const logs = captureLogs();
+    pinRequestId();
     await expectResponse(await post(t, bodyFor({ mode: "runForeign" })), 500, GENERIC[500]);
-    expect(wrapperLines(logs).map((l) => [l.event, l.fn])).toEqual([
-      ["wrapper.foreign_convex_error", "probe.service"],
-      ["wrapper.unexpected_error", "probe.route"],
+    expect(wrapperLines(logs).map((l) => [l.event, l.fn, l.requestId])).toEqual([
+      ["wrapper.foreign_convex_error", "probe.service", ROUTE_RID],
+      ["wrapper.unexpected_error", "probe.route", ROUTE_RID],
     ]);
+    expect(rejects(logs)).toEqual([expect.objectContaining({ status: 500, reason: "unexpected_error", requestId: ROUTE_RID })]);
   });
 });

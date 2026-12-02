@@ -351,7 +351,8 @@ export function systemAction<A extends PropertyValidators, R>(def: {
 }
 
 export type ServiceResult<O> = { ok: true; data: O } | { ok: false; code: ErrorCode | "REPLAY" };
-type ServiceArgs<P> = { nonce: string; eventId: string; payload: P };
+// requestId is n8nRoute's, so the route's log lines, the mutation's log lines and the audit row share one id.
+type ServiceArgs<P> = { nonce: string; eventId: string; requestId: string; payload: P };
 // issuedAt is accepted up to WINDOW_MS either side of now, so a captured request stays fresh for at most two windows.
 const NONCE_TTL_MS = 2 * WINDOW_MS;
 
@@ -373,9 +374,8 @@ export function serviceMutation<A extends PropertyValidators, P extends Plan, O>
   ) => Promise<O>;
 }): RegisteredMutation<"internal", ServiceArgs<ObjectType<A>>, Promise<ServiceResult<O>>> {
   const m = internalMutation({
-    args: { nonce: v.string(), eventId: v.string(), payload: v.object(def.args) },
-    handler: async (ctx, { nonce, eventId, payload }: ServiceArgs<ObjectType<A>>): Promise<ServiceResult<O>> => {
-      const requestId = crypto.randomUUID();
+    args: { nonce: v.string(), eventId: v.string(), requestId: v.string(), payload: v.object(def.args) },
+    handler: async (ctx, { nonce, eventId, requestId, payload }: ServiceArgs<ObjectType<A>>): Promise<ServiceResult<O>> => {
       const now = Date.now();
       const today = todayUtc(now);
       const fn = def.action;
@@ -421,8 +421,9 @@ export function n8nRoute<P, O>(def: {
   optional?: string[];
 }): PublicHttpAction {
   const h = httpAction(async (ctx, request) => {
+    const requestId = crypto.randomUUID(); // one per request, passed to the mutation (ASVS 16.2.1)
     const reject = (status: keyof typeof GENERIC, reason: string) => {
-      log(status === 500 ? "error" : "warn", "n8n.reject", { route: def.action, status, reason });
+      log(status === 500 ? "error" : "warn", "n8n.reject", { requestId, route: def.action, status, reason });
       return respond(status, { error: GENERIC[status] });
     };
     // One catch for every step, so no throw reaches Convex's default error response.
@@ -432,7 +433,7 @@ export function n8nRoute<P, O>(def: {
       const key = process.env.LENDLOOP_N2C_KEY;
       const keyId = process.env.LENDLOOP_N2C_KEY_ID;
       if (!key || !keyId) {
-        log("error", "n8n.config_missing", { route: def.action });
+        log("error", "n8n.config_missing", { requestId, route: def.action });
         return reject(500, "config_missing");
       }
       if (!(await verifySignature(key, body, request.headers.get(SIGNATURE_HEADER)))) return reject(401, "bad_signature");
@@ -443,14 +444,19 @@ export function n8nRoute<P, O>(def: {
         return reject(400, "bad_utf8");
       }
       const parsed = parseSigned(text, { now: Date.now(), keyId, fields: def.fields, optional: def.optional });
-      if (!parsed.ok) return reject(parsed.layer === "envelope" ? 401 : 400, parsed.reason);
+      if (!parsed.ok) {
+        // An unknown field's name is signer-supplied text, so the reason drops it. missing_field:<k> and
+        // bad_field:<k> name a key from the route's own allow-list and stay.
+        const reason = parsed.reason.startsWith("unknown_field:") ? "unknown_field" : parsed.reason;
+        return reject(parsed.layer === "envelope" ? 401 : 400, reason);
+      }
       // The allow-list checked every field; the mutation's args validator checks them again.
       const { nonce, eventId } = parsed.env;
-      const res = await ctx.runMutation(def.mutation, { nonce, eventId, payload: parsed.payload as P });
+      const res = await ctx.runMutation(def.mutation, { nonce, eventId, requestId, payload: parsed.payload as P });
       if (!res.ok) return res.code === "REPLAY" ? reject(401, "replay") : reject(400, res.code);
       return respond(200, res.data);
     } catch (e) {
-      masked(e, crypto.randomUUID(), def.action);
+      masked(e, requestId, def.action);
       return reject(500, "unexpected_error");
     }
   });
