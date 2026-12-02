@@ -331,6 +331,12 @@ export const OPERATOR_FUNCTIONS: OperatorFn[] = [
 export type SystemFn = { fn: string; kind: "systemMutation" | "systemQuery" | "systemAction" | "serviceMutation"; trigger: string; rule: string };
 export const SYSTEM_FUNCTIONS: SystemFn[] = [
   {
+    fn: "jobs.daily",
+    kind: "systemMutation",
+    trigger: "Cron loan-jobs, daily at 00:15 UTC.",
+    rule: "One transaction per run. Escalation: approved loans with endDate <= today - 8 (day 8 of being overdue, after the day 1-7 reminders), until 200 are newly handled (the rest wait for the next run). Each gets one `overdue_escalation` outbox row for the lender, keyed `<loanId>:escalation`, so a loan is escalated once ever; a lender whose row is missing, suspended or anonymized gets a `skipped` row (lastError lender_inactive) and an escalation_skipped event instead. Expiry: `requested` loans with startDate < today, at most 200 per run (the rest wait for the next run): declined through the loan transition (decidedAt and closedAt set, version bump) with a request_expired notification for the borrower, whatever the borrower's state. One loans.expire audit row per loan (actor system, reason start date passed) and one jobs.daily row per run with the counts (escalated, skipped, expired), written even when all are 0. Outbox rows hold references only (ASVS 14.2.6).",
+  },
+  {
     fn: "outbox.sweep",
     kind: "systemMutation",
     trigger: "Cron outbox-sweep, every minute.",

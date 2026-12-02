@@ -11,6 +11,7 @@ export const vNotificationKind = v.union(
   v.literal("loan_cancelled"),
   v.literal("loan_cancelled_by_admin"),
   v.literal("overdue_escalation"),
+  v.literal("request_expired"),
 );
 export type NotificationKind = Infer<typeof vNotificationKind>;
 

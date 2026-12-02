@@ -5,5 +5,6 @@ import { internal } from "./_generated/api";
 const crons = cronJobs();
 
 crons.interval("outbox-sweep", { minutes: 1 }, internal.outbox.sweep, {});
+crons.daily("loan-jobs", { hourUTC: 0, minuteUTC: 15 }, internal.jobs.daily, {});
 
 export default crons;
