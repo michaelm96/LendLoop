@@ -1,0 +1,317 @@
+// Compose-stack plumbing for the integration tests and tests/e2e/automation.spec.ts (Task 8). The HMAC keys are read
+// from .env here and nowhere else, held in memory and never printed: callers name a key, they never see it. Every
+// external command gets an args array (no shell). Mailpit is shared and noisy (R17), so a test reads its emails only
+// through mailTo, scoped to its own recipient AND a marker it controls (a unique tool name in the subject).
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ConvexHttpClient } from "convex/browser";
+import { api } from "../../convex/_generated/api";
+import { addDays } from "../../convex/lib/dates";
+import { SIGNATURE_HEADER, buildBody, hmacHex } from "../../convex/lib/signing";
+import { clerkApi, convexAs, newPassword, newSecret } from "../e2e/harness";
+
+export const NOTIFY_URL = "http://127.0.0.1:5678/webhook/lendloop-notify";
+export const SITE = "http://127.0.0.1:3211"; // Convex HTTP actions
+const MAILPIT = "http://127.0.0.1:8025/api/v1";
+export const C2N_ID = "c2n-1"; // fixed: setup-automation.sh refuses any other key id
+export const N2C_ID = "n2c-1";
+export const OPS = "ops@lendloop.test";
+export const NOREPLY = "noreply@lendloop.test";
+export const OVERDUE_WORKFLOW = "LendLoop - daily overdue reminders";
+export const NOTIFY_WORKFLOW = "LendLoop - request notification";
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// Polls `probe` until it returns something other than undefined; a bounded wait, never a fixed sleep.
+export async function until<T>(what: string, timeoutMs: number, probe: () => T | undefined | Promise<T | undefined>, everyMs = 2_000): Promise<T> {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await probe();
+    if (v !== undefined) return v;
+    if (Date.now() > end) throw new Error(`timed out after ${timeoutMs / 1000} s waiting for ${what}`);
+    await sleep(everyMs);
+  }
+}
+
+// ---- .env keys and signed requests ----
+export type KeyName = "LENDLOOP_C2N_KEY" | "LENDLOOP_N2C_KEY";
+let keys: Map<string, string> | undefined;
+function key(name: KeyName): string {
+  keys ??= new Map(
+    readFileSync(".env", "utf8")
+      .split("\n")
+      .map((l) => /^(LENDLOOP_[A-Z0-9_]+_KEY)=([0-9a-f]{64})$/.exec(l.trim()))
+      .filter((m) => m !== null)
+      .map((m) => [m[1], m[2]]), // the last line wins, as in setup-automation.sh
+  );
+  const k = keys.get(name);
+  if (k === undefined) throw new Error(`${name} is not set in .env: run scripts/gen-automation-keys.sh`);
+  return k;
+}
+
+export const sign = async (keyName: KeyName, body: string | Uint8Array<ArrayBuffer>) => `v1=${await hmacHex(key(keyName), body)}`;
+
+export type Reply = { status: number; type: string | null; text: string };
+export async function post(url: string, body: string | Uint8Array<ArrayBuffer>, signature?: string): Promise<Reply> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (signature !== undefined) headers[SIGNATURE_HEADER] = signature;
+  const res = await fetch(url, { method: "POST", headers, body, redirect: "manual" });
+  return { status: res.status, type: res.headers.get("content-type"), text: await res.text() };
+}
+// Status and parsed body, for toEqual against the generic replies.
+export const reply = (r: Reply) => ({ status: r.status, body: JSON.parse(r.text) as unknown });
+
+export async function signedPost(url: string, keyName: KeyName, keyId: string, payload: { eventId: string } & Record<string, unknown>, now = Date.now()) {
+  const { eventId, ...fields } = payload;
+  const body = buildBody(keyId, eventId, fields, now);
+  const signature = await sign(keyName, body);
+  return { ...(await post(url, body, signature)), body, signature };
+}
+
+// A C2N notification payload Verify accepts; tests override what they're about.
+export const notifyPayload = (o: { eventId: string } & Record<string, unknown>) => ({
+  kind: "request_created",
+  recipientEmail: "nobody@lendloop.test",
+  recipientDisplayName: "Probe",
+  counterpartyDisplayName: "Probe",
+  toolName: "Probe",
+  startDate: "2026-12-03",
+  endDate: "2026-12-04",
+  status: "requested",
+  attempt: 1,
+  ...o,
+});
+
+// ---- Mailpit ----
+type Addr = { Name: string; Address: string };
+export type Mail = { ID: string; From: Addr; To: Addr[]; Subject: string; Snippet: string };
+export type Message = { From: Addr; To: Addr[]; Cc: Addr[] | null; Bcc: Addr[] | null; ReplyTo: Addr[] | null; Subject: string; Text: string };
+
+async function mailpit(path: string, init?: RequestInit): Promise<Response> {
+  const r = await fetch(`${MAILPIT}${path}`, init);
+  if (!r.ok) throw new Error(`Mailpit ${init?.method ?? "GET"} ${path}: ${r.status}`);
+  return r;
+}
+export const clearMail = async () => void (await mailpit("/messages", { method: "DELETE" }));
+export const mail = async () => ((await (await mailpit("/messages?limit=1000")).json()) as { messages: Mail[] }).messages;
+// Text with SMTP's CRLF line ends turned into LF.
+export async function message(id: string): Promise<Message> {
+  const m = (await (await mailpit(`/message/${id}`)).json()) as Message;
+  return { ...m, Text: m.Text.replace(/\r\n/g, "\n") };
+}
+
+const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+// This test's emails: addressed to `to` and carrying `marker` in the subject.
+export const mailTo = async (to: string, marker: string) => (await mail()).filter((m) => m.To.some((a) => same(a.Address, to)) && m.Subject.includes(marker));
+
+export const waitForMail = (to: string, marker: string, timeoutMs = 120_000, count = 1) =>
+  until(`${count} email(s) to ${to} about ${marker}`, timeoutMs, async () => {
+    const m = await mailTo(to, marker);
+    return m.length >= count ? m : undefined;
+  });
+
+// The count stays exactly `count` for `ms`: fails on the first extra (or missing) email.
+export async function mailStays(to: string, marker: string, count: number, ms: number): Promise<void> {
+  const end = Date.now() + ms;
+  do {
+    const n = (await mailTo(to, marker)).length;
+    if (n !== count) throw new Error(`expected exactly ${count} email(s) to ${to} about ${marker}, got ${n}`);
+    await sleep(2_000);
+  } while (Date.now() < end);
+}
+
+// Every address anywhere in the raw message (headers and body; quoted-printable soft breaks joined). Message-ID is
+// left out: it is an id in address form (<uuid@lendloop.test>), not anyone's address.
+export async function addressesIn(id: string): Promise<string[]> {
+  const raw = (await (await mailpit(`/message/${id}/raw`)).text()).replace(/=\r?\n/g, "");
+  const kept = raw
+    .split(/\r?\n/)
+    .filter((l) => !/^message-id:/i.test(l))
+    .join("\n");
+  return [...new Set((kept.match(/[^\s<>()[\]\\,;:"@]+@[^\s<>()[\]\\,;:"@]+/g) ?? []).map((a) => a.toLowerCase()))].sort();
+}
+
+// ---- docker compose ----
+const cmd = (file: string, args: string[]) => execFileSync(file, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 << 20 });
+export const compose = (...args: string[]) => cmd("docker", ["compose", ...args]);
+
+const convexUp = () =>
+  until("Convex /version", 120_000, async () => {
+    try {
+      return (await fetch("http://127.0.0.1:3210/version")).ok ? true : undefined;
+    } catch {
+      return undefined;
+    }
+  });
+export const ALL_SERVICES = ["convex-backend", "n8n", "n8n-runners", "mailpit"];
+// Starts what is stopped and waits for health (a no-op for running services); Convex also until /version answers.
+export async function restore(...services: string[]): Promise<void> {
+  compose("up", "-d", "--wait", ...services);
+  if (services.includes("convex-backend")) await convexUp();
+}
+
+// ---- Convex CLI (the deployment admin key from .env.local) ----
+export function convexRun<T = unknown>(fn: string, args: Record<string, unknown> = {}): T {
+  const out = cmd("npx", ["convex", "run", fn, JSON.stringify(args)]).trim();
+  return (out === "" ? null : JSON.parse(out)) as T;
+}
+export const convexData = <T>(table: string, limit = 300): T[] =>
+  cmd("npx", ["convex", "data", table, "--limit", String(limit), "--format", "jsonLines"])
+    .split("\n")
+    .filter((l) => l.trim() !== "")
+    .map((l) => JSON.parse(l) as T);
+
+export function convexImport(table: string, docs: object[]): void {
+  const dir = mkdtempSync(join(tmpdir(), "lendloop-seed-"));
+  try {
+    const file = join(dir, `${table}.jsonl`);
+    writeFileSync(file, docs.map((d) => JSON.stringify(d)).join("\n") + "\n");
+    cmd("npx", ["convex", "import", "--table", table, "--append", file]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+export type OutboxRow = { _id: string; eventKey: string; kind: string; loanId: string; status: string; attempts: number; lastError?: string };
+export const outboxFor = (loanId: string, kind: string) => convexData<OutboxRow>("outbox").filter((r) => r.loanId === loanId && r.kind === kind);
+export type Reminder = { loanId: string; forDate: string; status: string; executionId: string };
+export type AutomationEvent = { kind: string; detail: string; at: number };
+
+// ---- n8n ----
+const n8nSql = (sql: string) => compose("exec", "-T", "n8n-postgres", "psql", "-U", "n8n", "-d", "n8n", "-tAc", sql).trim();
+export type Execution = { id: number; workflowId: string; mode: string; status: string };
+export const lastExecutionId = () => Number(n8nSql("select coalesce(max(id), 0) from execution_entity"));
+export const executionsAfter = (id: number): Execution[] =>
+  n8nSql(`select id, "workflowId", mode, status from execution_entity where id > ${Math.trunc(id)} order by id`)
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => {
+      const [i, workflowId, mode, status] = l.split("|");
+      return { id: Number(i), workflowId, mode, status };
+    });
+export const workflowIds = () =>
+  compose("exec", "-T", "n8n", "n8n", "list:workflow")
+    .split("\n")
+    .filter((l) => /^\w+\|/.test(l))
+    .map((l) => l.split("|")[0])
+    .sort();
+// Only the row count: never export or print credential data.
+export const credentialCount = () => Number(n8nSql("select count(*) from credentials_entity"));
+
+export type OverdueLoan = { loanId: string; borrowerEmail: string; borrowerDisplayName: string; toolName: string; endDate: string };
+export type OverdueRun = {
+  exitCode: number;
+  execution?: Execution; // this run's row in n8n
+  errorRuns: Execution[]; // error-workflow executions started during it
+  list?: { forDate: string; loans: OverdueLoan[] }; // what /n8n/overdue returned (a successful run only)
+  items: Record<string, number[]>; // items per output, per node (a successful run only)
+};
+
+// Runs lendloopOverdue1 now through its Manual Trigger (R15). `n8n execute` is a second n8n process in the container:
+// the server already holds the task broker port and the external runner, so it gets its own broker port and an
+// internal JS runner allowed only `crypto`, as the external one is (infra/n8n/n8n-task-runners.json). Same workflow,
+// credentials and Convex routes as the schedule. The CLI exits as soon as the run ends, which cuts off an error
+// workflow it started (left `running`, later `crashed`): for a CLI run, an error-mode execution appearing is the
+// evidence of a failure, never a Convex event or an ops@ email.
+export function runOverdue(): OverdueRun {
+  const before = lastExecutionId();
+  const env = ["N8N_RUNNERS_MODE=internal", "N8N_RUNNERS_BROKER_PORT=5690", "NODE_FUNCTION_ALLOW_BUILTIN=crypto"].flatMap((e) => ["-e", e]);
+  const r = spawnSync("docker", ["compose", "exec", "-T", ...env, "n8n", "n8n", "execute", "--id=lendloopOverdue1", "--rawOutput"], {
+    encoding: "utf8",
+    maxBuffer: 64 << 20,
+    timeout: 240_000,
+  });
+  const after = executionsAfter(before);
+  const run: OverdueRun = {
+    exitCode: r.status ?? -1,
+    execution: after.find((e) => e.workflowId === "lendloopOverdue1" && e.mode === "cli"),
+    errorRuns: after.filter((e) => e.workflowId === "lendloopErrorWf1"),
+    items: {},
+  };
+  const at = r.stdout.indexOf("\n{\n"); // --rawOutput prints the run as JSON after n8n's start-up lines
+  if (run.exitCode !== 0 || at < 0) return run;
+  type NodeRun = { data?: { main: ({ json: unknown }[] | null)[] } };
+  const runData = (JSON.parse(r.stdout.slice(at + 1)) as { data: { resultData: { runData: Record<string, NodeRun[]> } } }).data.resultData.runData;
+  run.items = Object.fromEntries(Object.entries(runData).map(([n, runs]) => [n, (runs[0].data?.main ?? []).map((o) => o?.length ?? 0)]));
+  run.list = runData["List overdue"]?.[0].data?.main[0]?.[0]?.json as OverdueRun["list"];
+  return run;
+}
+
+// n8n is back and its Code nodes run again (the runners reconnected): a signed claim for an already delivered row is
+// answered 409. An unsigned 401 proves nothing here (a crashed Verify answers 401 too); a 404 means the webhook isn't
+// registered yet. The refused claim changes nothing and fires no error workflow.
+export async function n8nReady(timeoutMs = 90_000): Promise<void> {
+  const row = convexData<OutboxRow>("outbox").find((r) => r.status === "delivered");
+  if (row === undefined) throw new Error("no delivered outbox row to probe n8n with");
+  await until("n8n to verify and refuse a claim for a delivered row (409)", timeoutMs, async () => {
+    try {
+      return (await signedPost(NOTIFY_URL, "LENDLOOP_C2N_KEY", C2N_ID, notifyPayload({ eventId: row.eventKey }))).status === 409 ? true : undefined;
+    } catch {
+      return undefined; // not listening yet
+    }
+  });
+}
+
+// ---- users ----
+// A real Clerk user (+clerk_test, TOTP enrolled like the E2E harness users) with a session created through the
+// Backend API, so these tests need no browser or app: its token carries sts "active" and aud "convex" like a
+// browser session's (probe c). The Convex row comes from users.ensure, as in global-setup.ts.
+export type ApiUser = { email: string; displayName: string; clerkId: string; sessionId: string; convexId: string };
+export async function apiUser(label: string, runId: string, created: string[]): Promise<ApiUser> {
+  const clerk = clerkApi();
+  const email = `int-${label}-${runId}+clerk_test@example.com`;
+  const displayName = `Int${label}${runId}`;
+  const u = await clerk.users.createUser({ emailAddress: [email], password: newPassword(), firstName: displayName, totpSecret: newSecret() });
+  created.push(u.id); // deleted in afterAll even if a later step fails
+  const { id: sessionId } = await clerk.sessions.createSession({ userId: u.id });
+  const user: ApiUser = { email, displayName, clerkId: u.id, sessionId, convexId: "" };
+  const ensured = await (await as(user)).mutation(api.users.ensure, {});
+  if (!ensured.ok) throw new Error(`users.ensure failed for ${label}: ${ensured.code}`);
+  const row = convexData<{ _id: string; email?: string }>("users", 50).find((r) => r.email === email);
+  if (row === undefined) throw new Error(`no Convex user row for ${label}`);
+  user.convexId = row._id;
+  return user;
+}
+// A fresh session token each call (they live 60 s), so a long test never sends an expired one.
+export const as = async (u: Pick<ApiUser, "sessionId">): Promise<ConvexHttpClient> => convexAs((await clerkApi().sessions.getToken(u.sessionId, "")).jwt);
+
+// An approved loan that ended two days ago, between two imported users with unique @lendloop.test emails (probe b:
+// `npx convex import --append`, ids read back by unique email and tool name). Nothing is enqueued: no request emails.
+export type Seeded = { lenderId: string; borrowerId: string; borrowerEmail: string; borrowerName: string; toolName: string; loanId: string; endDate: string };
+export function seedOverdueLoan(marker: string, today: string): Seeded {
+  const now = Date.now();
+  const user = (role: string) => ({
+    tokenIdentifier: `seed|${marker}-${role}`, // no Clerk token can carry it: nobody signs in as a seeded user
+    clerkUserId: `seed_${marker}_${role}`,
+    role: "user",
+    trustedLender: false,
+    displayName: `Seed ${role} ${marker}`,
+    email: `${role}-${marker}@lendloop.test`,
+    createdAt: now,
+    lastSeenAt: now,
+  });
+  convexImport("users", [user("lender"), user("borrower")]);
+  const users = convexData<{ _id: string; email?: string }>("users", 50);
+  const idOf = (email: string) => users.find((u) => u.email === email)?._id ?? fail(`seeded user ${email} not found`);
+  const [lenderId, borrowerId] = [idOf(`lender-${marker}@lendloop.test`), idOf(`borrower-${marker}@lendloop.test`)];
+  const toolName = `Remind ${marker}`;
+  convexImport("tools", [{ ownerId: lenderId, name: toolName, category: "power_tools", condition: "good", description: "Task 8 seed", createdAt: now, updatedAt: now }]);
+  const toolId = convexData<{ _id: string; name: string }>("tools", 50).find((t) => t.name === toolName)?._id ?? fail("seeded tool not found");
+  const endDate = addDays(today, -2);
+  convexImport("loans", [{ toolId, lenderId, borrowerId, startDate: addDays(today, -4), endDate, status: "approved", decidedAt: now, version: 2 }]);
+  const loanId = convexData<{ _id: string; toolId: string }>("loans", 50).find((l) => l.toolId === toolId)?._id ?? fail("seeded loan not found");
+  return { lenderId, borrowerId, borrowerEmail: `borrower-${marker}@lendloop.test`, borrowerName: `Seed borrower ${marker}`, toolName, loanId, endDate };
+}
+
+// Operator cleanup: close the loan if it is still open, then anonymize both users (README "operator commands").
+export function cleanupSeeded(s: Seeded): void {
+  const loan = convexData<{ _id: string; status: string }>("loans", 300).find((l) => l._id === s.loanId);
+  if (loan?.status === "approved") convexRun("internal/admin:closeLoan", { loanId: s.loanId, outcome: "returned" });
+  for (const userId of [s.borrowerId, s.lenderId]) convexRun("internal/admin:anonymizeUser", { userId });
+}
+
+function fail(why: string): never {
+  throw new Error(why);
+}

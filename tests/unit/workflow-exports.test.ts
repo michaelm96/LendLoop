@@ -486,6 +486,15 @@ describe("workflow settings", () => {
     expect(t.parameters.misfirePolicy).toBe("coalesce_owner");
     expect((t.parameters.rule as { interval: Json[] }).interval).toEqual([{ field: "days", daysInterval: 1, triggerAtHour: 8, triggerAtMinute: 0 }]);
   });
+  it("overdue: the Manual Trigger (R15, for `n8n execute` only) starts the same run as the schedule, and only there", () => {
+    const w = wf(OVERDUE);
+    const [t, ...more] = ofType(w, "manualTrigger");
+    expect(more).toHaveLength(0);
+    expect([t.name, t.typeVersion, t.parameters, t.credentials]).toEqual(["Run now (operator CLI)", 1, {}, undefined]);
+    expect(outputs(w, t.name)).toEqual([[{ node: "Sign list", type: "main", index: 0 }]]);
+    expect(inbound(w, "Sign list").map((e) => `${e.from}#${e.output}`).sort()).toEqual(["Daily 08:00 UTC#0", "Run now (operator CLI)#0"]);
+    expect(workflows.filter((x) => ofType(x, "manualTrigger").length > 0).map((x) => x.id)).toEqual([OVERDUE]);
+  });
   it("the error reporter starts at an Error Trigger", () => {
     expect(ofType(wf(ERRORS), "errorTrigger")).toHaveLength(1);
   });

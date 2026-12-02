@@ -139,6 +139,16 @@ The production build **requires the Convex backend to be running**, because `/` 
 
 ## 7. Tests
 
-- `npm test`: unit and integration tests (Vitest).
-- `npm run test:e2e`: Playwright. Needs the stack running and `CLERK_SECRET_KEY` in `.env.local`. It creates and deletes `+clerk_test` users in your Clerk dev instance and takes about 3 minutes.
+- `npm test`: unit tests and the Convex function tests (Vitest, convex-test).
+- `npm run test:e2e`: Playwright. Needs the stack running, automation set up (section 3) and `CLERK_SECRET_KEY` in `.env.local`. It creates and deletes `+clerk_test` users in your Clerk dev instance. `tests/e2e/automation.spec.ts` follows each notification from the UI to its email in Mailpit, stopping n8n for one case, so the run takes about 8 minutes.
+- `npm run test:integration`: the live compose stack (`tests/integration`): both signed directions between Convex and n8n, the outbox and reminder paths, and Mailpit, n8n or Convex down. Needs the same setup as the E2E tests, but not the app. It stops and starts services, clears Mailpit, seeds rows with `npx convex import` and removes them with `closeLoan` and `anonymizeUser`, and takes about 10 minutes. Run it on its own, never alongside Playwright. It is not part of `check`.
 - `npm run check`: lint, typecheck, unit tests and E2E in one command.
+
+Running the overdue workflow by hand, as the integration tests do (its Manual Trigger exists for this; n8n's own task broker port and runner are taken by the server, hence the overrides):
+
+```bash
+docker compose exec -T -e N8N_RUNNERS_MODE=internal -e N8N_RUNNERS_BROKER_PORT=5690 -e NODE_FUNCTION_ALLOW_BUILTIN=crypto \
+  n8n n8n execute --id=lendloopOverdue1
+```
+
+If a run started this way fails, the CLI exits before its error workflow finishes, so nothing reaches Convex or `ops@lendloop.test`: check the exit code (1 on failure).

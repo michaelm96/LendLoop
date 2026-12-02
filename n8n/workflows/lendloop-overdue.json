@@ -27,6 +27,17 @@
       }
     },
     {
+      "id": "c8e59506-9ed5-4347-977c-5c9fc12d9534",
+      "position": [
+        0,
+        400
+      ],
+      "name": "Run now (operator CLI)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "parameters": {}
+    },
+    {
       "id": "90f01671-bf8f-42d6-ac30-b476ec65f5ba",
       "position": [
         220,
@@ -442,6 +453,17 @@
   ],
   "connections": {
     "Daily 08:00 UTC": {
+      "main": [
+        [
+          {
+            "node": "Sign list",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (operator CLI)": {
       "main": [
         [
           {
