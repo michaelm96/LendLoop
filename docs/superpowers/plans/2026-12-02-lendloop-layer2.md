@@ -649,7 +649,7 @@ Still unverified, so each has a probe step and a named fallback:
 ### Task 8: Integration tests against the compose stack
 
 **Files:**
-- Create: `vitest.integration.config.ts` (Node environment, `include: ["tests/integration/**/*.int.test.ts"]`, `testTimeout: 300_000`), `tests/integration/helpers.ts`, `tests/integration/automation.int.test.ts`
+- Create: `vitest.integration.config.ts` (Node environment, `include: ["tests/integration/**/*.int.test.ts"]`, `testTimeout: 300_000`), `tests/integration/helpers.ts`, `tests/integration/automation.int.test.ts`, `tests/e2e/automation.spec.ts` (browser E2E, owner decision 2026-12-02)
 - Modify: `package.json` (script `"test:integration": "vitest run -c vitest.integration.config.ts"`, which is deliberately **not** part of `check`), `README.md` (tests section)
 
 **Interfaces:**
@@ -687,8 +687,22 @@ Still unverified, so each has a probe step and a named fallback:
      1. Stop n8n, then trigger a request.
      2. Within 150 s the row is `pending` with `lastError` `network` or `timeout`.
      3. Start n8n. The email arrives within 240 s.
-- [ ] **Step 3: Run** `docker compose up -d --wait`, `npx convex dev --once` and `scripts/setup-automation.sh`, then `rtk proxy npm run test:integration`. Expected: PASS. A test that can't pass on the real stack goes back to the owning task, never to a weaker assertion.
-- [ ] **Step 4: Commit:** `test: compose integration tests for both automation directions`.
+  7. **Real-backend checks carried from Task 5:** a signed request whose `workflow` field holds a lone surrogate (`"a\uD800"`) → 400, never 500.
+- [ ] **Step 3: Write the browser E2E `tests/e2e/automation.spec.ts`** (owner decision 2026-12-02: user-visible backend flows get a browser test, covering the happy path AND the edge cases).
+  - **Setup:** use the existing Playwright setup (`global-setup.ts`, the harness users with two-factor, `storageState`). Clear Mailpit before each test; in a `finally`, always make sure n8n and Mailpit are running again.
+  - **Happy path:**
+    1. The borrower requests a tool in the browser UI.
+    2. The lender gets exactly one `request_created` email. The recipient is the lender, the subject matches the kind, and the body names the tool and the borrower's display name. No other email address appears anywhere in the message.
+    3. The outbox row is `delivered`.
+    4. The lender approves in the UI, and the borrower gets exactly one `request_approved` email.
+  - **Edge cases:**
+    - **Double-click Request:** exactly one loan and exactly one email.
+    - **The borrower cancels the request:** the lender gets exactly one `request_cancelled` email.
+    - **The lender declines:** the borrower gets exactly one `request_declined` email and no `request_approved`.
+    - **n8n is stopped when the request is made:** the UI request still succeeds at once, nothing arrives while n8n is down, and exactly one email arrives after n8n restarts.
+  - **Wait bound:** wait for an email with a bounded poll of the Mailpit API (≤ 120 s, or ≤ 240 s in the n8n-down case), never a fixed sleep.
+- [ ] **Step 4: Run** `docker compose up -d --wait`, `npx convex dev --once` and `scripts/setup-automation.sh`, then `rtk proxy npm run test:integration` and `npx playwright test`. Expected: both PASS. The existing 23 E2E tests must stay green. A test that can't pass on the real stack goes back to the owning task, never to a weaker assertion.
+- [ ] **Step 5: Commit:** `test: compose integration and browser E2E tests for both automation directions`.
 
 ---
 **Cut line.** Everything the posting requires from n8n is done here. Layer 3 can start from this point. Tasks 9–11 continue Layer 2 (see Decision 9).
