@@ -9,6 +9,7 @@ import { test as base, expect, type Page } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
+import { convexImport } from "../integration/helpers";
 import { clerkApi, convexAs, deniedCode, openApp, readRun, runUser, signIn, statePath, tokenOf, totp, type Role } from "./harness";
 
 // `as(role, path)` opens the app in that user's saved session (`null`: signed out); every context closes after the test.
@@ -324,6 +325,11 @@ test("Convex rejects a pending (MFA not enrolled) session token", async ({ as })
 });
 
 test("no serious accessibility violations", async ({ as }) => {
+  test.setTimeout(120_000); // six page loads and scans, plus one `npx convex import` (a CLI start-up)
+  // F-13: one failure event, so the scan always covers the failures table, whatever other spec files ran first. Seeded
+  // with the operator CLI's import, as the integration seeds are; n8n_error carries no loan in production either.
+  const marker = `e2e-a11y-${runId()}`;
+  convexImport("automationEvents", [{ kind: "n8n_error", source: "n8n", detail: `workflow=E2E seed node=a11y error=E2ESeed execution=${marker}`, at: Date.now() }]);
   const pages: [Role | null, string][] = [
     [null, "/"],
     ["lender", "/tools"],
@@ -336,8 +342,12 @@ test("no serious accessibility violations", async ({ as }) => {
     const page = await as(role, path);
     // Scan real content, not the loading state.
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
-    // F-13: the admin page's Automation health section is on the page, so the scan covers it.
-    if (path === "/admin") await expect(page.getByRole("heading", { level: 2, name: "Automation health" })).toBeVisible();
+    // F-13: the admin page's Automation health section, with the seeded failure's row, is on the page when axe scans it.
+    if (path === "/admin") {
+      await expect(page.getByRole("heading", { level: 2, name: "Automation health" })).toBeVisible();
+      const failures = page.getByRole("table", { name: "Recent automation failures, newest first" });
+      await expect(failures.getByRole("row").filter({ hasText: marker })).toHaveCount(1);
+    }
     await expect(page.getByText("Loading…")).toHaveCount(0);
     const { violations } = await new AxeBuilder({ page }).analyze();
     const serious = violations

@@ -994,15 +994,40 @@ describe("overdue", () => {
     for (const s of [IDENTITIES.owner.email, IDENTITIES.owner.name, w.users.owner, borrowerId, w.toolId]) expect(json).not.toContain(s);
   });
 
-  it("excludes an anonymized borrower, one with no email, and one whose row is gone", async () => {
+  // R41: a stored address n8n refuses (kept from before users.ensure applied the rule) is no address: Compose would throw
+  // on it, and every daily run of the 7-day window would record reminder_failed.
+  it("excludes an anonymized borrower, one with no email, one whose stored address n8n refuses, and one whose row is gone; lists each address at the edge of the rule", async () => {
     const w = await world();
     const anonymized = await insertUser(w, { anonymizedAt: T0, email: "stale@example.test" }); // an email left behind
     const noEmail = await insertUser(w, { displayName: "No Mail" });
     const gone = await insertUser(w, { email: "gone@example.test" });
-    for (const borrowerId of [anonymized, noEmail, gone]) await insertLoan(w, day(-2), { borrowerId });
+    const refused = [];
+    for (const [, email] of REFUSED_ADDRESSES) refused.push(await insertUser(w, { email }));
+    const edge = [];
+    for (const [, email] of EDGE_ADDRESSES) edge.push(await insertUser(w, { email }));
+    for (const borrowerId of [anonymized, noEmail, gone, ...refused, ...edge]) await insertLoan(w, day(-2), { borrowerId });
     await w.t.run((ctx) => ctx.db.delete(gone));
     await insertLoan(w, day(-2));
-    expect((await list(w)).loans.map((l) => l.borrowerEmail)).toEqual([IDENTITIES.other.email]);
+    // Same endDate, so the list keeps insertion order.
+    expect((await list(w)).loans.map((l) => l.borrowerEmail)).toEqual([...EDGE_ADDRESSES.map(([, a]) => a), IDENTITIES.other.email]);
+  });
+
+  it("a borrower whose stored address n8n refuses takes no slot of the 200: 199 listable stay uncapped, a 200th caps", async () => {
+    const w = await world();
+    const refusedBorrower = await insertUser(w, { email: '"pat"@example.test' });
+    const refusedLoan = await insertLoan(w, day(-7), { borrowerId: refusedBorrower }); // the oldest, so it is scanned first
+    for (let i = 0; i < 199; i++) await insertLoan(w, day(-2));
+    const r = await list(w);
+    expect(r.loans).toHaveLength(199);
+    expect(r.loans.map((l) => l.loanId)).not.toContain(refusedLoan);
+    expect((await all(w.t, "automationEvents")).filter((e) => e.kind === "overdue_capped")).toEqual([]);
+    await insertLoan(w, day(-1));
+    const full = await list(w, T1 + 1_000);
+    expect(full.loans).toHaveLength(200);
+    expect(full.loans.map((l) => l.loanId)).not.toContain(refusedLoan);
+    expect((await all(w.t, "automationEvents")).filter((e) => e.kind === "overdue_capped")).toHaveLength(1);
+    const counts = (await auditRows(w.t)).filter((a) => a.action === "n8n.list_overdue").map((a) => a.reason);
+    expect(counts).toEqual(["count=199", "count=200"]);
   });
 
   it("excludes a loan whose tool row is gone: the count is of listed loans, and it takes no slot of the 200", async () => {

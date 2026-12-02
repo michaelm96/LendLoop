@@ -3,7 +3,7 @@
 // (more where its own poll bounds add up to more) and
 // polls the Mailpit API with a bound (never a fixed sleep). Only notify-lender and notify-borrower act here, so nothing
 // mixes with flows.spec.ts; every email count is scoped to this test's recipient and its own tool name (R17).
-import { test as base, expect, type Page } from "@playwright/test";
+import { test as base, errors, expect, type Page } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
 import { NOREPLY, addressesIn, clearMail, compose, mailStays, mailTo, message, n8nReady, outboxFor, restore, until, waitForMail } from "../integration/helpers";
@@ -83,13 +83,22 @@ async function oneEmail(to: string, subject: string, timeoutMs = 120_000) {
 // F-12: the party's loan row shows `text` in its automation activity. A bounded poll that reloads the page each time, so
 // the text comes from a fresh query, not only from the live subscription. One probe takes at most 15 s (10 s load +
 // 5 s for the row); `until` may pass its deadline check just before 30 s, sleep 2 s, then probe once more: 47 s per call.
+// Only a timeout (the page or the row not there yet) retries; anything else fails at once with its own message: a
+// failed navigation, or not exactly one row for the tool.
 const ACTIVITY_POLL_MS = 30_000;
 const rowShows = (page: Page, path: "/incoming" | "/requests", tool: Tool, text: string) =>
   until(`${path} to show "${text}" on ${tool.name}`, ACTIVITY_POLL_MS, async () => {
-    await page.goto(path, { timeout: 10_000 });
     const row = page.getByRole("main").getByRole("listitem").filter({ hasText: tool.name });
-    const shown = await row.textContent({ timeout: 5_000 }).catch(() => null);
-    return shown?.includes(text) ? true : undefined;
+    try {
+      await page.goto(path, { timeout: 10_000 });
+      await row.first().waitFor({ timeout: 5_000 }); // the list loads after the page
+    } catch (e) {
+      if (e instanceof errors.TimeoutError) return undefined;
+      throw e;
+    }
+    const texts = await row.allTextContents(); // no wait: the list is loaded
+    if (texts.length !== 1) throw new Error(`expected exactly one ${path} row for ${tool.name}, found ${texts.length}`);
+    return texts[0].includes(text) ? true : undefined;
   });
 
 const delivered = (loanId: string, kind: string) =>
@@ -99,9 +108,13 @@ const delivered = (loanId: string, kind: string) =>
   });
 
 test("request then approve: one email each, to the right person, naming the tool and the other party only", async ({ as }) => {
-  // poll bounds: 2 x (120 s email + 60 s delivered) + 2 x 10 s holds + 2 x 47 s activity rows (30 s poll + 2 s sleep +
-  // 15 s last probe) = 474 s, plus the UI = 510 s
-  test.setTimeout(510_000);
+  // Poll bounds, every poll counted one way. `until`: its bound + one 2 s sleep + one last probe. `mailStays`: its span +
+  // one last probe + one 2 s sleep. Probe allowances: a Mailpit read 1 s and an `npx convex data` read 10 s (the helpers
+  // set no timeout), a rowShows probe 15 s (enforced).
+  //   per side: email 120+2+1 = 123 s, delivered 60+2+10 = 72 s, activity row 30+2+15 = 47 s = 242 s; two sides = 484 s
+  //   holds: 2 x (10+1+2) = 26 s; all polls = 510 s
+  // Plus 40 s for the UI, the hooks and the four Mailpit reads outside a poll = 550 s.
+  test.setTimeout(550_000);
   const [lender, borrower] = [runUser(LENDER), runUser(BORROWER)];
   const lenderPage = await as(LENDER);
   const tool = await lenderTool(lenderPage, "Notify Happy Saw");

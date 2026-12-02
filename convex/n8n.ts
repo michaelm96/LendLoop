@@ -6,6 +6,7 @@
 // AppErrors from check: a 400 with the generic body, never a 500 (ASVS 16.5.3).
 import { v } from "convex/values";
 import { addDays, daysBetween } from "./lib/dates";
+import { isRecipientAddress } from "./lib/email";
 import { AppError } from "./lib/errors";
 import { serviceMutation } from "./lib/functions";
 import { SEND_LEASE_MS, deliverability, markDelivered, markFailed } from "./lib/outbox";
@@ -72,7 +73,8 @@ export const overdue = serviceMutation({
       .withIndex("by_status_end", (q) => q.eq("status", "approved").gte("endDate", addDays(today, -OVERDUE_DAYS)).lte("endDate", addDays(today, -1)));
     for await (const loan of window) {
       const borrower = await db.get(loan.borrowerId);
-      if (borrower === null || borrower.anonymizedAt !== undefined || !borrower.email) continue;
+      // A stored address n8n refuses is no address (R41): Compose would throw on it and record reminder_failed every day.
+      if (borrower === null || borrower.anonymizedAt !== undefined || !isRecipientAddress(borrower.email)) continue;
       const reminder = await db.query("reminders").withIndex("by_loan_date", (q) => q.eq("loanId", loan._id).eq("forDate", today)).first();
       if (reminder?.status === "sent" || (reminder?.status === "sending" && now - reminder.recordedAt < REMINDER_LEASE_MS)) continue;
       const tool = await db.get(loan.toolId); // a soft-removed tool keeps its name; a missing one can't be described
