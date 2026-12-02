@@ -11,6 +11,7 @@ import { LOAN_STATUSES } from "../../convex/lib/domain";
 import { SINGLE_ADDRESS, isRecipientAddress } from "../../convex/lib/email";
 import { MAX_ATTEMPTS } from "../../convex/lib/outbox";
 import { ROUTE_FIELDS } from "../../convex/lib/routeFields";
+import { FORBIDDEN, LONE_SURROGATE } from "../../convex/lib/validation";
 import { WINDOW_MS, buildBody, hmacHex, isoDate, oneOf, parseSigned, text, verifySignature, type FieldCheck } from "../../convex/lib/signing";
 import { vNotificationKind } from "../../convex/schema";
 
@@ -1052,5 +1053,33 @@ describe("one recipient rule, shared with convex/lib/email.ts (R36)", () => {
   it.each(SAMPLES)("%s: accepted=%s by Convex, Verify and Compose alike", async (_l, ok, address) => {
     const verify = (await signed(c2nBody({ recipientEmail: address }))).valid === true;
     expect([isRecipientAddress(address), verify && (await composeAccepts(address))]).toEqual([ok, ok]);
+  });
+});
+
+// ASVS 2.2.1, 16.5.2: the Code nodes' character classes are Convex's. Verify refuses what Convex refuses (the same
+// regexes, character for character); Sign report strips at least everything Convex would refuse, so its report is accepted.
+describe("character classes, shared with convex/lib/validation.ts", () => {
+  const declared = (id: string, name: string, constant: string) => {
+    const m = new RegExp(`^const ${constant} = /(.+)/([a-z]*);$`, "m").exec(String(node(wf(id), name).parameters.jsCode));
+    return m && { source: m[1], flags: m[2] };
+  };
+
+  it.each([
+    ["FORBIDDEN", FORBIDDEN],
+    ["LONE_SURROGATE", LONE_SURROGATE],
+  ])("Verify declares Convex's %s, source and flags", (constant, re) => {
+    expect(declared(NOTIFY, "Verify", constant)).toEqual({ source: re.source, flags: re.flags });
+  });
+
+  it("Sign report's BAD strips every code unit Convex refuses", () => {
+    const d = declared(ERRORS, "Sign report", "BAD");
+    expect(d).not.toBeNull();
+    const bad = new RegExp(d!.source); // a lone unit is tested alone, so no `g` (lastIndex) state
+    const missed: string[] = [];
+    for (let u = 0; u <= 0xffff; u++) {
+      const c = String.fromCharCode(u);
+      if ((FORBIDDEN.test(c) || LONE_SURROGATE.test(c)) && !bad.test(c)) missed.push(u.toString(16).padStart(4, "0"));
+    }
+    expect(missed).toEqual([]);
   });
 });

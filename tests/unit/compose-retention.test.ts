@@ -22,6 +22,7 @@ const PINS: [service: string, key: string, value: string][] = [
   ["n8n", "EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL", "1"],
   ["n8n", "EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS", "false"],
   ["n8n", "N8N_DEFAULT_BINARY_DATA_MODE", "filesystem"],
+  ["n8n", "N8N_BLOCK_ENV_ACCESS_IN_NODE", "true"], // Code nodes cannot read the container's environment
   ["mailpit", "MP_MAX_MESSAGES", "500"],
   ["mailpit", "MP_MAX_AGE", "7d"],
 ];

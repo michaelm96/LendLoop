@@ -244,10 +244,12 @@ const DENY: Record<Exclude<Caller, "admin">, string> = {
 };
 type Client = ReturnType<typeof caller>;
 type Fx = { ids: Ids; toolId: Id<"tools"> };
-const ADMIN_FNS: { fn: string; action: string; kind: "query" | "mutation"; invoke: (c: Client, fx: Fx) => Promise<unknown> }[] = [
+// What a query returns to the admin: the positive control that the grid's admin row really ran the handler.
+const PAGED = expect.objectContaining({ page: expect.any(Array), isDone: expect.any(Boolean), continueCursor: expect.any(String) });
+const ADMIN_FNS: { fn: string; action: string; kind: "query" | "mutation"; shape?: unknown; invoke: (c: Client, fx: Fx) => Promise<unknown> }[] = [
   { fn: "removeListing", action: "admin.tools.remove", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.removeListing, { toolId: fx.toolId, reason: "spam" }) },
-  { fn: "listLoans", action: "admin.loans.list", kind: "query", invoke: (c) => c.query(api.admin.listLoans, PAGE) },
-  { fn: "listUsers", action: "admin.users.list", kind: "query", invoke: (c) => c.query(api.admin.listUsers, PAGE) },
+  { fn: "listLoans", action: "admin.loans.list", kind: "query", shape: PAGED, invoke: (c) => c.query(api.admin.listLoans, PAGE) },
+  { fn: "listUsers", action: "admin.users.list", kind: "query", shape: PAGED, invoke: (c) => c.query(api.admin.listUsers, PAGE) },
   {
     fn: "setTrustedLender",
     action: "admin.users.setTrusted",
@@ -256,8 +258,8 @@ const ADMIN_FNS: { fn: string; action: string; kind: "query" | "mutation"; invok
   },
   { fn: "suspendUser", action: "admin.users.suspend", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.suspendUser, { userId: fx.ids.owner, reason: "spam" }) },
   { fn: "unsuspendUser", action: "admin.users.unsuspend", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.unsuspendUser, { userId: fx.ids.b2 }) },
-  { fn: "confirmSuspended", action: "admin.users.confirmSuspended", kind: "query", invoke: (c, fx) => c.query(api.admin.confirmSuspended, { userId: fx.ids.b2 }) },
-  { fn: "automationHealth", action: "admin.automation_health", kind: "query", invoke: (c) => c.query(api.admin.automationHealth, {}) },
+  { fn: "confirmSuspended", action: "admin.users.confirmSuspended", kind: "query", shape: { clerkUserId: expect.any(String), suspended: true }, invoke: (c, fx) => c.query(api.admin.confirmSuspended, { userId: fx.ids.b2 }) },
+  { fn: "automationHealth", action: "admin.automation_health", kind: "query", shape: { pending: expect.any(Number), dead: expect.any(Number), recent: expect.any(Array) }, invoke: (c) => c.query(api.admin.automationHealth, {}) },
 ];
 
 describe.each(ADMIN_FNS)("admin.$fn by caller", (f) => {
@@ -275,7 +277,7 @@ describe.each(ADMIN_FNS)("admin.$fn by caller", (f) => {
         expect(await p).toMatchObject({ ok: true });
         expect(await rowsFor(t, f.action)).toEqual([expect.objectContaining({ actor: "user", actorId: ids.admin, decision: "allow" })]);
       } else {
-        expect(await p).toBeTruthy();
+        expect(await p).toEqual(f.shape);
       }
       return;
     }

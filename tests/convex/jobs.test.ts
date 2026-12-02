@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { internal } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { addDays, todayUtc } from "../../convex/lib/dates";
-import { enqueueNotification } from "../../convex/lib/notify";
+import { enqueueEscalation, enqueueNotification } from "../../convex/lib/notify";
 import { ESCALATION_SCAN_LIMIT } from "../../convex/jobs";
 import { auditRows, makeT, seedUsers, type T } from "./setup";
 
@@ -292,6 +292,16 @@ describe("the escalation marker outlives the outbox row (R64)", () => {
     await at(NOW + 2 * 3_600_000, () => run(w.t));
     expect(await escRows(w, id)).toEqual([]);
     expect((await loanOf(w, id)).escalatedAt).toBe(created);
+  });
+
+  it("enqueueEscalation on a loan already marked → \"exists\", no row, the marker unchanged (retention may have deleted the row)", async () => {
+    const w = await world();
+    const id = await overdue(w);
+    await w.t.run((ctx) => ctx.db.patch(id, { escalatedAt: 12345 }));
+    const result = await w.t.run(async (ctx) => enqueueEscalation(ctx.db, (await ctx.db.get(id))!, NOW, true));
+    expect(result).toBe("exists");
+    expect(await escRows(w, id)).toEqual([]);
+    expect((await loanOf(w, id)).escalatedAt).toBe(12345);
   });
 
   it("an escalated loan is no longer read: 1001 marked loans hide neither an older eligible loan nor trip the ceiling", async () => {

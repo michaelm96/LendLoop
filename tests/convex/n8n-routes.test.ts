@@ -1534,11 +1534,22 @@ describe("recordError", () => {
     expect(audit[0]).not.toHaveProperty("targetId");
   });
 
-  it("trims and NFC-normalizes each value", async () => {
+  const FIELDS = ["workflow", "executionId", "node", "errorClass"] as const;
+  const LABEL = { workflow: "workflow", executionId: "execution", node: "node", errorClass: "error" } as const;
+
+  it.each(FIELDS)("trims and NFC-normalizes %s", async (field) => {
     const w = await world();
     at(T1);
-    expect((await report(w.t, "err-1", { ...REPORT, node: "  Café  " })).status).toBe(200);
-    expect((await all(w.t, "automationEvents"))[0].detail).toContain("node=Café error=");
+    expect((await report(w.t, "err-1", { ...REPORT, [field]: "  Cafe\u0301  " })).status).toBe(200);
+    expect((await all(w.t, "automationEvents"))[0].detail).toContain(`${LABEL[field]}=Café`);
+  });
+
+  it.each(FIELDS)("a line break in %s → 400 INVALID_INPUT, nothing written", async (field) => {
+    const w = await world();
+    at(T1);
+    expect((await report(w.t, "err-1", { ...REPORT, [field]: "a\nb" })).status).toBe(400);
+    expect(rejects()).toEqual([expect.objectContaining({ reason: "INVALID_INPUT" })]);
+    expect(await all(w.t, "automationEvents")).toEqual([]);
   });
 
   it("a control character in node → 400, nothing written", async () => {
