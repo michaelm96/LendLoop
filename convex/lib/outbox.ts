@@ -1,6 +1,7 @@
-// Outbox delivery (spec §6.6, §6.7): constants, pure helpers, and the row transitions shared by outbox.settle and the
-// n8n notifications route, so the two can't drift. Every transition runs inside the caller's mutation (ASVS 2.3.3).
-import type { DatabaseWriter } from "../_generated/server";
+// Outbox delivery (spec §6.6, §6.7): constants, pure helpers, and the deliverability check and row transitions shared by
+// the outbox functions and the n8n notifications route, so they can't drift. Every transition runs inside the caller's
+// mutation (ASVS 2.3.3).
+import type { DatabaseReader, DatabaseWriter } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { log } from "./log";
 
@@ -51,6 +52,30 @@ export function webhookUrl(base: string | undefined): string | null {
 }
 
 type Row = Doc<"outbox">;
+
+// Whether a row may still be emailed, from the current loan, tool and recipient: a skip reason, or the documents the
+// email is built from. outbox.payload (Convex's delivery) and n8n's claim (the real send gate) both call it, so a late
+// claim can't send what payload would skip (R35; ASVS 2.3.1, 14.2.7). Reads only: it runs in a query and in a check.
+export async function deliverability(
+  db: DatabaseReader,
+  row: Row,
+): Promise<LastError | { loan: Doc<"loans">; tool: Doc<"tools">; recipient: Doc<"users">; email: string }> {
+  const loan = await db.get(row.loanId);
+  if (loan === null) return "loan_missing";
+  const tool = await db.get(loan.toolId); // a soft-removed tool still has a name: its cancellation emails go out
+  if (tool === null) return "tool_missing";
+  const recipient = await db.get(row.recipientId);
+  if (recipient === null) return "recipient_missing";
+  if (recipient.anonymizedAt !== undefined) return "recipient_anonymized";
+  if (!recipient.email) return "no_email";
+  // An escalation waits in the outbox (backoff, sweep) after the daily job enqueued it, so it is re-checked here: the
+  // loan may have closed, or the lender been suspended, since (Decision 4; ASVS 2.3.1). Other kinds still go (R24).
+  if (row.kind === "overdue_escalation") {
+    if (loan.status !== "approved") return "loan_not_overdue";
+    if (recipient.suspendedAt !== undefined) return "recipient_suspended";
+  }
+  return { loan, tool, recipient, email: recipient.email };
+}
 
 // Callers must gate on status first (a delivery counts whatever its attempt): this helper checks nothing.
 export async function markDelivered(db: DatabaseWriter, row: Row, now: number): Promise<void> {

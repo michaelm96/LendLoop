@@ -8,7 +8,7 @@ import { v } from "convex/values";
 import { addDays, daysBetween } from "./lib/dates";
 import { AppError } from "./lib/errors";
 import { serviceMutation } from "./lib/functions";
-import { SEND_LEASE_MS, markDelivered, markFailed } from "./lib/outbox";
+import { SEND_LEASE_MS, deliverability, markDelivered, markFailed } from "./lib/outbox";
 import { cleanText } from "./lib/validation";
 
 const vStep = v.union(v.literal("claim"), v.literal("sent"), v.literal("failed"));
@@ -22,20 +22,28 @@ const REMINDER_LEASE_MS = SEND_LEASE_MS;
 // POST /n8n/notifications. The envelope eventId is the outbox eventKey. n8n claims right before sending and confirms
 // after, so each attempt sends at most one email: only the pending row on that attempt (set by the sweep) can be
 // claimed, and only once (n8n's failed puts the row back to pending on the same attempt, so claimedAttempt remembers
-// it); sent counts whatever the attempt; failed applies only to n8n's own claim on that attempt.
+// it), and only while payload would still send it: a late first claim can land after a backoff in which the loan
+// closed, the lender was suspended or the recipient was erased (R35). Such a denial leaves the row for the next
+// sweep's payload to skip. sent counts whatever the attempt; failed applies only to n8n's own claim on that attempt.
+// Neither re-checks: once n8n holds a claim the email may be out, so it must be recordable.
 export const notificationStep = serviceMutation({
   action: ({ step }) => `n8n.notification_${step}`,
   args: { step: vStep, attempt: v.number() },
   check: async ({ db }, { step, attempt }, { eventId }) => {
     const row = await db.query("outbox").withIndex("by_eventKey", (q) => q.eq("eventKey", eventId)).first();
     if (row === null) throw new AppError("NOT_FOUND", "outbox_row_missing");
-    const apply =
+    const allowed =
       step === "claim"
         ? row.status === "pending" && row.attempts === attempt && row.claimedAttempt !== attempt
         : step === "sent"
           ? row.status === "pending" || row.status === "sending"
           : row.status === "sending" && row.attempts === attempt;
-    const reason = `attempt=${attempt} ${step === "claim" ? "granted" : "applied"}=${apply}`;
+    // Only a claim the row state allows is re-checked, so every other reason keeps its format. A skip is {send: false},
+    // never an AppError: a 400 would send n8n down its claim-failure path and report an n8n_error.
+    const d = step === "claim" && allowed ? await deliverability(db, row) : null;
+    const skip = typeof d === "string" ? ` skip=${d}` : "";
+    const apply = allowed && !skip;
+    const reason = `attempt=${attempt} ${step === "claim" ? "granted" : "applied"}=${apply}${skip}`;
     return { row, apply, audit: { targetType: "outbox", targetId: row._id, reason } };
   },
   run: async ({ db, now, requestId }, { step, attempt }, { row, apply }) => {

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
-import { BACKOFF_MS, MAX_ATTEMPTS, SEND_LEASE_MS } from "../../convex/lib/outbox";
+import { BACKOFF_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS } from "../../convex/lib/outbox";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, WINDOW_MS, buildBody, hmacHex } from "../../convex/lib/signing";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Users } from "./setup";
 
@@ -484,6 +484,139 @@ describe("notificationStep", () => {
       expect(claimed).toMatchObject({ status: "sending", attempts: 2, claimedAttempt: 2 });
       expect(await notify(w.t, eventKey, "claim", 2)).toEqual({ status: 200, body: { send: false } });
       expect(await get(w.t, id)).toEqual(claimed);
+    });
+  });
+
+  // R35: the claim is the real send gate, so it re-checks deliverability with payload's own function. A late first claim
+  // (R26) can land after the row waited out a backoff, by which time the loan may have closed, the lender been
+  // suspended, or the recipient been erased (ASVS 2.3.1, 14.2.4, 14.2.7). A denial changes nothing, so the next sweep's
+  // payload skips the row with the same reason.
+  describe("a claim re-checks deliverability (R35)", () => {
+    // Convex's deliver(1) timed out and settled attempt 1 failed: the row waits in backoff, and no claim of it landed.
+    async function lateClaim(kind: Doc<"outbox">["kind"], to: "owner" | "other") {
+      const w = await world();
+      const loanId = await insertLoan(w, day(-8)); // overdue 8 days, as an escalated loan is
+      const recipientId = w.users[to];
+      const eventKey = kind === "overdue_escalation" ? `${loanId}:escalation` : `${loanId}:v2:${recipientId}`;
+      const id = await insertOutbox(w, loanId, { kind, recipientId, eventKey });
+      at(T1);
+      await w.t.mutation(internal.outbox.settle, { id, attempt: 1, outcome: "failed", error: "timeout" });
+      const row = (await get(w.t, id))!;
+      expect(row).toMatchObject({ status: "pending", attempts: 1, lastError: "timeout" });
+      expect(row.claimedAttempt).toBeUndefined();
+      return { w, loanId, id, eventKey, row };
+    }
+    const reasonsOf = async (t: T, step: string) =>
+      (await auditRows(t)).filter((r) => r.action === `n8n.notification_${step}`).map((r) => [r.targetType, r.reason, r.decision]);
+    const BREAK: Record<string, (w: World, loanId: Id<"loans">) => Promise<unknown>> = {
+      loan_not_overdue: (w, loanId) => w.t.run((ctx) => ctx.db.patch(loanId, { status: "returned" })),
+      recipient_suspended: (w) => w.t.run((ctx) => ctx.db.patch(w.users.owner, { suspendedAt: T1 })),
+      recipient_anonymized: (w) => w.t.run((ctx) => ctx.db.patch(w.users.other, { anonymizedAt: T1, email: undefined, displayName: undefined })),
+      loan_missing: (w, loanId) => w.t.run((ctx) => ctx.db.delete(loanId)),
+    };
+
+    it.each([
+      ["an escalation whose loan was returned", "loan_not_overdue", "overdue_escalation", "owner"],
+      ["an escalation whose lender was suspended", "recipient_suspended", "overdue_escalation", "owner"],
+      ["a request email whose recipient was anonymized (erased)", "recipient_anonymized", "request_approved", "other"],
+      ["a request email whose loan was deleted", "loan_missing", "request_approved", "other"],
+    ] as const)("%s during the backoff: the late claim → send:false and changes nothing; the next sweep skips it (%s)", async (_l, reason, kind, to) => {
+      const { w, loanId, id, eventKey, row } = await lateClaim(kind, to);
+      await BREAK[reason](w, loanId);
+      const before = await snapshot(w.t, DOMAIN);
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(row); // no claimedAttempt; status, attempts and nextAttemptAt as they were
+      expect(await snapshot(w.t, DOMAIN)).toEqual(before);
+      expect(await reasonsOf(w.t, "claim")).toEqual([["outbox", `attempt=1 granted=false skip=${reason}`, "allow"]]);
+      // The backoff passes: the sweep claims attempt 2 for Convex, and its deliver's payload skips the row.
+      at(Math.ceil(row.nextAttemptAt));
+      await w.t.mutation(internal.outbox.sweep, {});
+      vi.runOnlyPendingTimers();
+      await w.t.finishInProgressScheduledFunctions();
+      const events = await all(w.t, "automationEvents");
+      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: reason })]);
+      expect(await get(w.t, id)).toEqual({ ...row, status: "skipped", attempts: 2, lastError: reason, nextAttemptAt: events[0].at });
+    });
+
+    it.each([
+      ["control: an escalation whose loan is still approved and whose lender is active", "overdue_escalation", false],
+      ["R24: a request_created email whose lender was suspended during the backoff (only an escalation checks suspension)", "request_created", true],
+    ] as const)("%s: the late claim → send:true", async (_l, kind, suspend) => {
+      const { w, id, eventKey, row } = await lateClaim(kind, "owner");
+      if (suspend) await BREAK.recipient_suspended(w, row.loanId);
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      expect(await get(w.t, id)).toEqual({ ...row, status: "sending", nextAttemptAt: T1 + 1_000 + SEND_LEASE_MS, claimedAttempt: 1 });
+      expect(await reasonsOf(w.t, "claim")).toEqual([["outbox", "attempt=1 granted=true", "allow"]]);
+    });
+
+    // Only a claim the row state allows is re-checked, so every other refusal keeps its reason format.
+    it.each([
+      ["a sending row", { status: "sending" }],
+      ["a pending row whose attempt was already claimed (R26)", { claimedAttempt: 1 }],
+    ] as const)("a claim refused on %s keeps its plain reason, even with the loan deleted", async (_l, state) => {
+      const { w, loanId, id, eventKey } = await notifyFixture({ attempts: 1, ...state });
+      await BREAK.loan_missing(w, loanId);
+      const before = await get(w.t, id);
+      at(T1);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(before);
+      expect(await reasonsOf(w.t, "claim")).toEqual([["outbox", "attempt=1 granted=false", "allow"]]);
+    });
+
+    // R1 still holds with the re-check in the gate: a second claim of an attempt is refused with its plain reason, and the
+    // next attempt is granted.
+    it("R1: on a deliverable escalation, claim(1) → failed(1) → claim(1) → send:false; the sweep moves it to attempt 2, and claim(2) → send:true", async () => {
+      vi.spyOn(Math, "random").mockReturnValue(0); // the lowest backoff: 0.9 × 60 s
+      const w = await world();
+      const loanId = await insertLoan(w, day(-8));
+      const id = await insertOutbox(w, loanId, { kind: "overdue_escalation", recipientId: w.users.owner, eventKey: `${loanId}:escalation` });
+      const row = (await get(w.t, id))!;
+      at(T1);
+      expect(await notify(w.t, row.eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      const claimed = { ...row, status: "sending", nextAttemptAt: T1 + SEND_LEASE_MS, claimedAttempt: 1 };
+      expect(await get(w.t, id)).toEqual(claimed);
+      at(T1 + 1_000);
+      expect(await notify(w.t, row.eventKey, "failed", 1)).toEqual({ status: 200, body: {} });
+      const failed = { ...claimed, status: "pending", nextAttemptAt: T1 + 1_000 + BACKOFF_MS[0] * 0.9, lastError: "send_failed" };
+      expect(await get(w.t, id)).toEqual(failed);
+      at(T1 + 2_000);
+      expect(await notify(w.t, row.eventKey, "claim", 1)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(failed);
+      // The backoff passes and the sweep claims attempt 2 for Convex (its deliver stays queued: timers are frozen).
+      const due = Math.ceil(failed.nextAttemptAt);
+      at(due);
+      await w.t.mutation(internal.outbox.sweep, {});
+      const swept = { ...failed, attempts: 2, nextAttemptAt: due + LEASE_MS };
+      expect(await get(w.t, id)).toEqual(swept);
+      at(due + 1_000);
+      expect(await notify(w.t, row.eventKey, "claim", 2)).toEqual({ status: 200, body: { send: true } });
+      expect(await get(w.t, id)).toEqual({ ...swept, status: "sending", nextAttemptAt: due + 1_000 + SEND_LEASE_MS, claimedAttempt: 2 });
+      expect(await reasonsOf(w.t, "claim")).toEqual([
+        ["outbox", "attempt=1 granted=true", "allow"],
+        ["outbox", "attempt=1 granted=false", "allow"],
+        ["outbox", "attempt=2 granted=true", "allow"],
+      ]);
+      expect(await reasonsOf(w.t, "failed")).toEqual([["outbox", "attempt=1 applied=true", "allow"]]);
+    });
+
+    // Once n8n holds a claim the email may be out, so its sent and failed are recorded whatever the loan did since.
+    it.each([
+      ["sent", { status: "delivered" }, 0, ["lender_notified"]],
+      ["failed", { status: "pending", lastError: "send_failed" }, BACKOFF_MS[0] * 0.9, []],
+    ] as const)("after a granted claim, %s is recorded even though the loan was returned since", async (step, change, delay, notified) => {
+      vi.spyOn(Math, "random").mockReturnValue(0); // the lowest backoff: 0.9 × 60 s
+      const { w, loanId, id, eventKey } = await lateClaim("overdue_escalation", "owner");
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      const claimed = (await get(w.t, id))!;
+      await BREAK.loan_not_overdue(w, loanId);
+      at(T1 + 2_000);
+      expect(await notify(w.t, eventKey, step, 1)).toEqual({ status: 200, body: {} });
+      expect(await get(w.t, id)).toEqual({ ...claimed, ...change, nextAttemptAt: T1 + 2_000 + delay });
+      expect((await all(w.t, "automationEvents")).map((e) => [e.kind, e.detail])).toEqual(notified.map((k) => [k, "kind=overdue_escalation"]));
+      expect(await reasonsOf(w.t, step)).toEqual([["outbox", "attempt=1 applied=true", "allow"]]);
     });
   });
 
