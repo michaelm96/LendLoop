@@ -1484,6 +1484,21 @@ describe("reminderStep", () => {
       expect(await reasons(w.t, "claim")).toEqual(["granted=false"]);
     });
 
+    // I-1 (ASVS 15.4.2, 14.2.7): every case above claims with no row; a row that allows the claim must re-check too.
+    it.each([
+      ["a failed row", "failed", T0],
+      ["an expired sending row", "sending", T1 - 600_000],
+    ] as const)("a claim allowed by %s re-checks the borrower", async (_l, status, recordedAt) => {
+      const { w, loanId } = await fixture();
+      await insertReminder(w, loanId, TODAY, status, recordedAt);
+      await anonymize(w);
+      const before = await snapshot(w.t, DOMAIN);
+      at(T1);
+      expect(await remind(w.t, loanId, "claim")).toEqual({ status: 200, body: { send: false } });
+      expect(await reasons(w.t, "claim")).toEqual(["granted=false skip=borrower_anonymized"]);
+      expect(await snapshot(w.t, DOMAIN)).toEqual(before);
+    });
+
     // R14: only a claim checks state. Once n8n holds a claim the email may be out, so its outcome is recorded.
     it.each([
       ["sent", "reminder_sent"],

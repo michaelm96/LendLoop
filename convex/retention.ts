@@ -12,6 +12,7 @@ import type { DatabaseWriter } from "./_generated/server";
 import type { Doc, Id, TableNames } from "./_generated/dataModel";
 import { writeAudit } from "./lib/audit";
 import { anonymizeAccount } from "./lib/cascade";
+import { AppError } from "./lib/errors";
 import { TERMINAL_STATUSES } from "./lib/domain";
 import { systemMutation } from "./lib/functions";
 import { log } from "./lib/log";
@@ -101,8 +102,9 @@ async function noOpenActivity(db: DatabaseWriter, u: Doc<"users">): Promise<bool
 //   users             cursor 2 + 1 page + 100 anonymized × (3 checks + patch) + 200 blocked × 3   = 1,003 (1,004 after a reset)
 //                     + one per listing soft-removed: stops once 100 are, so at most 99 + one user's own count (R65)
 // Tools run again only after a pass deleted a whole page (n === perTable, R75): one blocked tool on a page ends tools for
-// that run, and the pages behind it wait for the next run, as before R75. Accepted: toolCreate lets an account add at
-// most 240 tools a day (10 an hour), under one 500-row page, so a page a run keeps pace with that inflow.
+// that run, and the pages behind it wait for the next run, as before R75. Accepted for now: removed tools are
+// low-volume in this app, and there is no backlog warning for tools. The fix (treat a page read without reaching the
+// cutoff or wrapping as full) is a Layer 4 item.
 // Loans go before tools, so a removed tool whose last loan this run deletes goes in the same run. Users go last: the
 // only step that rewrites rather than deletes, with the most reads, so a fault there can't hold back the deletions.
 const STEPS = {
@@ -246,7 +248,11 @@ export const step = systemMutation({
   // pass is optional so a step scheduled before R75 still validates; missing means the first. So does a hand-run pass
   // below 1, fractional or NaN, so a run still stops at maxPasses (m-5).
   args: { step: vStep, counts: vCounts, runId: v.string(), at: v.number(), pass: v.optional(v.number()) },
-  handler: (c, a): Promise<null> => advance(c, a.step, a.counts, a.runId, a.at, Math.max(1, Math.trunc(a.pass ?? 1) || 1)),
+  handler: (c, a): Promise<null> => {
+    // A NaN at makes every cutoff NaN (Math.min(NaN, now) is NaN), so users and tools ignore age (ASVS 2.2.1, 14.2.7).
+    if (!Number.isFinite(a.at)) throw new AppError("INVALID_INPUT", "at_not_finite");
+    return advance(c, a.step, a.counts, a.runId, a.at, Math.max(1, Math.trunc(a.pass ?? 1) || 1));
+  },
 });
 
 // A nonce lives exactly the freshness span (lib/functions.ts NONCE_TTL_MS = 2 × WINDOW_MS, with no margin), so an

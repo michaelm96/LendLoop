@@ -22,7 +22,6 @@ const PINS: [service: string, key: string, value: string][] = [
   ["n8n", "EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL", "1"],
   ["n8n", "EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS", "false"],
   ["n8n", "N8N_DEFAULT_BINARY_DATA_MODE", "filesystem"],
-  ["n8n", "N8N_BLOCK_ENV_ACCESS_IN_NODE", "true"], // Code nodes cannot read the container's environment
   ["mailpit", "MP_MAX_MESSAGES", "500"],
   ["mailpit", "MP_MAX_AGE", "7d"],
 ];
@@ -40,5 +39,17 @@ describe("retention outside Convex (R16, R19)", () => {
   //   execution_data, where the integration erasure checks look. "filesystem", "s3" or "azure" would hide it from them.
   it.each(["EXECUTIONS_TIMEOUT", "EXECUTIONS_TIMEOUT_MAX", "N8N_EXECUTION_DATA_STORAGE_MODE"])("%s is not set", (key) => {
     expect(values(COMPOSE, key)).toEqual([]);
+  });
+});
+
+// Not retention: a hardening pin, kept here because it reads the same compose file.
+const HARDENING: [service: string, key: string, value: string][] = [
+  ["n8n", "N8N_BLOCK_ENV_ACCESS_IN_NODE", "true"], // Code nodes cannot read the container's environment
+];
+
+describe("n8n hardening pins", () => {
+  it.each(HARDENING)("%s sets %s to %s, and nothing else in the file sets it", (service, key, value) => {
+    expect(values(COMPOSE, key)).toEqual([value]);
+    expect(values(block(service), key)).toEqual([value]);
   });
 });

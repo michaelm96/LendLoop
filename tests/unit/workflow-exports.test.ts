@@ -11,7 +11,7 @@ import { LOAN_STATUSES } from "../../convex/lib/domain";
 import { SINGLE_ADDRESS, isRecipientAddress } from "../../convex/lib/email";
 import { MAX_ATTEMPTS } from "../../convex/lib/outbox";
 import { ROUTE_FIELDS } from "../../convex/lib/routeFields";
-import { FORBIDDEN, LONE_SURROGATE } from "../../convex/lib/validation";
+import { FORBIDDEN, LONE_SURROGATE, cleanText } from "../../convex/lib/validation";
 import { WINDOW_MS, buildBody, hmacHex, isoDate, oneOf, parseSigned, text, verifySignature, type FieldCheck } from "../../convex/lib/signing";
 import { vNotificationKind } from "../../convex/schema";
 
@@ -1081,5 +1081,22 @@ describe("character classes, shared with convex/lib/validation.ts", () => {
       if ((FORBIDDEN.test(c) || LONE_SURROGATE.test(c)) && !bad.test(c)) missed.push(u.toString(16).padStart(4, "0"));
     }
     expect(missed).toEqual([]);
+  });
+
+  // The node's own replacement, as the node runs it: BAD with its flags, then the same trim and code-point slice. The
+  // test above takes a unit alone and without `g`; this one covers the line feed (not FORBIDDEN, but refused by a
+  // single-line field), the `g` flag (every match, not the first), adjacent bad units and surrogate pairs (ASVS 16.3.4).
+  it("Sign report's replacement turns a string of every bad shape into one Convex accepts, and keeps a valid pair", () => {
+    const d = declared(ERRORS, "Sign report", "BAD")!;
+    const BAD = new RegExp(d.source, d.flags);
+    let refused = "";
+    for (let u = 0; u <= 0xffff; u++) if (FORBIDDEN.test(String.fromCharCode(u))) refused += String.fromCharCode(u);
+    const emoji = "\u{1F600}"; // one valid surrogate pair
+    const input = `a${refused}b\n\rc\u0000\u0001d${emoji}e\uD800f\uDC00g\uD83D`;
+    const out = [...String(input).replace(BAD, "").trim()].slice(0, 100).join("");
+    expect(out).toBe(`abcd${emoji}efg`);
+    expect(cleanText(out, { multiline: false, min: 1, max: 100 })).toBe(out);
+    expect([FORBIDDEN.test(out), LONE_SURROGATE.test(out)]).toEqual([false, false]);
+    expect(out).toContain(emoji);
   });
 });

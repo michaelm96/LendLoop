@@ -540,6 +540,39 @@ describe("passes (R75): a full delete step runs again in the same run, up to RET
     expect(backlog()).toEqual([]);
     expect(await lastCounts(w.t)).toEqual({ ...ZERO, reminders: 501 });
   });
+
+  const scheduledPasses = (t: T) =>
+    t.run(async (ctx) => (await ctx.db.system.query("_scheduled_functions").collect()).map((f) => f.args[0] as { step: string; pass?: number }));
+
+  // I-2: the test above shows the run still ends; this one shows the missing pass was read as 1, not as a later pass.
+  it("a step with no pass schedules its re-run as pass 2", async () => {
+    const w = await world();
+    await bulk(w.t, 501, (db) => row.reminder(db, w, old));
+    vi.setSystemTime(RUN);
+    await w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at: RUN });
+    expect((await scheduledPasses(w.t)).filter((a) => a.step === "reminders").map((a) => a.pass)).toEqual([2]);
+    await w.t.finishAllScheduledFunctions(() => {});
+  });
+
+  // I-3: the cron's entry is pass 1, so a full first step schedules pass 2 (not a later pass).
+  it("retention.run is pass 1: a full loans pass schedules loans pass 2", async () => {
+    const w = await world();
+    await bulk(w.t, 501, (db) => db.insert("loans", { ...LOAN(w.toolId, w.users), status: "returned", closedAt: old }));
+    vi.setSystemTime(RUN);
+    await w.t.mutation(internal.retention.run, {});
+    expect((await scheduledPasses(w.t)).map((a) => [a.step, a.pass])).toEqual([["loans", 2]]);
+    await w.t.finishAllScheduledFunctions(() => {});
+  });
+
+  // A2-M1 (ASVS 2.2.1, 14.2.7): a non-finite `at` would turn every cutoff into NaN.
+  it.each([[NaN], [Infinity], [-Infinity]])("a hand-run step with at=%s is rejected: nothing deleted, nothing scheduled", async (at) => {
+    const w = await world();
+    await bulk(w.t, 501, (db) => row.reminder(db, w, old));
+    vi.setSystemTime(RUN);
+    await expect(w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at })).rejects.toThrow("at_not_finite");
+    expect(await count(w.t, "reminders")).toBe(501);
+    expect(await scheduledPasses(w.t)).toEqual([]);
+  });
 });
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -678,6 +711,32 @@ describe("the chain (R61)", () => {
       { at: expect.any(String), level: "error", event: "retention.step_failed", requestId: wrapper.requestId, runId, step: "reminders", errorName: "Error" },
     ]);
     expect(wrapper.requestId).not.toBe(runId);
+  });
+
+  // ASVS 14.2.7: the same stop holds for a re-run pass. Pass 1 deletes a full batch; pass 2 reads one more index range
+  // (a second status) and passes the lowered limit of one index range per transaction.
+  it("a failing re-run pass stops the chain: pass 1 stays committed, later steps never run, no run row", async () => {
+    // The object is read at each transaction's start, so the limit is set only once the seeding is done.
+    const limits: { databaseQueries?: number } = {};
+    const t = convexTest({ schema, modules, transactionLimits: limits });
+    rateLimiterTest.register(t);
+    const w = await world(t as unknown as T);
+    const old = RUN - 1000 * DAY;
+    const P = RETENTION.perTable;
+    // Pass 1: 500 declined loans (1 scan). Pass 2: 250 declined + 250 cancelled (2 scans).
+    for (const [status, n] of [["declined", P], ["declined", P / 2], ["cancelled", P / 2]] as const)
+      for (let k = 0; k < n; k += 50) await bulk(w.t, 50, (db) => db.insert("loans", { ...LOAN(w.toolId, w.users), status, closedAt: old }));
+    const event = await w.t.run((ctx) => row.event(ctx.db, old));
+    const user = await addUser(w.t, { lastSeenAt: old });
+    limits.databaseQueries = 1;
+    await retain(w.t);
+    delete limits.databaseQueries;
+    expect(await count(w.t, "loans")).toBe(P + 1); // pass 1's 500 are gone; pass 2 rolled back whole; plus the world's approved loan
+    expect([await exists(w.t, event), await isAnonymized(w.t, user)]).toEqual([true, false]);
+    expect(await runRows(w.t)).toEqual([]);
+    expect(logs.filter((l) => l.event === "retention.step").map((l) => [l.step, l.count])).toEqual([["loans", P]]);
+    expect(logs.filter((l) => l.event === "wrapper.unexpected_error")).toEqual([expect.objectContaining({ level: "error", fn: "retention.step" })]);
+    expect(logs.filter((l) => l.event === "retention.step_failed")).toEqual([expect.objectContaining({ level: "error", runId: expect.any(String), step: "loans" })]);
   });
 });
 
