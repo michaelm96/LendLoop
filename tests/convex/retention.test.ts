@@ -277,8 +277,11 @@ describe("inactive users (spec §6.8)", () => {
     expect(await as(t, "admin").mutation(api.admin.suspendUser, { userId: u.other, reason: "fraud" })).toMatchObject({ ok: true });
     expect(await get(t, toolId)).not.toHaveProperty("removedAt");
     await t.run((ctx) => ctx.db.patch(u.other, { lastSeenAt: OLD })); // the Clerk ban froze lastSeenAt
+    const suspendedAt = (await get(t, u.other))!.suspendedAt;
+    expect(suspendedAt).toEqual(expect.any(Number));
     await retain(t);
     const after = (await get(t, u.other))!;
+    expect(after.suspendedAt).toBe(suspendedAt); // stays suspended: a reactivated row still can't act
     expect(after).toMatchObject({ anonymizedAt: expect.any(Number), role: "user", trustedLender: false, suspendedBy: u.admin });
     for (const k of ["email", "displayName", "suspensionReason"]) expect(after).not.toHaveProperty(k);
     const tool = (await get(t, toolId))!;

@@ -390,6 +390,32 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
   });
 });
 
+// R64 on the real backend: convex-test is the only other proof that by_status_escalated_end with eq("escalatedAt",
+// undefined) finds a loan never escalated. No polling: `convex run` returns once the mutation has committed. Deleting the
+// escalation row "as retention would" is left out: the CLI has no single-document delete (`convex import --replace`
+// would wipe the whole outbox), and the unit tests cover the row-deleted case (tests/convex/jobs.test.ts, R64).
+describe("the escalation marker on the live backend (R64)", () => {
+  it("jobs:daily escalates a loan that ended 8 days ago exactly once and stamps escalatedAt; a second run adds nothing", async () => {
+    const s = seedOverdueLoan(`esc-${runId}`, today, 8);
+    seeded.push(s);
+    expect(s.endDate).toBe(addDays(today, -8));
+    const escalations = () => outboxFor(s.loanId, "overdue_escalation");
+    const loan = () => convexData<{ _id: string; status: string; escalatedAt?: number }>("loans", 300).find((l) => l._id === s.loanId);
+    expect(loan()).toMatchObject({ status: "approved" });
+    expect(loan()?.escalatedAt).toBeUndefined();
+
+    convexRun("jobs:daily");
+    const rows = escalations();
+    expect(rows.map((r) => r.eventKey)).toEqual([`${s.loanId}:escalation`]);
+    const marked = loan();
+    expect(marked).toMatchObject({ status: "approved", escalatedAt: expect.any(Number) });
+
+    convexRun("jobs:daily");
+    expect(escalations().map((r) => r._id)).toEqual([rows[0]._id]);
+    expect(loan()?.escalatedAt).toBe(marked?.escalatedAt);
+  });
+});
+
 describe("failures degrade safely", () => {
   it("mailpit down then up: exactly one email arrives after a retry", { timeout: 600_000 }, async () => {
     const toolName = mark("Mailpit Down Drill");

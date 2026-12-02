@@ -287,10 +287,10 @@ export async function apiUser(label: string, runId: string, created: string[]): 
 // A fresh session token each call (they live 60 s), so a long test never sends an expired one.
 export const as = async (u: Pick<ApiUser, "sessionId">): Promise<ConvexHttpClient> => convexAs((await clerkApi().sessions.getToken(u.sessionId, "")).jwt);
 
-// An approved loan that ended two days ago, between two imported users with unique @lendloop.test emails (probe b:
+// An approved loan that ended `overdueDays` days ago (two by default), between two imported users with unique @lendloop.test emails (probe b:
 // `npx convex import --append`, ids read back by unique email and tool name). Nothing is enqueued: no request emails.
 export type Seeded = { lenderId: string; borrowerId: string; borrowerEmail: string; borrowerName: string; toolName: string; loanId: string; endDate: string };
-export function seedOverdueLoan(marker: string, today: string): Seeded {
+export function seedOverdueLoan(marker: string, today: string, overdueDays = 2): Seeded {
   const now = Date.now();
   const user = (role: string) => ({
     tokenIdentifier: `seed|${marker}-${role}`, // no Clerk token can carry it: nobody signs in as a seeded user
@@ -309,8 +309,8 @@ export function seedOverdueLoan(marker: string, today: string): Seeded {
   const toolName = `Remind ${marker}`;
   convexImport("tools", [{ ownerId: lenderId, name: toolName, category: "power_tools", condition: "good", description: "Task 8 seed", createdAt: now, updatedAt: now }]);
   const toolId = convexData<{ _id: string; name: string }>("tools", 50).find((t) => t.name === toolName)?._id ?? fail("seeded tool not found");
-  const endDate = addDays(today, -2);
-  convexImport("loans", [{ toolId, lenderId, borrowerId, startDate: addDays(today, -4), endDate, status: "approved", decidedAt: now, version: 2 }]);
+  const endDate = addDays(today, -overdueDays);
+  convexImport("loans", [{ toolId, lenderId, borrowerId, startDate: addDays(today, -overdueDays - 2), endDate, status: "approved", decidedAt: now, version: 2 }]);
   const loanId = convexData<{ _id: string; toolId: string }>("loans", 50).find((l) => l.toolId === toolId)?._id ?? fail("seeded loan not found");
   return { lenderId, borrowerId, borrowerEmail: `borrower-${marker}@lendloop.test`, borrowerName: `Seed borrower ${marker}`, toolName, loanId, endDate };
 }
