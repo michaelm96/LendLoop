@@ -24,11 +24,14 @@ Each decision says what it is, why, and what it costs if it's wrong.
 1. **A 1-minute cron delivers notifications, instead of `runAfter(0)` from each mutation** (spec §6.6).
    - **Why:** every Layer 1 mutation and cascade stays unchanged. Otherwise the scheduler would have to be threaded through `transition`, `enqueueNotification` and ~10 call sites.
    - **Cost:** a notification can take up to about a minute to send.
-2. **n8n deduplicates on the request nonce, not the event ID** (spec §6.5).
-   - **Why:** this was checked on the live stack on 2026-12-02. n8n's Remove Duplicates records an event ID even when the email after it fails, so a retry of the same event is silently dropped and the email never arrives.
-   - **Why the nonce works:** Convex re-signs every delivery attempt with a fresh nonce, so a failed send is retried for real. A replayed copy of a captured request is still dropped.
-   - n8n replies only after the email is sent, so a 2xx still means "sent" (spec §6.6 unchanged).
-   - **Cost:** delivery is at-least-once. If n8n sends but Convex loses the reply (timeout), the retry sends a second email.
+2. **One email per notification: Convex keeps the record, and n8n claims and confirms** (owner chose option B, 2026-12-02; replaces spec §6.5's Remove Duplicates step).
+   - **Why not n8n dedup:** checked on the live stack on 2026-12-02. Remove Duplicates records an event ID even when the email after it fails, so a retry is silently dropped and the email never arrives.
+   - **How:**
+     - Right before sending, n8n makes a signed `claim` call. Convex grants it once per attempt, and only while the row is still `pending`.
+     - After sending, n8n makes a signed `sent` call, retried 5 times, which marks the row `delivered`. A failed send calls `failed` instead, and Convex schedules a normal retry.
+     - Reminders use the same claim, sent and failed steps.
+   - **What this protects against:** retries, replays, lost replies, timeouts and two attempts overlapping all end with exactly one email.
+   - **The remaining case:** n8n dies in the milliseconds after the mail server accepts an email and before the `sent` call lands. A row stuck in `sending` is retried after 10 minutes, which can send a second copy. Roughly one in tens of thousands of n8n restarts at 100 emails a day (an estimate, not a measurement). The owner chose a possible duplicate (B) over a possibly missing email (A).
 3. **New `request_expired` email.**
    - **What:** a daily job declines requested loans whose start date passed without a decision, and emails the borrower. §4.1 item 6 doesn't list this notification.
    - **Alternative:** decline them silently.
@@ -82,7 +85,7 @@ Still unverified, so each has a probe step and a named fallback:
 
     Payload fields sit beside the envelope fields. Unknown fields are rejected.
   - **Time window:** `|now − issuedAt| ≤ 300 000 ms`, inclusive. Maximum body size is **16 384 bytes**.
-  - **Replay:** a Convex inbound nonce is stored for 600 000 ms. n8n inbound replay is blocked by Remove Duplicates on `nonce`.
+  - **Replay:** a Convex inbound nonce is stored for 600 000 ms. On the n8n side a replay is harmless: n8n sends only after Convex grants the `claim`, which happens once per attempt.
   - **Convex HTTP responses** (always `content-type: application/json` and `cache-control: no-store`):
     - `200` with data
     - `400 {"error":"bad_request"}`
@@ -108,13 +111,20 @@ Still unverified, so each has a probe step and a named fallback:
   | Credential (crypto) | `lendloopCredN2C1` | `lendloop-n2c` |
   | Credential (smtp) | `lendloopCredSmtp` | `lendloop-smtp` |
 
-  - **Webhook path:** `lendloop-notify`.
-  - **Convex routes:** `POST /n8n/overdue`, `POST /n8n/reminders`, `POST /n8n/automation-errors`. n8n calls them at `http://convex-backend:3211`.
+  - **Webhook path:** `lendloop-notify`. The notify webhook replies:
+    - `200 {"sent":true}` after the email is sent
+    - `401 {"error":"unauthorized"}` for a request that fails verification
+    - `409 {"error":"not_claimable"}` when Convex refuses the claim or the claim call fails
+    - `502 {"error":"send_failed"}` when the send fails
+  - **Convex routes:** `POST /n8n/notifications`, `POST /n8n/overdue`, `POST /n8n/reminders`, `POST /n8n/automation-errors`. n8n calls them at `http://convex-backend:3211`.
   - **Mail:** sent from `LendLoop <noreply@lendloop.test>`. The fallback operator mailbox is `ops@lendloop.test`.
 - **Outbox:**
   - **Backoff** after failed attempt *n* = 1…5: **1 m, 5 m, 30 m, 2 h, 6 h**, each with ±10 % jitter. The **6th** failed attempt makes the row `dead`.
-  - **Leases:** each claim lasts **120 000 ms**. The sweep runs every **1 minute** and claims at most **25** rows. The fetch timeout is **60 000 ms**.
-  - `lastError` is one of `config`, `timeout`, `network`, `http_<status>`, `loan_missing`, `tool_missing`, `recipient_missing`, `recipient_anonymized` or `no_email`. Never a response body.
+  - **Row states:** `pending` (Convex is attempting it, or it's waiting) → `sending` (n8n holds the claim) → `delivered`. A failure goes back to `pending` with backoff, or to `dead`. `skipped` means there's nothing to send.
+  - **Leases:**
+    - A Convex attempt lease lasts **120 000 ms**, and an n8n send lease (a `sending` row) **600 000 ms**. When a send lease expires, the row returns to `pending` with backoff (Decision 2).
+    - The sweep runs every **1 minute** and claims at most **25** rows. The fetch timeout is **60 000 ms**.
+  - `lastError` is one of `config`, `timeout`, `network`, `http_<status>`, `send_failed`, `send_unconfirmed`, `loan_missing`, `tool_missing`, `recipient_missing`, `recipient_anonymized` or `no_email`. Never a response body.
 - **Reminders and escalation:**
   - Overdue means `status = approved` and `endDate ∈ [today−7, today−1]`.
   - n8n runs daily at **08:00 UTC** with `misfirePolicy: "coalesce_owner"` (P16).
@@ -164,8 +174,11 @@ Still unverified, so each has a probe step and a named fallback:
 
 ## Review Focus
 
-1. **An email lost after a failed send (Decision 2).** The mail server is down when a notification goes out. Expected: n8n replies non-2xx, and Convex retries with a freshly signed body. The email arrives once the server is back. The row is never `delivered` while the email is unsent. (Task 7 workflow contract; Task 8 `mailpit down then up: the email arrives after a retry`.)
-2. **UTC midnight during the reminder run.** n8n started at 23:59:59 and writes back after midnight, with `forDate` = yesterday. Expected: accepted. A `forDate` two days old → 400. (Task 5 `recordReminder accepts forDate today or yesterday only`.)
+1. **An email sent twice, or never (Decision 2).**
+   - **The mail server is down when a notification goes out.** Expected: n8n reports `failed`, Convex retries, and exactly one email arrives once the server is back.
+   - **The same event is re-sent after it was delivered.** Expected: the claim is refused, and no second email goes out.
+   - (Task 5 `claim is granted once per attempt`; Task 8 `mailpit down then up: exactly one email arrives after a retry` and `a re-sent delivered event sends nothing`.)
+2. **UTC midnight during the reminder run.** n8n started at 23:59:59 and writes back after midnight, with `forDate` = yesterday. Expected: accepted. A `forDate` two days old → 400. (Task 5 `reminderStep accepts forDate today or yesterday only`.)
 3. **The recipient changes between enqueue and delivery.** They are anonymized, or have no email. Expected: `skipped`, nothing sent, no retry, and no PII in any log. (Task 4 `skips an anonymized recipient without fetching`.)
 4. **n8n down for hours.** Expected: rows back off at 1 m, 5 m, 30 m, 2 h and 6 h, then turn `dead`, and appear in admin automation health. No more than 25 rows are claimed per minute when n8n comes back. (Task 4 backoff and batch tests; Task 9 health view.)
 5. **Replay and clock skew on n8n → Convex.** A captured request replayed → 401. `issuedAt` 300 001 ms off → 401. Exactly 300 000 ms → accepted. The same write-back with a new nonce → 200 and no second effect. (Task 2 window tests; Task 5 route tests.)
@@ -270,7 +283,7 @@ Still unverified, so each has a probe step and a named fallback:
   - `systemQuery({ args, handler: (ctx: { db: DatabaseReader; now; today }, args) => Promise<R> })` → internal query
   - `systemAction({ action, args, handler: (ctx: { runQuery; runMutation; now; requestId }, args) => Promise<R> })` → internal action
   - `type ServiceResult<O> = { ok: true; data: O } | { ok: false; code: ErrorCode | "REPLAY" }`
-  - `serviceMutation({ action, args, check, run })` → an internal mutation taking `{ nonce: string; eventId: string; payload: ObjectType<args> }`. `check` and `run` have the same shapes as `operatorMutation`'s.
+  - `serviceMutation({ action, args, check, run })` → an internal mutation taking `{ nonce: string; eventId: string; payload: ObjectType<args> }`. `check` and `run` have the same shapes as `operatorMutation`'s, plus a last argument `{ eventId }`. The notifications route uses `eventId` as the outbox key.
     - **Order:** consume the nonce first. A nonce already in `usedNonces` → `{ok:false, code:"REPLAY"}` and the log line `n8n.replay`. Otherwise insert `{nonce, expiresAt: now + 600_000}`.
     - **Deny:** a `check` AppError → `{ok:false, code}`, a log line `authz.deny` with `actor: "n8n"`, and no audit row. The transaction commits, so the nonce stays consumed.
     - **Allow:** writes an audit row with `actor: "n8n"`.
@@ -322,23 +335,30 @@ Still unverified, so each has a probe step and a named fallback:
 - Consumes: `buildBody` and `hmacHex` (Task 2); `systemMutation`, `systemQuery` and `systemAction` (Task 3)
 - Produces:
   - `convex/lib/outbox.ts`:
-    - constants `BACKOFF_MS = [60_000, 300_000, 1_800_000, 7_200_000, 21_600_000]`, `MAX_ATTEMPTS = 6`, `LEASE_MS = 120_000`, `SWEEP_BATCH = 25`, `FETCH_TIMEOUT_MS = 60_000`
+    - constants `BACKOFF_MS = [60_000, 300_000, 1_800_000, 7_200_000, 21_600_000]`, `MAX_ATTEMPTS = 6`, `LEASE_MS = 120_000`, `SEND_LEASE_MS = 600_000`, `SWEEP_BATCH = 25`, `FETCH_TIMEOUT_MS = 60_000`
     - `retryDelay(attempt: number, rand: number): number`. `attempt` runs 1–5 and `rand` lies in [0, 1); the result is `BACKOFF_MS[attempt-1] × (0.9 + 0.2·rand)`.
     - `webhookUrl(base: string | undefined): string | null` returns `${base}/lendloop-notify` only for an `http:` URL whose hostname is `n8n`
-  - `internal.outbox.sweep` (systemMutation, called by the cron `outbox-sweep` every minute). It takes up to 25 `pending` rows with `nextAttemptAt ≤ now`, in index order:
-    - **Attempts already ≥ 6:** the row turns `dead`, with an event.
-    - **Otherwise:** patch `{attempts: attempts+1, nextAttemptAt: now + LEASE_MS}` and `runAfter(0, internal.outbox.deliver, {id, attempt})`.
+    - **Shared row transitions,** used by both `settle` (Task 4) and the notifications route (Task 5) so the two can't drift:
+      - `markDelivered(db, row, now)` sets `delivered` and `nextAttemptAt = now`, and writes the event `lender_notified` or `borrower_notified` (whichever the recipient is on the loan), detail `kind=<kind>`.
+      - `markFailed(db, row, now, error)`:
+        - with `attempts ≥ 6`: sets `dead` and `nextAttemptAt = now`, and writes the event `notification_dead`, detail `attempts=6 lastError=<cat>`
+        - otherwise: back to `pending` with `nextAttemptAt = now + retryDelay(attempts, Math.random())`, `lastError` set, and the log line `outbox.attempt_failed`
+  - `convex/schema.ts`: the outbox `status` gains `v.literal("sending")`.
+  - `internal.outbox.sweep` (systemMutation, called by the cron `outbox-sweep` every minute). Up to 25 rows in total, in index order:
+    - **`sending` rows with `nextAttemptAt ≤ now`** (the n8n send lease expired): `markFailed(…, "send_unconfirmed")`. Decision 2: retried, not given up.
+    - **`pending` rows with `nextAttemptAt ≤ now`:**
+      - attempts already ≥ 6 → `dead`, with an event
+      - otherwise → patch `{attempts: attempts+1, nextAttemptAt: now + LEASE_MS}` and `runAfter(0, internal.outbox.deliver, {id, attempt})`
   - `internal.outbox.payload` (systemQuery, `{id, attempt}`) returns one of three states:
     - `{state:"stale"}` when the row is missing, isn't `pending`, or has a different `attempts`
     - `{state:"skip", reason}`
-    - `{state:"send", eventId, fields}`. `fields` is exactly `{kind, recipientEmail, recipientDisplayName, counterpartyDisplayName, toolName, startDate, endDate, status}`:
+    - `{state:"send", eventId, fields}`. `eventId` is the outbox `eventKey`. `fields` is exactly `{kind, recipientEmail, recipientDisplayName, counterpartyDisplayName, toolName, startDate, endDate, status, attempt}`:
       - a missing display name becomes `"Neighbor"`
       - an anonymized counterparty becomes `"deleted user"`
-  - `internal.outbox.settle` (systemMutation, `{id, attempt, outcome: "delivered" | "skipped" | "failed", error?: string}`). A stale settle is a no-op. A terminal outcome sets `nextAttemptAt = now`, which retention reads as the settle time.
-    - **Delivered:** an automation event `lender_notified` or `borrower_notified`, depending on whether the recipient is the loan's lender, with detail `kind=<kind>`.
-    - **Skipped:** an event `notification_skipped` with detail = the reason.
-    - **Failed with attempt 6:** `dead`, plus an event `notification_dead` with detail `attempts=6 lastError=<cat>`.
-    - **Otherwise failed:** `nextAttemptAt = now + retryDelay(attempt, Math.random())`, and the log line `outbox.attempt_failed`.
+  - `internal.outbox.settle` (systemMutation, `{id, attempt, outcome: "delivered" | "skipped" | "failed", error?: string}`):
+    - **`delivered`:** applies when the row is `pending` or `sending`, whatever its attempt (the reply proves the email went out), through `markDelivered`. An already-`delivered` row is a no-op.
+    - **`skipped`:** applies only to `pending` with `attempts === attempt`. It sets `skipped` and `nextAttemptAt = now`, and writes the event `notification_skipped` with detail = the reason.
+    - **`failed`:** applies only to `pending` with `attempts === attempt`, through `markFailed`. When n8n holds the claim (`sending`), a Convex-side failure is **ignored**: n8n's `sent` or `failed` call, or the send lease, decides.
   - `internal.outbox.deliver` (systemAction, `{id, attempt}`):
     1. Run `payload`.
     2. If stale, stop. If skip, settle as skipped.
@@ -351,7 +371,7 @@ Still unverified, so each has a probe step and a named fallback:
   - `webhookUrl` accepts `http://n8n:5678/webhook`
   - `webhookUrl` rejects `https://n8n.evil`, `http://n8n.example`, `http://127.0.0.1:5678`, `file:///x`, an empty value and `undefined`
 - [ ] **Step 2: Write `tests/convex/outbox.test.ts`.** Use `vi.useFakeTimers()`, `vi.stubGlobal("fetch", …)`, and env vars set and restored per test. Seed through the real `loans.request`.
-  - **The full chain:** sweep → deliver → settle. Fetch is called once, at `http://n8n:5678/webhook/lendloop-notify`. The header verifies against the exact body with `hmacHex`. The body keys are exactly the envelope plus the 8 fields; there's no counterparty email and no id other than `eventId`. The row ends `delivered`, with a `lender_notified` event.
+  - **The full chain:** sweep → deliver → settle. Fetch is called once, at `http://n8n:5678/webhook/lendloop-notify`. The header verifies against the exact body with `hmacHex`. The body keys are exactly the envelope plus the 9 fields; there's no counterparty email and no id other than `eventId`. The row ends `delivered`, with a `lender_notified` event.
   - `skips an anonymized recipient without fetching`. The same for no email, a deleted loan and a deleted tool. Each ends `skipped` with its reason, and a later sweep never re-claims it.
   - **Backoff:** a 500 response → `pending`, attempts 1, and `nextAttemptAt − now ∈ [54 000, 66 000]`. Repeated 500s follow the 5 m, 30 m, 2 h and 6 h bounds. The 6th failure → `dead` plus `notification_dead`, and later sweeps skip the row.
   - **Failure categories:**
@@ -364,6 +384,10 @@ Still unverified, so each has a probe step and a named fallback:
     - a deliver that never settles → after 120 s the row is re-claimed as attempt 2
     - a stale `settle` with an older attempt → no change
     - a row with attempts already at 6 → `dead` without a fetch
+  - **`sending` rows (n8n holds the claim):**
+    - a Convex-side `failed` or `timeout` settle while the row is `sending` → no change
+    - a `delivered` settle while `sending` → `delivered`
+    - the sweep leaves a `sending` row alone until 600 s have passed. After that it goes back to `pending` with `send_unconfirmed` and backoff, or to `dead` when it was attempt 6.
   - **Batch cap:** 30 due rows → the first sweep claims 25.
   - **Idempotent settle:** settling `delivered` twice → one automation event.
   - **No PII in logs:** a console spy never sees the recipient's email in any log line.
@@ -376,25 +400,44 @@ Still unverified, so each has a probe step and a named fallback:
 
 **Files:**
 - Create: `convex/n8n.ts`, `tests/convex/n8n-routes.test.ts`
-- Modify: `convex/http.ts`, `convex/schema.ts` (reminders index `by_recorded: ["recordedAt"]`), `tests/authz/matrix.ts` (`SYSTEM_FUNCTIONS` and `HTTP_ROUTES`), `docs/security/authorization.md`
+- Modify:
+  - `convex/http.ts`
+  - `convex/schema.ts`: reminders `status` gains `v.literal("sending")`, plus the index `by_recorded: ["recordedAt"]`
+  - `tests/authz/matrix.ts` (`SYSTEM_FUNCTIONS` and `HTTP_ROUTES`)
+  - `docs/security/authorization.md`
 
 **Interfaces:**
-- Consumes: `serviceMutation`, `n8nRoute` and the field helpers (Tasks 2 and 3)
+- Consumes: `serviceMutation`, `n8nRoute` and the field helpers (Tasks 2 and 3); `markDelivered`, `markFailed` and `SEND_LEASE_MS` (Task 4)
 - Produces:
+  - `POST /n8n/notifications` → `internal.n8n.notificationStep`
+    - **Payload:** `{step: "claim" | "sent" | "failed", attempt: integer 1–6}`. The envelope `eventId` is the outbox `eventKey`.
+    - **Check:** no outbox row with that key → NOT_FOUND (400).
+    - **`claim`:** granted only while the row is `pending` and `attempts === attempt`. A grant sets `sending` with `nextAttemptAt = now + SEND_LEASE_MS` and returns `{send: true}`. Anything else returns `{send: false}` and writes nothing.
+    - **`sent`:** `markDelivered` when the row is `pending` or `sending`; a no-op when it's already `delivered`. Returns `{}`.
+    - **`failed`:** `markFailed(…, "send_failed")` only when the row is `sending` and `attempts === attempt`, otherwise a no-op. Returns `{}`.
+    - **Audit:** action `n8n.notification_<step>`, targetType `outbox`, targetId = the row id, reason `attempt=<n> granted=<bool>` for a claim.
   - `POST /n8n/overdue` → `internal.n8n.overdue`
     - **Payload:** `{}`.
-    - **Returns** `{forDate: today, loans: [{loanId, borrowerEmail, borrowerDisplayName, toolName, endDate}]}`, at most 200 loans, through `by_status_end`. A loan is included when it is approved, its `endDate` lies in `[today−7, today−1]`, its borrower exists, isn't anonymized and has an email, and it has no `sent` reminder for `today`.
+    - **Returns** `{forDate: today, loans: [{loanId, borrowerEmail, borrowerDisplayName, toolName, endDate}]}`, at most 200 loans, through `by_status_end`. A loan is included when all of these hold:
+      - it is approved, with `endDate` in `[today−7, today−1]`
+      - its borrower exists, isn't anonymized and has an email
+      - there is no reminder for `today` that is `sent`, or that is `sending` and less than 600 s old
     - **Audit:** action `n8n.list_overdue`, targetType `loans`, reason `count=<n>`.
-  - `POST /n8n/reminders` → `internal.n8n.recordReminder`
-    - **Payload:** `{loanId, forDate, status: "sent" | "failed", executionId}`. `executionId` is 1–100 characters from `[A-Za-z0-9_-]`.
-    - **Check:** `loanId` must pass `normalizeId("loans")`, otherwise INVALID_INPUT. `forDate` must be `today` or `today−1`, otherwise INVALID_INPUT. The loan must be approved, with `forDate − endDate` between 1 and 7 days, otherwise CONFLICT.
+  - `POST /n8n/reminders` → `internal.n8n.reminderStep`
+    - **Payload:** `{loanId, forDate, step: "claim" | "sent" | "failed", executionId}`. `executionId` is 1–100 characters from `[A-Za-z0-9_-]`.
+    - **Check:**
+      - `loanId` must pass `normalizeId("loans")`, otherwise INVALID_INPUT
+      - `forDate` must be `today` or `today−1`, otherwise INVALID_INPUT
+      - the loan must be approved, with `forDate − endDate` between 1 and 7 days, otherwise CONFLICT
     - **Run, looked up by `by_loan_date`:**
-      - no row → insert it
-      - `sent` exists → no-op, returning `{duplicate: true}`
-      - `failed` exists and the new status is `sent` → patch it to `sent`
-      - `failed` exists and the new status is `failed` → no-op
-    - **Events:** an automation event `reminder_sent` or `reminder_failed` (detail `forDate=<d>`), only when a row is inserted or upgraded.
-    - **Audit:** action `n8n.record_reminder`, targetType `reminders`.
+      - **`claim`:**
+        - granted (`{send: true}`, row `sending`, `recordedAt = now`) when there's no row, the row is `failed`, or the row is `sending` and at least 600 s old (Decision 2)
+        - otherwise `{send: false}`
+      - **`sent`:** any state that isn't `sent` → `sent`, with the event `reminder_sent`; `sent` → no-op
+      - **`failed`:** `sending` → `failed`, with the event `reminder_failed`; otherwise a no-op
+
+      Event detail is `forDate=<d>`. Events are written only on those transitions.
+    - **Audit:** action `n8n.reminder_<step>`, targetType `reminders`.
   - `POST /n8n/automation-errors` → `internal.n8n.recordError`
     - **Payload:** `{workflow, executionId, node, errorClass}`, each 1–100 characters and cleaned with `cleanText`, plus an optional `eventId` (0–200 characters).
     - **Loan link:** `loanId` is derived when the `eventId` prefix before the first `:` normalizes to a loans ID.
@@ -417,27 +460,47 @@ Still unverified, so each has a probe step and a named fallback:
     - a missing field → 400
     - env unset → 500
     - every error body exactly equals the generic JSON
+  - **`notificationStep`:**
+    - `claim is granted once per attempt`: a second claim for the same attempt → `{send:false}`, with no change
+    - a claim with an older attempt → `{send:false}`
+    - a claim on a `delivered`, `dead` or `skipped` row → `{send:false}`
+    - an unknown `eventId` → 400
+    - **`sent`:** → `delivered` with one `lender_notified` or `borrower_notified` event; `sent` twice → still one event; `sent` on a `pending` row (claim reply lost) → `delivered`
+    - **`failed`:**
+      - while `sending` at the same attempt → `pending`, with `send_failed` and backoff
+      - when the row isn't `sending` → no-op
+      - at attempt 6 → `dead`
+    - **The full race:**
+      1. claim granted
+      2. Convex fetch times out, so its `failed` settle is ignored
+      3. n8n sends `sent` → `delivered`
+      4. a later sweep never re-sends it
   - **`overdue`:**
     - `endDate` at `today−1` and `today−7` included; `today` and `today−8` excluded
-    - excludes a loan with a `sent` reminder today, but includes one with only a `failed` reminder
+    - excludes a loan reminded today: either `sent`, or `sending` and less than 600 s old
+    - includes one whose reminder is `failed`, or `sending` and 600 s old or more
     - excludes an anonymized borrower and one with no email
     - excludes every non-approved status
     - items carry exactly the 5 keys, with no lender data
-  - **`recordReminder`:**
-    - insert
-    - repeat `sent` → duplicate, with no new row and no new event
-    - failed → sent upgrade
-    - sent → failed ignored
-    - `recordReminder accepts forDate today or yesterday only` (`today−2` → 400)
-    - a loan 8 days overdue → 400
-    - an unknown or malformed `loanId` → 400
+  - **`reminderStep`:**
+    - **Claims:**
+      - a claim on a fresh loan → `send:true`; a second claim → `send:false`
+      - a claim after `failed` → `send:true`
+      - a claim on a `sending` row 599 s old → `false`; 600 s old → `true`
+    - **`sent` and `failed`:**
+      - `sent` → one `reminder_sent` event; `sent` twice → still one event
+      - `failed` after `sent` → no-op
+    - **Validation:**
+      - `reminderStep accepts forDate today or yesterday only` (`today−2` → 400)
+      - a loan 8 days overdue → 400
+      - an unknown or malformed `loanId` → 400
   - **`recordError`:**
     - a control character in `node` → 400
     - an `eventId` whose prefix is a real loan → the event is linked
     - a junk `eventId` → the event is recorded with no `loanId`
     - `detail` has no fields beyond the four
 - [ ] **Step 2: Run** the file. Expected: FAIL.
-- [ ] **Step 3: Implement** `convex/n8n.ts` and the three routes in `convex/http.ts`. Add the registry rows and regenerate the doc.
+- [ ] **Step 3: Implement** `convex/n8n.ts` and the four routes in `convex/http.ts`. Add the registry rows and regenerate the doc.
 - [ ] **Step 4: Run the full suite.** Expected: PASS.
 - [ ] **Step 5: Commit:** `feat: signed n8n write-back routes with replay protection`.
 
@@ -499,7 +562,7 @@ Still unverified, so each has a probe step and a named fallback:
 - Consumes: the protocol (Global Constraints), the routes (Task 5) and the outbox payload (Task 4)
 - Authoring: hand-write the JSON, modelled on the spike exports:
   - `git show spike/layer0:spike/n8n/spikeWfP12hmac01.json` (Webhook raw body → Crypto → Code verify)
-  - `…/spikeWfP13dedup1.json` (Remove Duplicates → Send Email)
+  - `…/spikeWfP13dedup1.json` (the Send Email node's shape only; Remove Duplicates is **not** used, per Decision 2)
   - `…/spikeWfP11echo01.json` (Crypto over a string → HTTP Request raw body)
   - `…/spikeWfP14fail01.json` and `spikeWfP14err001.json` (retries and the error workflow)
 - **Workflow contract:**
@@ -514,14 +577,14 @@ Still unverified, so each has a probe step and a named fallback:
         - string and date checks on every field
     - **Then:**
       - **invalid** → Respond 401 `{"error":"unauthorized"}`
-      - **valid** → Remove Duplicates (`removeItemsSeenInPreviousExecutions` on **`nonce`**, Always Output Data on)
-    - **After Remove Duplicates:**
-      - **a replayed nonce** → Respond 401
-      - **a new nonce** → Code "Compose": a plain-text subject and body per kind, with CR and LF stripped from every interpolated value
+      - **valid** → a signed `claim` to `/n8n/notifications`, sending `{step:"claim", attempt}` with the same `eventId`, signed with `lendloop-n2c` (`retryOnFail` 3 × 5000, `onError: "continueErrorOutput"`)
+    - **After the claim:**
+      - **the call failed, or the reply isn't `send: true`** → Respond 409 `{"error":"not_claimable"}`, and nothing is sent
+      - **`send: true`** → Code "Compose": a plain-text subject and body per kind, with CR and LF stripped from every interpolated value
       - → Send Email: `lendloop-smtp`, `emailFormat: "text"`, `retryOnFail`, `maxTries: 3`, `waitBetweenTries: 5000`, `onError: "continueErrorOutput"`
     - **After Send Email:**
-      - **success** → Respond 200 `{"sent":true}`
-      - **error output** → a signed report to `/n8n/automation-errors` that includes `eventId` (`onError: "continueRegularOutput"`) → Respond 502 `{"error":"send_failed"}`
+      - **success** → a signed `sent` call (`retryOnFail` **5** × 5000, `onError: "continueRegularOutput"`) → Respond 200 `{"sent":true}`
+      - **error output** → a signed `failed` call (same retries) → Respond 502 `{"error":"send_failed"}`
     - **Settings:** `errorWorkflow: "lendloopErrorWf1"`, `timezone: "UTC"`.
   - **`lendloopOverdue1`**
     - **Overdue list:**
@@ -531,8 +594,9 @@ Still unverified, so each has a probe step and a named fallback:
       - → HTTP Request: POST, raw body, `retryOnFail` 3 × 5000
       - → split `loans`
     - **Per loan:**
-      - Send Email (`onError: "continueErrorOutput"`)
-      - → a signed POST to `/n8n/reminders` with `status` `sent` (success branch) or `failed` (error branch), and `forDate` from the overdue response
+      - a signed `claim` to `/n8n/reminders` (`forDate` from the overdue response)
+      - → only on `send: true`, Send Email (`onError: "continueErrorOutput"`)
+      - → a signed `sent` (success branch) or `failed` (error branch) call, with 5 × 5000 retries
     - **Settings:** `errorWorkflow` and `timezone` as above.
   - **`lendloopErrorWf1`**
     - **Report:**
@@ -565,7 +629,8 @@ Still unverified, so each has a probe step and a named fallback:
     - the Webhook is POST with `rawBody: true`
     - every HTTP Request URL starts with `http://convex-backend:3211/n8n/`
     - every Send Email node uses `emailFormat` `text`
-    - the Remove Duplicates dedupe value references `nonce`
+    - no workflow contains a Remove Duplicates node
+    - **Claims gate every email:** walking the connections backwards from every Send Email node that emails a user (all except the error reporter's fallback) passes through an HTTP Request whose URL ends `/n8n/notifications` or `/n8n/reminders`, and then an IF on `send`
   - **Workflow settings:**
     - notify and overdue both set `settings.errorWorkflow` to `lendloopErrorWf1`
     - every workflow sets `settings.timezone` to `UTC`
@@ -593,7 +658,7 @@ Still unverified, so each has a probe step and a named fallback:
 
 - [ ] **Step 1: Probe two unverified facts. Record each result and ruling in the ledger.**
   - (a) Does `docker compose exec n8n n8n execute --id=lendloopOverdue1` run the scheduled workflow?
-    - **Fallback:** add a Webhook trigger `lendloop-overdue-run` to the same workflow, behind the same C2N verify-and-nonce chain as notify, and have the test call it signed.
+    - **Fallback:** add a Webhook trigger `lendloop-overdue-run` to the same workflow, behind the same C2N verification as notify, and have the test call it signed. A replay can only re-run the list; the reminder claims still stop duplicate emails.
   - (b) Seeding an overdue loan:
     - `npx convex import --table users --append <jsonl>`, then read the IDs back with `npx convex data users --format jsonLines`, then do the same for `tools` and `loans` (`endDate = today−2`, approved).
     - **Fallback:** the reminder test runs against whatever the list holds. It asserts signing, a 200 and at most one email per loan. The ledger notes that the one-email rule then rests on convex-test.
@@ -601,16 +666,17 @@ Still unverified, so each has a probe step and a named fallback:
   - **Before each:** `clearMail()`.
   - **After each:** close and anonymize what was seeded, with `internal/admin:closeLoan` and `anonymizeUser`, and make sure `n8n` and `mailpit` are running.
   1. **C2N webhook.**
-     - A signed notify body for `request_created` → 200, then exactly 1 email to the recipient, with the expected subject.
-     - The same body again → 401, and still 1 email.
-     - The same payload with a new nonce → 200 and 2 emails. This is at-least-once by design, and the test pins it.
      - A bad signature, a stale `issuedAt`, the wrong `keyId` or an unknown `kind` → 401 and no email.
+     - A correctly signed body whose `eventId` matches no outbox row → 409 and no email.
   2. **N2C route.** A signed POST to `http://127.0.0.1:3211/n8n/overdue` → 200 with `{forDate, loans}`. A replay → 401.
-  3. **End to end.** A harness user requests another harness user's tool through the real API. Within 120 s, Mailpit holds the lender's `request_created` email, and the outbox row is `delivered` (check with `npx convex data outbox`). This also proves that `redirect: "manual"` and the abort timer work on the real runtime.
+  3. **End to end.**
+     - A harness user requests another harness user's tool through the real API.
+     - Within 120 s, Mailpit holds exactly 1 `request_created` email to the lender, and the outbox row is `delivered` (check with `npx convex data outbox`). This also proves that `redirect: "manual"` and the abort timer work on the real runtime.
+     - **`a re-sent delivered event sends nothing`.** The test signs a fresh body for the same `eventId` and attempt and POSTs it to the webhook → 409, and still exactly 1 email after 30 s.
   4. **Reminder twice.** Run the overdue workflow twice on a seeded overdue loan → exactly 1 reminder email and 1 `reminders` row with status `sent`.
-  5. **`mailpit down then up: the email arrives after a retry`.**
+  5. **`mailpit down then up: exactly one email arrives after a retry`.**
      1. Stop Mailpit, then trigger a request.
-     2. Within 150 s the row is `pending`, with attempts ≥ 1 and `lastError` `http_502`. An `n8n_error` event is linked to the loan.
+     2. Within 150 s the row is `pending`, with attempts ≥ 1 and `lastError` `send_failed`.
      3. Start Mailpit. Within 240 s, exactly 1 email has arrived and the row is `delivered`.
   6. **n8n down.**
      1. Stop n8n, then trigger a request.
