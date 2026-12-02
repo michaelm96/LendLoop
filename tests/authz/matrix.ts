@@ -325,3 +325,88 @@ export const OPERATOR_FUNCTIONS: OperatorFn[] = [
     rule: "Closes an approved loan whose startDate <= today as returned (sets returnedAt), or as notReturned once overdue (endDate < today); any other state CONFLICT, missing loan NOT_FOUND. The same rules as loans.markReturned and loans.markNotReturned, for a lender who can't act (suspended, or about to be anonymized). Goes through the loan transition (version bump) and notifies nobody. Audited as loans.operator_close with reason approved -> <outcome>. Returns loanId and the new status.",
   },
 ];
+
+// Layer 2 internal functions with no caller: crons, the outbox and n8n's service mutations. authz-matrix.test.ts pins
+// that OPERATOR_FUNCTIONS and this list together are exactly the internal functions, each with its wrapper kind.
+export type SystemFn = { fn: string; kind: "systemMutation" | "systemQuery" | "systemAction" | "serviceMutation"; trigger: string; rule: string };
+export const SYSTEM_FUNCTIONS: SystemFn[] = [
+  {
+    fn: "jobs.daily",
+    kind: "systemMutation",
+    trigger: "Cron loan-jobs, daily at 00:15 UTC.",
+    rule: "One transaction per run. Escalation: approved loans with endDate <= today - 8 (day 8 of being overdue, after the day 1-7 reminders), scanned newest first (so a newly overdue loan is never hidden behind the escalated backlog), until 200 are newly handled (the rest wait for the next run) or 1000 loans are scanned (a jobs.escalation_scan_capped warning is logged). Each gets one `overdue_escalation` outbox row for the lender, keyed `<loanId>:escalation`, so a loan is escalated once ever; a lender whose row is missing, suspended or anonymized gets a `skipped` row (lastError lender_inactive) and an escalation_skipped event instead. Expiry: `requested` loans with startDate < today, at most 200 per run (the rest wait for the next run): declined through the loan transition (decidedAt and closedAt set, version bump) with a request_expired notification for the borrower, whatever the borrower's state. One loans.expire audit row per loan (actor system, reason start date passed) and one jobs.daily row per run with the counts (escalated, skipped, expired), written even when all are 0. Outbox rows hold references only (ASVS 14.2.6).",
+  },
+  {
+    fn: "outbox.sweep",
+    kind: "systemMutation",
+    trigger: "Cron outbox-sweep, every minute.",
+    rule: "At most 25 outbox rows per run, in index order. First `sending` rows whose 600 s n8n send lease has expired: back to `pending` with lastError send_unconfirmed and backoff, or `dead` on attempt 6 or a malformed attempts value. Then due `pending` rows: attempts already 6 (attempt 6's lease expired unsettled) or a malformed attempts value (not an integer 0-5) → `dead` with lastError timeout; otherwise attempts + 1, a 120 s lease, and outbox.deliver scheduled for that attempt. A dead row writes a notification_dead automation event.",
+  },
+  {
+    fn: "outbox.payload",
+    kind: "systemQuery",
+    trigger: "Called by outbox.deliver.",
+    rule: "Stale unless the row exists, is `pending` and is on that attempt. Skip reasons, checked in order: loan_missing, tool_missing, recipient_missing, recipient_anonymized, no_email, then for an `overdue_escalation` only (re-checked at delivery, ASVS 2.3.1) loan_not_overdue (the loan is no longer `approved`) and recipient_suspended (the lender was suspended after enqueue); every other kind still reaches a suspended recipient. Otherwise the eventId (the row's eventKey) and exactly kind, recipientEmail, recipientDisplayName, counterpartyDisplayName, toolName, startDate, endDate, status and attempt (ASVS 14.2.6): the recipient's email is the only email and no internal id is among the payload fields (the envelope eventId embeds the loan id and, but for an escalation, the recipient's user id); an anonymized or missing counterparty is \"deleted user\", a missing display name \"Neighbor\".",
+  },
+  {
+    fn: "outbox.settle",
+    kind: "systemMutation",
+    trigger: "Called by outbox.deliver.",
+    rule: "delivered applies to a `pending` or `sending` row whatever its attempt and writes lender_notified or borrower_notified (none if the loan is gone); a row already final is a no-op. skipped and failed apply only to a `pending` row on the same attempt: skipped writes notification_skipped; failed backs off 1 m, 5 m, 30 m, 2 h, 6 h (±10 %), and attempt 6 goes `dead` with notification_dead. Anything else (an older or newer attempt, or n8n holding the claim) is ignored and logged.",
+  },
+  {
+    fn: "outbox.deliver",
+    kind: "systemAction",
+    trigger: "Scheduled by outbox.sweep, once per claimed attempt.",
+    rule: "Runs outbox.payload: stale stops, skip settles skipped. Fetches only N8N_WEBHOOK_BASE_URL + /lendloop-notify, validated on every delivery (http, host n8n, no credentials, query or fragment; ASVS 13.2.4, 13.2.5); an invalid URL or a missing or empty key or key ID settles failed with config before signing. Signs the body with key C2N and a fresh nonce, POSTs with redirect manual, and gives up after 60 s (abort and timer). 2xx → delivered; 502 → no settle (n8n already reported send_failed; a lost report is recovered by the send lease); any other status → http_<status>; abort or timer → timeout; any other throw → network. The response body is never read or logged.",
+  },
+  {
+    fn: "n8n.notificationStep",
+    kind: "serviceMutation",
+    trigger: "POST /n8n/notifications (n8n's request-notification workflow).",
+    rule: "Claim and confirm for one outbox email; the envelope eventId is the row's eventKey (no row NOT_FOUND). claim is granted ({send: true}) only while the row is `pending` on that attempt and no claim of that attempt was granted before (claimedAttempt): it goes `sending` with a 600 s send lease and records claimedAttempt. Any other claim gets {send: false} and writes nothing, a second claim of an attempt after its failed step included, so each attempt sends at most one email; a first claim after Convex's own failed settle on that attempt is still granted. sent: a `pending` or `sending` row goes `delivered` with lender_notified or borrower_notified, whatever the attempt; otherwise a no-op. failed: only a `sending` row on that attempt backs off with lastError send_failed (`dead` with notification_dead on attempt 6); otherwise a no-op. Audited as `n8n.notification_<step>` on the outbox row, reason `attempt=<n> granted=<bool>` (claim) or `applied=<bool>`.",
+  },
+  {
+    fn: "n8n.overdue",
+    kind: "serviceMutation",
+    trigger: "POST /n8n/overdue (n8n's daily overdue-reminder workflow).",
+    rule: "Approved loans with endDate in [today−7, today−1], oldest first, at most 200 listed. Leaves out a loan whose borrower is missing, anonymized or has no email, one whose tool row is missing (it can't be described; it takes no slot of the 200), and one with a reminder for today that is `sent` or `sending` for under 600 s. Returns forDate (today) and, per loan, exactly loanId, borrowerEmail, borrowerDisplayName (\"Neighbor\" if unset), toolName and endDate: the borrower's own email is the only email, and no lender data (ASVS 14.2.6). Writes nothing else but the nonce and its audit row (n8n.list_overdue, reason `count=<n>`), except when the list is full: 200 listed means newer overdue loans wait behind the same oldest 200, so one overdue_capped automation event (source convex, detail `count=200 forDate=<today>`) is written, at most once per forDate (ASVS 16.5.2).",
+  },
+  {
+    fn: "n8n.reminderStep",
+    kind: "serviceMutation",
+    trigger: "POST /n8n/reminders (n8n's daily overdue-reminder workflow).",
+    rule: "loanId that is not a loans id INVALID_INPUT; forDate other than today or yesterday (a run that crossed UTC midnight) INVALID_INPUT; missing loan NOT_FOUND. A claim only: a loan that is not approved, or not 1-7 days past its endDate on forDate, CONFLICT (sent and failed are recorded even if the loan closed after the claim). On the (loanId, forDate) reminder: claim is granted ({send: true}; the row goes `sending` with recordedAt now and the caller's executionId) when there is no row, it `failed`, or its `sending` claim is 600 s old or more; otherwise {send: false}. sent: any state but `sent` (no row included) → `sent` with a reminder_sent event. failed: only a `sending` row claimed by the same executionId → `failed` with a reminder_failed event, so a late failed from an execution whose claim expired can't free a live re-claim; anything else is a no-op. Audited as `n8n.reminder_<step>`, target `<loanId>:<forDate>`, reason `granted=<bool>` (claim) or `applied=<bool>`.",
+  },
+  {
+    fn: "n8n.recordError",
+    kind: "serviceMutation",
+    trigger: "POST /n8n/automation-errors (n8n's error workflow).",
+    rule: "Records one n8n_error automation event whose detail is exactly the workflow, node, error class and execution ID, each cleaned to 1-100 characters (else INVALID_INPUT); never a payload or PII. Linked to a loan when the envelope eventId's prefix before the first `:` is a loans id; `err-<executionId>` links nothing. Each report is its own occurrence, so a second report records a second event; n8n's retry of the same request reuses its nonce and is refused as a replay. Audited as n8n.record_error.",
+  },
+];
+
+// n8n -> Convex routes in convex/http.ts. authz-matrix.test.ts pins this list to http.getRoutes(), each handler built by n8nRoute.
+export type HttpRoute = { method: "POST"; path: string; rule: string };
+export const HTTP_ROUTES: HttpRoute[] = [
+  {
+    method: "POST",
+    path: "/n8n/notifications",
+    rule: "Payload exactly {step: claim, sent or failed; attempt: an integer 1-6}; the envelope eventId is the outbox eventKey. Runs n8n.notificationStep: 200 with {send} for a claim, {} otherwise; no such row 400.",
+  },
+  {
+    method: "POST",
+    path: "/n8n/overdue",
+    rule: "Payload exactly {} (any field 400). Runs n8n.overdue: 200 with {forDate, loans}.",
+  },
+  {
+    method: "POST",
+    path: "/n8n/reminders",
+    rule: "Payload exactly {loanId: 1-64 of [a-z0-9]; forDate: YYYY-MM-DD; step: claim, sent or failed; executionId: 1-100 of [A-Za-z0-9_-]}. Runs n8n.reminderStep: 200 with {send} for a claim, {} otherwise; a refused loan or date 400.",
+  },
+  {
+    method: "POST",
+    path: "/n8n/automation-errors",
+    rule: "Payload exactly {workflow, executionId, node, errorClass}, each 1-100 characters with none of the characters stored text may not hold and no lone surrogate (a tab passes). Runs n8n.recordError, which cleans each to one line: 200 with {}.",
+  },
+];

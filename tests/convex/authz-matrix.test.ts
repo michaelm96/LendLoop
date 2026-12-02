@@ -1,10 +1,14 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { httpActionGeneric, httpRouter, type HttpRouter } from "convex/server";
 import { ConvexError } from "convex/values";
-import { MATRIX, OPERATOR_FUNCTIONS, type Role } from "../authz/matrix";
+import { HTTP_ROUTES, MATRIX, OPERATOR_FUNCTIONS, SYSTEM_FUNCTIONS, type Role } from "../authz/matrix";
 import { renderAuthzDoc } from "../authz/render";
 import { api } from "../../convex/_generated/api";
+import crons from "../../convex/crons";
+import http from "../../convex/http";
 import { WRAPPER } from "../../convex/lib/functions";
+import * as probeModule from "./probe";
 import { makeT, seedUsers } from "./setup";
 
 const ROLES: Role[] = ["anonymous", "owner", "other", "admin"];
@@ -32,7 +36,7 @@ describe.each(MATRIX)("$fn", (row) => {
 });
 
 it("docs/security/authorization.md is generated from the matrix", () => {
-  const doc = renderAuthzDoc(MATRIX, OPERATOR_FUNCTIONS);
+  const doc = renderAuthzDoc(MATRIX, OPERATOR_FUNCTIONS, SYSTEM_FUNCTIONS, HTTP_ROUTES);
   if (process.env.UPDATE_DOCS === "1") {
     mkdirSync(DOC_DIR, { recursive: true });
     writeFileSync(DOC, doc);
@@ -62,6 +66,15 @@ const tagged = Object.entries(loaded).flatMap(([path, mod]) =>
 );
 const ids = (fs: typeof tagged) => fs.map((f) => f.id).sort();
 const OPS = OPERATOR_FUNCTIONS.map((o) => o.fn).sort();
+const SYS = SYSTEM_FUNCTIONS.map((s) => s.fn).sort();
+
+// Shared by the real checks and their controls below, so the checks are not vacuous while the registries are empty.
+const SYSTEM_KINDS = new Set(["systemMutation", "systemQuery", "systemAction", "serviceMutation"]);
+const kindOf = (x: unknown) => (typeof x === "function" ? (x as unknown as Record<symbol, unknown>)[WRAPPER] : undefined);
+const systemKinds = (fs: { id: string; kind: unknown }[]) =>
+  fs.filter((f) => SYSTEM_KINDS.has(f.kind as string)).map((f) => `${f.id} ${String(f.kind)}`).sort();
+const routesOf = (r: HttpRouter) => r.getRoutes().map(([path, method]) => `${method} ${path}`).sort();
+const untaggedRoutes = (r: HttpRouter) => r.getRoutes().filter(([, , h]) => kindOf(h) !== "n8nRoute").map(([path, method]) => `${method} ${path}`);
 
 describe("matrix completeness", () => {
   it("scan is not vacuous", () => {
@@ -75,10 +88,39 @@ describe("matrix completeness", () => {
     expect(new Set(rows).size).toBe(rows.length);
     expect(rows).toEqual(ids(tagged.filter((f) => f.isPublic)));
   });
-  it("the internal functions are exactly OPERATOR_FUNCTIONS, each operatorMutation-built and not public", () => {
-    expect(new Set(OPS).size).toBe(OPS.length);
-    expect(ids(tagged.filter((f) => f.isInternal))).toEqual(OPS);
+  it("the internal functions are exactly OPERATOR_FUNCTIONS and SYSTEM_FUNCTIONS, disjoint, each listed once", () => {
+    const all = [...OPS, ...SYS].sort();
+    expect(new Set(all).size).toBe(all.length);
+    expect(ids(tagged.filter((f) => f.isInternal))).toEqual(all);
     expect(ids(tagged.filter((f) => f.kind === "operatorMutation"))).toEqual(OPS);
+  });
+  it("every system-kind function is in SYSTEM_FUNCTIONS with its kind, and every entry exists with that kind", () => {
+    expect(systemKinds(tagged)).toEqual(SYSTEM_FUNCTIONS.map((s) => `${s.fn} ${s.kind}`).sort());
+  });
+  it("every cron job targets a SYSTEM_FUNCTIONS entry whose trigger names the job", () => {
+    // Convex records each job's target as "module/path:export"; SYSTEM_FUNCTIONS ids use dots.
+    const jobs = Object.entries(crons.crons).map(([job, c]) => ({ job, fn: c.name.replace(/[:/]/g, ".") }));
+    expect(jobs.map((j) => j.job)).toContain("outbox-sweep"); // not vacuous
+    for (const { job, fn } of jobs) expect(SYSTEM_FUNCTIONS.find((s) => s.fn === fn)?.trigger, `${job} → ${fn}`).toContain(job);
+  });
+  it("the cron schedules are the plan's: the outbox sweep every minute, the loan jobs daily at 00:15 UTC", () => {
+    expect(Object.fromEntries(Object.entries(crons.crons).map(([job, c]) => [job, c.schedule]))).toEqual({
+      "outbox-sweep": { type: "interval", minutes: 1 },
+      "loan-jobs": { type: "daily", hourUTC: 0, minuteUTC: 15 },
+    });
+  });
+  it("the HTTP routes are exactly HTTP_ROUTES, and every route handler is built by n8nRoute", () => {
+    expect(routesOf(http)).toEqual(HTTP_ROUTES.map((r) => `${r.method} ${r.path}`).sort());
+    expect(untaggedRoutes(http)).toEqual([]);
+  });
+  it("controls: the system-kind scan finds each probe with its kind; the route check flags a raw handler and passes n8nRoute", () => {
+    const probes = Object.entries(probeModule).map(([id, x]) => ({ id, kind: kindOf(x) }));
+    expect(systemKinds(probes)).toEqual(["service serviceMutation", "systemRead systemQuery", "systemRun systemAction", "systemWrite systemMutation"]);
+    expect(routesOf(probeModule.probeHttp)).toEqual(["POST /probe"]);
+    expect(untaggedRoutes(probeModule.probeHttp)).toEqual([]);
+    const raw = httpRouter();
+    raw.route({ path: "/raw", method: "POST", handler: httpActionGeneric(async () => new Response("ok")) });
+    expect(untaggedRoutes(raw)).toEqual(["POST /raw"]);
   });
   it("operator functions are absent from the generated client api type", () => {
     // `api` is anyApi at runtime, so any path resolves here; the registration flags above are the runtime check.

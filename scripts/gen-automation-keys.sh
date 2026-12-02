@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Appends the two Convex <-> n8n HMAC keys and their key IDs to .env (run gen-secrets.sh first). Never prints a key.
+set -euo pipefail
+command -v openssl >/dev/null || { echo "openssl required" >&2; exit 1; }
+cd "$(dirname "$0")/.."
+[ -f .env ] || { echo ".env missing: run scripts/gen-secrets.sh first" >&2; exit 1; }
+! grep -q '^LENDLOOP_' .env || { echo "refusing: .env already has LENDLOOP_* values" >&2; exit 1; }
+umask 077
+[ -z "$(tail -c 1 .env)" ] || echo >> .env # a last line without a newline would swallow the first key name
+# Generated before the heredoc: a failure inside a heredoc's $(...) would not stop the script and would write an empty value.
+c2n_key=$(openssl rand -hex 32)
+n2c_key=$(openssl rand -hex 32)
+cat >> .env <<EOT
+LENDLOOP_C2N_KEY=${c2n_key}
+LENDLOOP_N2C_KEY=${n2c_key}
+LENDLOOP_C2N_KEY_ID=c2n-1
+LENDLOOP_N2C_KEY_ID=n2c-1
+EOT
+chmod 600 .env
+echo "appended LENDLOOP_C2N_KEY, LENDLOOP_N2C_KEY and their key IDs to .env"

@@ -1,14 +1,34 @@
-// The ONLY importer of query/mutation/internalMutation from _generated/server (tests/convex/no-raw-exports.test.ts
-// enforces it). Every function is built here, so authorization, audit and logging can't be forgotten (spec §6.3).
-import type { RegisteredMutation, RegisteredQuery, Scheduler, UserIdentity } from "convex/server";
-import { ConvexError, type ObjectType, type PropertyValidators } from "convex/values";
-import { internalMutation, mutation, query, type DatabaseReader, type DatabaseWriter } from "../_generated/server";
+// The ONLY importer of raw builders (query, mutation, internal*, httpAction) from _generated/server
+// (tests/convex/no-raw-exports.test.ts enforces it). Every function is built here, so authorization, audit and
+// logging can't be forgotten (spec §6.3).
+import type {
+  FunctionReference,
+  PublicHttpAction,
+  RegisteredAction,
+  RegisteredMutation,
+  RegisteredQuery,
+  Scheduler,
+  UserIdentity,
+} from "convex/server";
+import { ConvexError, v, type ObjectType, type PropertyValidators } from "convex/values";
+import {
+  httpAction,
+  internalAction,
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+  type ActionCtx,
+  type DatabaseReader,
+  type DatabaseWriter,
+} from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
 import { PendingSessionError, SuspendedCallerError, assertAdmin, getCaller, isActiveSession } from "./authz";
 import { todayUtc } from "./dates";
-import { AppError, type Result } from "./errors";
+import { AppError, type ErrorCode, type Result } from "./errors";
 import { log } from "./log";
+import { MAX_BODY_BYTES, SIGNATURE_HEADER, WINDOW_MS, parseSigned, verifySignature, type FieldCheck } from "./signing";
 
 // Tags every wrapper-built function; the deny-by-default test fails on any public export without it.
 export const WRAPPER = Symbol.for("lendloop.wrapper");
@@ -66,7 +86,7 @@ function masked(e: unknown, requestId: string, fn: string): unknown {
   return new Error("internal error");
 }
 
-type PublicCtx = { db: DatabaseReader; now: number; today: string };
+type ReadCtx = { db: DatabaseReader; now: number; today: string };
 
 // Queries can't write, so every decision goes to a log line (spec §6.3, ASVS 16.3.2). A deny throws
 // ConvexError({code}) and nothing else: the reason stays server-side. publicQuery makes no access
@@ -76,7 +96,7 @@ function decidedQuery<A extends PropertyValidators, R>(
   access: "public" | "user" | "admin",
   action: string | undefined,
   args: A,
-  handler: (ctx: PublicCtx, user: Doc<"users"> | undefined, args: ObjectType<A>) => Promise<R>,
+  handler: (ctx: ReadCtx, user: Doc<"users"> | undefined, args: ObjectType<A>) => Promise<R>,
 ): RegisteredQuery<"public", ObjectType<A>, Promise<R>> {
   const q = query({
     args,
@@ -105,7 +125,7 @@ function decidedQuery<A extends PropertyValidators, R>(
 
 export function publicQuery<A extends PropertyValidators, R>(def: {
   args: A;
-  handler: (ctx: PublicCtx, args: ObjectType<A>) => Promise<R>;
+  handler: (ctx: ReadCtx, args: ObjectType<A>) => Promise<R>;
 }) {
   return decidedQuery("publicQuery", "public", undefined, def.args, (ctx, _user, a) => def.handler(ctx, a));
 }
@@ -262,4 +282,192 @@ export function operatorMutation<A extends PropertyValidators, P extends Plan, O
     },
   });
   return tag(m as RegisteredMutation<"internal", ObjectType<A>, Promise<O>>, "operatorMutation");
+}
+
+// Layer 2 functions with no caller: crons and the outbox. Internal, so only the scheduler or another function reaches
+// them. They make no access decision and write no audit row by themselves: the function that uses one decides and
+// audits what it changes. Every throw is masked and rethrown, so a mutation rolls back.
+export function systemMutation<A extends PropertyValidators, R>(def: {
+  action: string;
+  args: A;
+  handler: (
+    ctx: { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string },
+    args: ObjectType<A>,
+  ) => Promise<R>;
+}): RegisteredMutation<"internal", ObjectType<A>, Promise<R>> {
+  const m = internalMutation({
+    args: def.args,
+    handler: async (ctx, args: ObjectType<A>): Promise<R> => {
+      const requestId = crypto.randomUUID();
+      const now = Date.now();
+      try {
+        return await def.handler({ db: ctx.db, scheduler: ctx.scheduler, now, today: todayUtc(now), requestId }, args);
+      } catch (e) {
+        throw masked(e, requestId, def.action);
+      }
+    },
+  });
+  return tag(m as RegisteredMutation<"internal", ObjectType<A>, Promise<R>>, "systemMutation");
+}
+
+export function systemQuery<A extends PropertyValidators, R>(def: {
+  args: A;
+  handler: (ctx: ReadCtx, args: ObjectType<A>) => Promise<R>;
+}): RegisteredQuery<"internal", ObjectType<A>, Promise<R>> {
+  const q = internalQuery({
+    args: def.args,
+    handler: async (ctx, args: ObjectType<A>): Promise<R> => {
+      const now = Date.now();
+      // Resolved before the handler runs (as decidedQuery does), so a failing metadata call can't replace the handler's error.
+      const fn = (await ctx.meta.getFunctionMetadata()).name;
+      try {
+        return await def.handler({ db: ctx.db, now, today: todayUtc(now) }, args);
+      } catch (e) {
+        throw masked(e, crypto.randomUUID(), fn);
+      }
+    },
+  });
+  return tag(q as RegisteredQuery<"internal", ObjectType<A>, Promise<R>>, "systemQuery");
+}
+
+export function systemAction<A extends PropertyValidators, R>(def: {
+  action: string;
+  args: A;
+  handler: (
+    ctx: { runQuery: ActionCtx["runQuery"]; runMutation: ActionCtx["runMutation"]; now: number; requestId: string },
+    args: ObjectType<A>,
+  ) => Promise<R>;
+}): RegisteredAction<"internal", ObjectType<A>, Promise<R>> {
+  const a = internalAction({
+    args: def.args,
+    handler: async (ctx, args: ObjectType<A>): Promise<R> => {
+      const requestId = crypto.randomUUID();
+      try {
+        return await def.handler({ runQuery: ctx.runQuery, runMutation: ctx.runMutation, now: Date.now(), requestId }, args);
+      } catch (e) {
+        throw masked(e, requestId, def.action);
+      }
+    },
+  });
+  return tag(a as RegisteredAction<"internal", ObjectType<A>, Promise<R>>, "systemAction");
+}
+
+export type ServiceResult<O> = { ok: true; data: O } | { ok: false; code: ErrorCode | "REPLAY" };
+// requestId is n8nRoute's, so the route's log lines, the mutation's log lines and the audit row share one id.
+type ServiceArgs<P> = { nonce: string; eventId: string; requestId: string; payload: P };
+// issuedAt is accepted up to WINDOW_MS either side of now, so a captured request stays fresh for at most two windows.
+const NONCE_TTL_MS = 2 * WINDOW_MS;
+
+// n8n's signed write-backs: in production reached through n8nRoute after the signature check (and, like every
+// internal function, by `npx convex run` with the deployment admin key). n8n is a service subject
+// (ASVS 8.3.3): it acts only through these narrow mutations, never on behalf of a user, and its audit rows say
+// actor "n8n" with no actorId. The nonce is consumed first, in the same transaction as the effect (ASVS 15.4.2):
+// a replay never reaches check; a deny commits the nonce, with the log line as its only record (no audit row);
+// any throw rolls the nonce back with everything else, so n8n can retry the same request.
+// `action` may be derived from the (already validated) payload, e.g. one name per step: every log line and the audit row
+// of that call then carry it.
+export function serviceMutation<A extends PropertyValidators, P extends Plan, O>(def: {
+  action: string | ((args: ObjectType<A>) => string);
+  args: A;
+  check: (ctx: ReadCtx, args: ObjectType<A>, meta: { eventId: string }) => Promise<P>; // read-only; throw AppError to deny
+  run: (
+    ctx: { db: DatabaseWriter; now: number; today: string; requestId: string },
+    args: ObjectType<A>,
+    plan: P,
+    meta: { eventId: string },
+  ) => Promise<O>;
+}): RegisteredMutation<"internal", ServiceArgs<ObjectType<A>>, Promise<ServiceResult<O>>> {
+  const m = internalMutation({
+    args: { nonce: v.string(), eventId: v.string(), requestId: v.string(), payload: v.object(def.args) },
+    handler: async (ctx, { nonce, eventId, requestId, payload }: ServiceArgs<ObjectType<A>>): Promise<ServiceResult<O>> => {
+      const now = Date.now();
+      const today = todayUtc(now);
+      const fn = typeof def.action === "string" ? def.action : def.action(payload);
+      try {
+        if (await ctx.db.query("usedNonces").withIndex("by_nonce", (q) => q.eq("nonce", nonce)).first()) {
+          log("warn", "n8n.replay", { requestId, fn, eventId });
+          return { ok: false, code: "REPLAY" };
+        }
+        await ctx.db.insert("usedNonces", { nonce, expiresAt: now + NONCE_TTL_MS });
+        let plan: P;
+        try {
+          plan = await def.check({ db: readOnly(ctx.db), now, today }, payload, { eventId });
+        } catch (e) {
+          if (!(e instanceof AppError)) throw e;
+          log("warn", "authz.deny", { requestId, fn, actor: "n8n", eventId, decision: "deny", code: e.code, reason: e.reason });
+          return { ok: false, code: e.code };
+        }
+        const data = await def.run({ db: ctx.db, now, today, requestId }, payload, plan, { eventId });
+        const { targetType, targetId, reason } = plan.audit;
+        await writeAudit(ctx.db, { requestId, actor: "n8n", action: fn, targetType, targetId, reason, decision: "allow" });
+        return { ok: true, data };
+      } catch (e) {
+        throw masked(e, requestId, fn); // always rethrow: the nonce and every write roll back
+      }
+    },
+  });
+  return tag(m as RegisteredMutation<"internal", ServiceArgs<ObjectType<A>>, Promise<ServiceResult<O>>>, "serviceMutation");
+}
+
+type OptionalKey<P> = { [K in keyof P]-?: object extends Pick<P, K> ? K : never }[keyof P] & string;
+
+const GENERIC = { 400: "bad_request", 401: "unauthorized", 500: "server_error" } as const;
+const respond = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+
+// n8n -> Convex. convex/http.ts registers each one inline, POST only (ASVS 4.1.4); it is never exported. The steps
+// run in order, and nothing touches the payload before the HMAC over the raw bytes is verified (ASVS 13.2.1): size,
+// config, signature, UTF-8, envelope (key ID, +/-WINDOW_MS, nonce, eventId), the route's field allow-list (ASVS 2.2.1),
+// then the service mutation. Callers only ever get a generic body (ASVS 16.5.1); every rejection logs a categorical
+// reason, never a body, payload, key, signature or nonce (ASVS 16.3.2, 16.3.3).
+// P comes from `mutation` alone (NoInfer), so the compiler holds `fields` to exactly the mutation's payload keys and
+// `optional` to its optional ones: whatever the allow-list passes, the args validator accepts (a 400, never a 500).
+// An empty payload takes Record<string, never>: the mapped type would be `{}`, which skips excess-property checks.
+export function n8nRoute<P, O>(def: {
+  action: string;
+  mutation: FunctionReference<"mutation", "internal", ServiceArgs<P>, ServiceResult<O>>;
+  fields: NoInfer<[keyof P] extends [never] ? Record<string, never> : { [K in keyof P & string]-?: FieldCheck }>;
+  optional?: NoInfer<OptionalKey<P>[]>;
+}): PublicHttpAction {
+  const h = httpAction(async (ctx, request) => {
+    const requestId = crypto.randomUUID(); // one per request, passed to the mutation (ASVS 16.2.1)
+    const reject = (status: keyof typeof GENERIC, reason: string) => {
+      log(status === 500 ? "error" : "warn", "n8n.reject", { requestId, route: def.action, status, reason });
+      return respond(status, { error: GENERIC[status] });
+    };
+    // One catch for every step, so no throw reaches Convex's default error response.
+    try {
+      const body = new Uint8Array(await request.arrayBuffer());
+      if (body.byteLength > MAX_BODY_BYTES) return reject(400, "body_too_large");
+      const key = process.env.LENDLOOP_N2C_KEY;
+      const keyId = process.env.LENDLOOP_N2C_KEY_ID;
+      if (!key || !keyId) {
+        log("error", "n8n.config_missing", { requestId, route: def.action });
+        return reject(500, "config_missing");
+      }
+      if (!(await verifySignature(key, body, request.headers.get(SIGNATURE_HEADER)))) return reject(401, "bad_signature");
+      let text: string;
+      try {
+        text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+      } catch {
+        return reject(400, "bad_utf8");
+      }
+      const parsed = parseSigned(text, { now: Date.now(), keyId, fields: def.fields, optional: def.optional });
+      if (!parsed.ok) {
+        // An unknown field's name is signer-supplied text, so the reason drops it. missing_field:<k> and
+        // bad_field:<k> name a key from the route's own allow-list and stay.
+        const reason = parsed.reason.startsWith("unknown_field:") ? "unknown_field" : parsed.reason;
+        return reject(parsed.layer === "envelope" ? 401 : 400, reason);
+      }
+      // The allow-list checked every field; the mutation's args validator checks them again.
+      const { nonce, eventId } = parsed.env;
+      const res = await ctx.runMutation(def.mutation, { nonce, eventId, requestId, payload: parsed.payload as P });
+      if (!res.ok) return res.code === "REPLAY" ? reject(401, "replay") : reject(400, res.code);
+      return respond(200, res.data);
+    } catch (e) {
+      masked(e, requestId, def.action);
+      return reject(500, "unexpected_error");
+    }
+  });
+  return tag(h, "n8nRoute");
 }

@@ -14,8 +14,22 @@ export const AUTH_DIR = "playwright/.auth";
 const RUN_FILE = `${AUTH_DIR}/run.json`;
 
 // The nomfa roles have no TOTP factor and are never signed in by setup: they are the session-task tests' fresh accounts
-// (one enrols during its test, so the API-level test needs its own).
-export const ROLES = ["lender", "borrower", "admin", "borrower-1", "borrower-2", "borrower-3", "borrower-4", "borrower-5", "nomfa", "nomfa-api"] as const;
+// (one enrols during its test, so the API-level test needs its own). notify-lender and notify-borrower belong to
+// automation.spec.ts alone, so its emails and loans never mix with flows.spec.ts.
+export const ROLES = [
+  "lender",
+  "borrower",
+  "admin",
+  "borrower-1",
+  "borrower-2",
+  "borrower-3",
+  "borrower-4",
+  "borrower-5",
+  "nomfa",
+  "nomfa-api",
+  "notify-lender",
+  "notify-borrower",
+] as const;
 export type Role = (typeof ROLES)[number];
 export type RunUser = { email: string; firstName: string; clerkId: string; secret?: string; lastStep?: number; convexId?: string };
 export type Run = { runId: string; users: Partial<Record<Role, RunUser>> };

@@ -1,3 +1,6 @@
+// Naming convention for audit `action` and log `event` values: `<area>.<verb>`, lowercase, snake_case words.
+// The area is a table (loans, tools, users, reminders) or a subsystem (outbox, n8n, jobs, retention).
+// Operator commands keep their `operator.` prefix. Example: loans.not_returned.
 import type { DatabaseWriter } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 

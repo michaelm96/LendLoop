@@ -96,6 +96,8 @@ Ambiguities resolved here (**owner's calls unless marked "builder's call"**; the
    - On an admin-removal cancel, both parties.
    - On returned or not returned, nobody.
    - **Overdue:** the borrower gets a reminder once a day for 7 days after `endDate`. Then the reminders stop, and the lender gets **one** escalation email saying they can close the loan as not returned (owner-approved 2026-12-01).
+   - **Expired requests:** a daily job declines `requested` loans whose start date passed without a decision, and emails the borrower a new `request_expired` notification (Layer 2 plan, 2026-12-02).
+   - **Inactive lender:** if the lender is suspended or anonymized, no escalation is sent. It is recorded once as `escalation_skipped` in the admin "Automation health" view, so the operator can run `closeLoan` (Layer 2 plan, 2026-12-02).
 8. **Account suspension (owner-approved 2026-12-02).**
    - **Who can suspend.** Admins can suspend users whose role is `user`. Only the operator can suspend an admin, through `internal/admin:suspendUser`. Nobody can suspend themselves. A reason of 1–200 characters is required, and every suspension is audited.
    - **Enforcement, in two layers:**
@@ -160,11 +162,11 @@ Every inbound edge validates its input and authenticates the caller.
 |---|---|---|
 | `users` | `tokenIdentifier` (unique idx), `clerkUserId` (= identity `subject`, idx), `role: "user"\|"admin"`, `trustedLender: bool`, `displayName`, `email`, `createdAt`, `lastSeenAt`, `anonymizedAt?`, `suspendedAt?`, `suspendedBy?`, `suspensionReason?` | Upserted from the verified identity on the first authenticated mutation. `email` is PII and is only ever sent to n8n as a notification recipient, never returned to another user. Role lives **here**, not in Clerk metadata (ASVS 8.3.2: changes apply immediately). |
 | `tools` | `ownerId`, `name`, `category` (enum), `condition` (enum), `description`, `createdAt`, `updatedAt`, `removedAt?`, `removedBy?`, `removalReason?` | Indexes on owner and category. Length limits: name 1–80, description ≤ 500. Categories and conditions are fixed allow-lists. |
-| `loans` | `toolId`, `lenderId` (denormalized at request time), `borrowerId`, `startDate`, `endDate`, `status`, `decidedAt?`, `returnedAt?`, `version` | Indexes on tool+status, borrower, lender, status+endDate. `version` increments on every transition, which feeds the outbox idempotency key. |
+| `loans` | `toolId`, `lenderId` (denormalized at request time), `borrowerId`, `startDate`, `endDate`, `status`, `decidedAt?`, `returnedAt?`, `closedAt?`, `version` | Indexes on tool+status+endDate, borrower, lender, status+endDate, status+startDate, status+closedAt. `version` increments on every transition, which feeds the outbox idempotency key. `closedAt` is set on every terminal transition and drives retention; rows closed before Layer 2 fall back to `_creationTime` (Layer 2 plan, 2026-12-02). |
 | `outbox` | `eventKey` (unique idx, `${loanId}:v${version}:${recipientId}`, or `${loanId}:escalation`), `kind`, `loanId`, `recipientId`, `status: pending\|delivered\|dead\|skipped`, `attempts`, `nextAttemptAt`, `lastError?` | Written in the **same transaction** as the loan transition. It stores **references only**. The minimal payload (§6.7) is built at delivery time, so no PII sits in the outbox, and anonymized or email-less recipients come out as `skipped`. Delivered by a scheduled internal action. (Refined during planning, 2026-12-01.) |
 | `reminders` | `loanId`, `forDate` (unique idx on the pair), `status: sent\|failed`, `executionId`, `recordedAt` | n8n write-back target, made idempotent by the unique pair. |
 | `automationEvents` | `loanId?`, `kind`, `source: convex\|n8n`, `detail` (non-PII), `at` | Feeds the "Reminder sent 2 days ago" display and the admin automation-health view. |
-| `auditEvents` | `at` (UTC), `requestId`, `actorId?`, `action`, `targetType`, `targetId?`, `decision: allow\|deny`, `reason?` | Append-only. No public or internal mutation can update or delete rows, except the retention job. |
+| `auditEvents` | `at` (UTC), `requestId`, `actorId?`, `action`, `targetType`, `targetId?`, `decision: allow\|deny`, `reason?` | Append-only. No public or internal mutation can update or delete rows, except the retention job. `actor` may be `"n8n"` for accepted n8n write-backs (Layer 2 plan, 2026-12-02). |
 | `usedNonces` | `nonce` (unique idx), `expiresAt` | Replay protection for inbound n8n calls and step-up assertions. Purged by cron. |
 
 Convex has no unique constraints. "Unique idx" means: look the value up by index, and insert only if it's absent, all inside one mutation. Serializable transactions make that safe.
@@ -183,7 +185,7 @@ Convex has no unique constraints. "Unique idx" means: look the value up by index
   - Queries can't write in Convex, so their decisions go out as structured JSON log lines (`{requestId, actor, fn, decision}`).
   - Both destinations are documented in the logging inventory.
 - **Suspension check.** `getCaller` throws `ACCOUNT_SUSPENDED` once the `users` row has loaded and `suspendedAt` is set, so every wrapped function denies a suspended caller on their next call. `users.ensure` never reads or writes the suspension fields. Tools whose owner is suspended are excluded from every tool listing.
-- **Service subject (8.3.3).** n8n is a service, not a user. Its endpoints are narrow, purpose-built operations ("list overdue loans", "record reminder for loan X on date D", "record automation error"). They never let a caller act on behalf of an arbitrary user, and they never expose a generic mutation proxy.
+- **Service subject (8.3.3).** n8n is a service, not a user. Its endpoints are narrow, purpose-built operations ("list overdue loans", "record reminder for loan X on date D", "record automation error"). They never let a caller act on behalf of an arbitrary user, and they never expose a generic mutation proxy. `"n8n"` is an audit actor: accepted write-backs get audit rows, rejected calls are log-only (Layer 2 plan, 2026-12-02).
 - **Adaptive or contextual controls (8.1.3, 8.1.4, 8.2.4).** Documented as a **gap**: the stack has no device posture or location signal. Clerk's bot protection is listed as inherited.
 
 ### 6.4 Admin step-up (ASVS 7.5.3, 8.4.2) — the riskiest custom piece
@@ -215,7 +217,7 @@ It gets its own unit tests, including a tampered-signature case, an expired case
 
 ### 6.5 Convex ↔ n8n signing protocol (ASVS 4.1.5, 13.2.1, 11.x)
 
-- **Two keys, one per direction:** `C2N` (Convex→n8n) and `N2C` (n8n→Convex). Each key has a key ID so it can be rotated: verifiers accept the current key and the previous one during a rotation window (13.3.4). Key generation, storage, rotation schedule and revocation are documented in `docs/security/secrets-and-rotation.md` (13.1.4).
+- **Two keys, one per direction:** `C2N` (Convex→n8n) and `N2C` (n8n→Convex). Each key has a key ID so it can be rotated: verifiers accept the current key and the previous one during a rotation window (13.3.4). Layer 2 uses fixed key IDs `c2n-1` and `n2c-1` and accepts the current key only; the previous-key window stays in Layer 4 (Layer 2 plan, 2026-12-02). Key generation, storage, rotation schedule and revocation are documented in `docs/security/secrets-and-rotation.md` (13.1.4).
 - **The signed bytes are exactly the raw request body.** The body is JSON and always contains `v`, `keyId`, `issuedAt` (ISO UTC), `nonce` (128-bit CSPRNG) and `eventId`. Header: `X-LendLoop-Signature: v1=<hex HMAC-SHA256(rawBody)>`. Because the timestamp and nonce sit inside the signed body, n8n's Crypto node can HMAC the raw binary `data` directly.
 - **Convex verification** of inbound calls:
   - read `request.arrayBuffer()`
@@ -229,7 +231,7 @@ It gets its own unit tests, including a tampered-signature case, an expired case
 - **n8n verification** of inbound webhooks:
   - Webhook (Raw Body on, POST only) → Crypto node (HMAC SHA256 over binary `data`, secret from Crypto credential `lendloop-c2n`)
   - → Code node: constant-time compare with `crypto.timingSafeEqual` (the runner sidecar allow-lists `crypto`), timestamp window, and schema check
-  - → **Remove Duplicates (across executions) keyed on `eventId`** — still to verify in Layer 0; if it isn't available, record a processed-event key through Convex instead
+  - → **Claim and confirm through Convex (replaces Remove Duplicates, which records the event ID even when the email then fails):** a signed `claim` call before sending, granted once per attempt and only while the row is `pending`; a signed `sent` call after (retried 5 times); `failed` on a send error (Layer 2 plan, 2026-12-02)
   - → Send Email (plain text)
 - **n8n signing** of outbound calls: a Code or Set node builds the body string, the Crypto node computes its HMAC with credential `lendloop-n2c`, and the HTTP Request node sends **the same string as a raw body**. Whether the raw-body send is byte-exact is **unverified**, so Layer 0 proves it against Convex.
   - **Envelope fallback** (if the raw body isn't byte-exact): the body becomes `{"payload": "<canonical JSON string>"}`, and the signature covers the UTF-8 bytes of the `payload` string. A JSON string value survives re-serialization of the outer object unchanged. Convex parses the outer object, verifies the payload, and only then parses the payload. If the fallback is used, it applies in both directions so there is a single protocol.
@@ -240,10 +242,11 @@ It gets its own unit tests, including a tampered-signature case, an expired case
 
 - **Convex → n8n uses a transactional outbox.**
   - Each loan transition writes its outbox row in the same mutation.
-  - `ctx.scheduler.runAfter(0, internal.outbox.deliver, {id})` attempts delivery. A 2xx response from the n8n webhook means delivered; the webhook is set to respond when the last node finishes.
+  - A 1-minute cron claims due rows and a system action attempts delivery, instead of `runAfter(0)` from each mutation; a notification can take about a minute (Layer 2 plan, 2026-12-02). A 2xx response from the n8n webhook means sent; the webhook is set to respond when the last node finishes. A row stuck in `sending` is retried after 10 minutes, which can rarely send a second copy (Layer 2 plan, 2026-12-02).
   - Failures retry with exponential backoff and jitter (1 m, 5 m, 30 m, 2 h, 6 h).
   - After the last attempt the row becomes `dead`, and an `automationEvents` error appears in the admin "Automation health" view.
   - A cron sweeps for stuck `pending` rows.
+  - Per-run caps: outbox sweep 25 rows a minute, overdue list 200 loans, request expiry 200 a day; anything over is picked up on a later run (Layer 2 plan, 2026-12-02).
   - This covers the case where n8n is down, so its own error workflow never fires.
 - **n8n side.**
   - HTTP and Email nodes retry 3–5 times, ≤ 5 s apart (n8n's cap), then stop the workflow.
@@ -281,11 +284,11 @@ A daily Convex cron enforces these defaults; the builder may tune the numbers bu
 | Delivered outbox rows | 30 days |
 | Dead outbox rows | 90 days |
 | Expired nonces | when they expire |
-| Soft-removed tools | 30 days, and only once all their loans are closed |
+| Soft-removed tools | 30 days, and only once no loan references them (Layer 2 plan, 2026-12-02) |
 | Audit events | 365 days |
 | Users with no activity for 12 months and no open loans or active listings | **Anonymized**: `email` and `displayName` are wiped and `anonymizedAt` is set. Their closed loans show "deleted user". |
 
-Every deletion and anonymization run is itself audited, with counts only.
+Every deletion and anonymization run is itself audited, with counts only. Per-run caps: 500 deletions per table a day and 100 anonymizations a day; anything over is picked up on a later run (Layer 2 plan, 2026-12-02).
 
 The operator can also anonymize a user on request with `npx convex run internal/admin:anonymizeUser`. That command first closes the user's open requests, cancels their future approved loans with notifications, and soft-removes their listings, then wipes the personal fields. It's audited. This covers people who delete their Clerk account, since Clerk can't notify local Convex (owner-approved 2026-12-01).
 

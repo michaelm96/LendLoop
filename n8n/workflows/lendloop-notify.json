@@ -1,0 +1,769 @@
+{
+  "id": "lendloopNotify01",
+  "name": "LendLoop - request notification",
+  "active": false,
+  "nodes": [
+    {
+      "id": "362c4be0-abac-467f-a104-b50ecf1a2f53",
+      "position": [
+        0,
+        200
+      ],
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.2,
+      "webhookId": "68e07929-7971-40dd-aa8b-b4d64ba5b09d",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-notify",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "7564b225-a3ef-4c4c-aa00-ac29b8db0057",
+      "position": [
+        220,
+        200
+      ],
+      "name": "HMAC request",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "crypto": {
+          "id": "lendloopCredC2N1",
+          "name": "lendloop-c2n"
+        }
+      },
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "binaryData": true,
+        "binaryPropertyName": "data",
+        "dataPropertyName": "computed",
+        "encoding": "hex"
+      }
+    },
+    {
+      "id": "9a822304-1481-4e58-aebe-dd5b6cbd21f8",
+      "position": [
+        440,
+        200
+      ],
+      "name": "Verify",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Verifies a Convex -> n8n notification: the HMAC over the raw body, then the envelope and every field, by the same\n// rules as parseSigned in convex/lib/signing.ts. The reason stays in this execution; the reply is always the generic 401.\nconst crypto = require('crypto');\nconst KINDS = ['request_created', 'request_approved', 'request_declined', 'request_auto_declined', 'request_cancelled', 'loan_cancelled', 'loan_cancelled_by_admin', 'overdue_escalation', 'request_expired'];\nconst STATUSES = ['requested', 'approved', 'declined', 'cancelled', 'returned', 'notReturned'];\nconst FORBIDDEN = /[\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F\\u061C\\u200B-\\u200F\\u2028-\\u202E\\u2060-\\u2069\\uFEFF]/;\nconst LONE_SURROGATE = /[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/;\n// One mailbox only: Send Email's To accepts lists and display names, so none of their syntax gets through.\nconst SINGLE_ADDRESS = /^[^\\s@<>()[\\]\\\\,;:\"\\p{Cc}\\p{Cf}]+@[^\\s@<>()[\\]\\\\,;:\"\\p{Cc}\\p{Cf}]+$/u;\nconst ENVELOPE = ['v', 'keyId', 'issuedAt', 'nonce', 'eventId'];\nconst text = (min, max) => (v) => typeof v === 'string' && [...v].length >= min && [...v].length <= max && !FORBIDDEN.test(v) && !LONE_SURROGATE.test(v);\nconst isoDate = (v) => {\n  if (typeof v !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}$/.test(v)) return false;\n  const t = Date.parse(`${v}T00:00:00.000Z`);\n  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === v;\n};\nconst FIELDS = {\n  kind: (v) => KINDS.includes(v),\n  recipientEmail: (v) => text(3, 254)(v) && SINGLE_ADDRESS.test(v),\n  recipientDisplayName: text(1, 100),\n  counterpartyDisplayName: text(1, 100),\n  toolName: text(1, 100),\n  startDate: isoDate,\n  endDate: isoDate,\n  status: (v) => STATUSES.includes(v),\n  attempt: (v) => Number.isInteger(v) && v >= 1 && v <= 6,\n};\nconst fail = (reason) => [{ json: { valid: false, reason } }];\n\ntry {\n  const hook = $('Webhook').first();\n  const header = (hook.json.headers || {})['x-lendloop-signature'];\n  // Format first, before any comparison and independent of the secret: Buffer.from(hex) alone would accept uppercase\n  // and stop at the first bad character.\n  if (typeof header !== 'string' || !/^v1=[0-9a-f]{64}$/.test(header)) return fail('bad_header');\n  const computed = $input.first().json.computed;\n  if (typeof computed !== 'string' || !/^[0-9a-f]{64}$/.test(computed)) return fail('no_hmac');\n  if (!crypto.timingSafeEqual(Buffer.from(header.slice(3), 'hex'), Buffer.from(computed, 'hex'))) return fail('bad_signature');\n\n  // The Webhook keeps the raw body inline as base64: the same bytes the HMAC node read. A reference (another binary\n  // data mode) can't be read from here, so it fails closed.\n  const bin = hook.binary && hook.binary.data;\n  if (!bin || typeof bin.data !== 'string' || bin.id) return fail('no_body');\n  const bytes = Buffer.from(bin.data, 'base64');\n  if (bytes.length > 16384) return fail('too_large');\n  let m;\n  try {\n    m = JSON.parse(bytes.toString('utf8'));\n  } catch (e) {\n    return fail('bad_json');\n  }\n  if (typeof m !== 'object' || m === null || Array.isArray(m)) return fail('bad_json');\n  if (m.v !== 1) return fail('bad_version');\n  if (m.keyId !== 'c2n-1') return fail('unknown_key');\n  const at = m.issuedAt;\n  if (typeof at !== 'string' || !/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}\\.\\d{3}Z$/.test(at)) return fail('bad_issued_at');\n  const ms = new Date(at).getTime();\n  if (Number.isNaN(ms) || new Date(ms).toISOString() !== at) return fail('bad_issued_at');\n  if (Math.abs(Date.now() - ms) > 300000) return fail('stale');\n  if (typeof m.nonce !== 'string' || !/^[0-9a-f]{32}$/.test(m.nonce)) return fail('bad_nonce');\n  if (!text(1, 200)(m.eventId)) return fail('bad_event_id');\n  const keys = Object.keys(m).filter((k) => !ENVELOPE.includes(k));\n  for (const k of keys) if (!Object.hasOwn(FIELDS, k)) return fail('unknown_field');\n  for (const k of Object.keys(FIELDS)) if (!keys.includes(k)) return fail('missing_field');\n  for (const k of keys) if (!FIELDS[k](m[k])) return fail('bad_field');\n\n  const out = { valid: true, eventId: m.eventId };\n  for (const k of Object.keys(FIELDS)) out[k] = m[k];\n  return [{ json: out }];\n} catch (e) {\n  return fail('error');\n}"
+      }
+    },
+    {
+      "id": "653c9646-ebb1-4871-a1aa-06fd820c2f1c",
+      "position": [
+        660,
+        200
+      ],
+      "name": "Is valid",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "66e9b7d7-7718-46dc-a047-0451e541089c",
+              "leftValue": "={{ $json.valid === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "7d6898d9-801b-4c9f-a7ea-6d546233e1bb",
+      "position": [
+        880,
+        600
+      ],
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\":\"unauthorized\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "a67537b3-f17e-495b-aeaa-ad56430df8ef",
+      "position": [
+        880,
+        200
+      ],
+      "name": "Sign claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// The signed body for POST /n8n/notifications, step \"claim\", with the webhook's eventId and attempt. The HMAC node\n// after this signs it with lendloop-n2c.\nconst crypto = require('crypto');\nconst p = $('Verify').first().json;\nconst body = JSON.stringify({\n  v: 1,\n  keyId: 'n2c-1',\n  issuedAt: new Date().toISOString(),\n  nonce: crypto.randomBytes(16).toString('hex'),\n  eventId: p.eventId,\n  step: 'claim',\n  attempt: p.attempt,\n});\nreturn [{ json: { body } }];"
+      }
+    },
+    {
+      "id": "a135de7b-f844-43f1-ad78-8bd3194ac141",
+      "position": [
+        1100,
+        200
+      ],
+      "name": "HMAC claim",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "crypto": {
+          "id": "lendloopCredN2C1",
+          "name": "lendloop-n2c"
+        }
+      },
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "sig",
+        "encoding": "hex"
+      }
+    },
+    {
+      "id": "b43f8e27-905c-4236-a125-820873293a76",
+      "position": [
+        1320,
+        200
+      ],
+      "name": "Claim",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "http://convex-backend:3211/n8n/notifications",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "=v1={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "a2c23ac0-cd79-481c-af6c-c7b3b40d7048",
+      "position": [
+        1540,
+        200
+      ],
+      "name": "Is granted",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "9a3c0a16-9580-4de8-a06e-cc4ade9d5492",
+              "leftValue": "={{ $json.send === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "bf90366b-a43d-4a0a-aaeb-098181df1e79",
+      "position": [
+        1760,
+        400
+      ],
+      "name": "Respond 409 not claimable",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\":\"not_claimable\"}",
+        "options": {
+          "responseCode": 409
+        }
+      }
+    },
+    {
+      "id": "3b129d86-a4d1-4a69-a674-f63565ed69f8",
+      "position": [
+        1540,
+        600
+      ],
+      "name": "Respond 409 claim failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\":\"not_claimable\"}",
+        "options": {
+          "responseCode": 409
+        }
+      }
+    },
+    {
+      "id": "25217e33-f208-4873-a656-aaa830fc49da",
+      "position": [
+        1760,
+        600
+      ],
+      "name": "Report claim failure",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "claim call failed"
+      }
+    },
+    {
+      "id": "2039cde9-2779-4fea-a92c-1a99683d9526",
+      "position": [
+        1760,
+        200
+      ],
+      "name": "Compose",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// A plain-text email per notification kind, from the verified payload's fields only. CR and LF are stripped from every\n// interpolated value; subjects carry no user text but the tool name.\nconst p = $('Verify').first().json;\nconst one = (v) => String(v).replace(/[\\r\\n]+/g, ' ');\nconst tool = one(p.toolName);\nconst them = one(p.counterpartyDisplayName);\nconst dates = `${one(p.startDate)} to ${one(p.endDate)}`;\nconst TEMPLATES = {\n  request_created: [`New request for ${tool}`, `${them} would like to borrow your ${tool} from ${dates}.\\n\\nSign in to LendLoop to approve or decline the request.`],\n  request_approved: [`Your request for ${tool} was approved`, `${them} approved your request to borrow ${tool} from ${dates}.`],\n  request_declined: [`Your request for ${tool} was declined`, `${them} declined your request to borrow ${tool} from ${dates}.`],\n  request_auto_declined: [`Your request for ${tool} was declined`, `Your request to borrow ${tool} from ${them} for ${dates} was declined automatically: the tool is no longer available for those dates.`],\n  request_cancelled: [`Request for ${tool} cancelled`, `The request from ${them} to borrow your ${tool} from ${dates} was cancelled.`],\n  loan_cancelled: [`Loan of ${tool} cancelled`, `The loan of ${tool} with ${them} from ${dates} was cancelled.`],\n  loan_cancelled_by_admin: [`Loan of ${tool} cancelled by an administrator`, `An administrator cancelled the loan of ${tool} with ${them} from ${dates}.`],\n  overdue_escalation: [`${tool} has not been returned`, `${them} has not returned your ${tool}. The loan ended on ${one(p.endDate)}.\\n\\nSign in to LendLoop to record the return, or mark it as not returned.`],\n  request_expired: [`Your request for ${tool} expired`, `Your request to borrow ${tool} from ${them} for ${dates} expired: it was not approved before the start date.`],\n};\nif (!Object.hasOwn(TEMPLATES, p.kind)) throw new Error('unknown notification kind');\nconst [subject, body] = TEMPLATES[p.kind];\nreturn [{ json: { to: one(p.recipientEmail), subject, text: `Hi ${one(p.recipientDisplayName)},\\n\\n${body}\\n\\nLendLoop\\n` } }];"
+      }
+    },
+    {
+      "id": "dc68ec33-3f13-4e34-af0f-c21ea38780b4",
+      "position": [
+        1980,
+        200
+      ],
+      "name": "Send Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "smtp": {
+          "id": "lendloopCredSmtp",
+          "name": "lendloop-smtp"
+        }
+      },
+      "parameters": {
+        "fromEmail": "LendLoop <noreply@lendloop.test>",
+        "emailFormat": "text",
+        "toEmail": "={{ $json.to }}",
+        "subject": "={{ $json.subject }}",
+        "text": "={{ $json.text }}",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    },
+    {
+      "id": "405a1a7e-64ef-4038-a2a7-5b3990496460",
+      "position": [
+        2200,
+        0
+      ],
+      "name": "Sign sent",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// The signed body for POST /n8n/notifications, step \"sent\", with the webhook's eventId and attempt. The HMAC node\n// after this signs it with lendloop-n2c.\nconst crypto = require('crypto');\nconst p = $('Verify').first().json;\nconst body = JSON.stringify({\n  v: 1,\n  keyId: 'n2c-1',\n  issuedAt: new Date().toISOString(),\n  nonce: crypto.randomBytes(16).toString('hex'),\n  eventId: p.eventId,\n  step: 'sent',\n  attempt: p.attempt,\n});\nreturn [{ json: { body } }];"
+      }
+    },
+    {
+      "id": "047ed089-dca8-4b51-af4f-d8ddf36fa497",
+      "position": [
+        2420,
+        0
+      ],
+      "name": "HMAC sent",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "crypto": {
+          "id": "lendloopCredN2C1",
+          "name": "lendloop-n2c"
+        }
+      },
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "sig",
+        "encoding": "hex"
+      }
+    },
+    {
+      "id": "920eba84-523e-441e-ac16-5788bebb38c9",
+      "position": [
+        2640,
+        0
+      ],
+      "name": "Sent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "http://convex-backend:3211/n8n/notifications",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "=v1={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "93486faa-536c-4cc7-aafe-8ad1d771b3e8",
+      "position": [
+        2860,
+        0
+      ],
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"sent\":true}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "1db36211-007b-4c98-a462-a9548209212a",
+      "position": [
+        2200,
+        400
+      ],
+      "name": "Sign failed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// The signed body for POST /n8n/notifications, step \"failed\", with the webhook's eventId and attempt. The HMAC node\n// after this signs it with lendloop-n2c.\nconst crypto = require('crypto');\nconst p = $('Verify').first().json;\nconst body = JSON.stringify({\n  v: 1,\n  keyId: 'n2c-1',\n  issuedAt: new Date().toISOString(),\n  nonce: crypto.randomBytes(16).toString('hex'),\n  eventId: p.eventId,\n  step: 'failed',\n  attempt: p.attempt,\n});\nreturn [{ json: { body } }];"
+      }
+    },
+    {
+      "id": "fc78cee6-539a-4dcc-a153-874aa79e36dd",
+      "position": [
+        2420,
+        400
+      ],
+      "name": "HMAC failed",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "crypto": {
+          "id": "lendloopCredN2C1",
+          "name": "lendloop-n2c"
+        }
+      },
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "sig",
+        "encoding": "hex"
+      }
+    },
+    {
+      "id": "5e7d7e0c-76fd-4427-ae7a-4c39cb2930d0",
+      "position": [
+        2640,
+        400
+      ],
+      "name": "Failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 5,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "http://convex-backend:3211/n8n/notifications",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "=v1={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "0740f17e-99ad-48ec-ad7a-a88cce5d3b42",
+      "position": [
+        2860,
+        400
+      ],
+      "name": "Respond 502",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\":\"send_failed\"}",
+        "options": {
+          "responseCode": 502
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "HMAC request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC request": {
+      "main": [
+        [
+          {
+            "node": "Verify",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify": {
+      "main": [
+        [
+          {
+            "node": "Is valid",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is valid": {
+      "main": [
+        [
+          {
+            "node": "Sign claim",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign claim": {
+      "main": [
+        [
+          {
+            "node": "HMAC claim",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 409 claim failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC claim": {
+      "main": [
+        [
+          {
+            "node": "Claim",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 409 claim failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim": {
+      "main": [
+        [
+          {
+            "node": "Is granted",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 409 claim failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 409 claim failed": {
+      "main": [
+        [
+          {
+            "node": "Report claim failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is granted": {
+      "main": [
+        [
+          {
+            "node": "Compose",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 409 not claimable",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose": {
+      "main": [
+        [
+          {
+            "node": "Send Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sign failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Email": {
+      "main": [
+        [
+          {
+            "node": "Sign sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sign failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign sent": {
+      "main": [
+        [
+          {
+            "node": "HMAC sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC sent": {
+      "main": [
+        [
+          {
+            "node": "Sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sent": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign failed": {
+      "main": [
+        [
+          {
+            "node": "HMAC failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC failed": {
+      "main": [
+        [
+          {
+            "node": "Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Failed": {
+      "main": [
+        [
+          {
+            "node": "Respond 502",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "errorWorkflow": "lendloopErrorWf1"
+  },
+  "pinData": {}
+}

@@ -87,7 +87,7 @@ export const remove = userMutation({
     for (const status of ["requested", "approved"] as const) {
       const open = await db
         .query("loans")
-        .withIndex("by_tool_status", (q) => q.eq("toolId", args.toolId).eq("status", status))
+        .withIndex("by_tool_status_end", (q) => q.eq("toolId", args.toolId).eq("status", status))
         .first();
       if (open !== null) throw new AppError("CONFLICT", `tool ${args.toolId} has a ${status} loan`);
     }

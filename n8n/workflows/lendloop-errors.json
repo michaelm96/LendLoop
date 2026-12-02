@@ -1,0 +1,180 @@
+{
+  "id": "lendloopErrorWf1",
+  "name": "LendLoop - error reporter",
+  "active": false,
+  "nodes": [
+    {
+      "id": "1fb66d19-5129-4977-aae4-7d6297415240",
+      "position": [
+        0,
+        200
+      ],
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "parameters": {}
+    },
+    {
+      "id": "50472879-8247-457f-a4e5-6e123cae37e1",
+      "position": [
+        220,
+        200
+      ],
+      "name": "Sign report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "language": "javaScript",
+        "jsCode": "// Reports a failed execution to Convex: workflow name, execution id, node and error class only. Never the error's\n// message, description or stack, which may hold PII. Each field is cleaned to what the route accepts (1-100 code\n// points, no control or format characters), and anything missing becomes \"unknown\".\nconst crypto = require('crypto');\nconst BAD = /[\\u0000-\\u001F\\u007F-\\u009F\\u061C\\u200B-\\u200F\\u2028-\\u202E\\u2060-\\u2069\\uFEFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]/g;\nconst clean = (v) => {\n  const s = typeof v === 'string' || typeof v === 'number' ? [...String(v).replace(BAD, '').trim()].slice(0, 100).join('') : '';\n  return s === '' ? 'unknown' : s;\n};\nconst d = $input.first().json;\nconst ex = d.execution || {};\n// A trigger node's failure has no execution: its error sits under `trigger`.\nconst error = ex.error || (d.trigger && d.trigger.error) || {};\nconst report = {\n  workflow: clean(d.workflow && d.workflow.name),\n  executionId: clean(ex.id),\n  node: clean(ex.lastNodeExecuted),\n  errorClass: clean(error.name),\n};\nconst body = JSON.stringify({\n  v: 1,\n  keyId: 'n2c-1',\n  issuedAt: new Date().toISOString(),\n  nonce: crypto.randomBytes(16).toString('hex'),\n  eventId: `err-${report.executionId}`,\n  ...report,\n});\nreturn [{ json: { body, report } }];"
+      }
+    },
+    {
+      "id": "167faeae-d010-4a64-a8c4-b771270efa98",
+      "position": [
+        440,
+        200
+      ],
+      "name": "HMAC report",
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 2,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "crypto": {
+          "id": "lendloopCredN2C1",
+          "name": "lendloop-n2c"
+        }
+      },
+      "parameters": {
+        "action": "hmac",
+        "type": "SHA256",
+        "value": "={{ $json.body }}",
+        "dataPropertyName": "sig",
+        "encoding": "hex"
+      }
+    },
+    {
+      "id": "82304c03-0b96-426b-ac74-d8f30c34b37f",
+      "position": [
+        660,
+        200
+      ],
+      "name": "Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "http://convex-backend:3211/n8n/automation-errors",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "=v1={{ $json.sig }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "6ed1e63f-80b5-4a37-a723-f60ae6e49354",
+      "position": [
+        880,
+        400
+      ],
+      "name": "Email operator",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "credentials": {
+        "smtp": {
+          "id": "lendloopCredSmtp",
+          "name": "lendloop-smtp"
+        }
+      },
+      "parameters": {
+        "fromEmail": "LendLoop <noreply@lendloop.test>",
+        "emailFormat": "text",
+        "toEmail": "ops@lendloop.test",
+        "subject": "LendLoop: an n8n execution failed and could not be reported",
+        "text": "=An n8n execution failed, and reporting it to Convex failed too.\n\nworkflow: {{ $('Sign report').first().json.report.workflow }}\nexecutionId: {{ $('Sign report').first().json.report.executionId }}\nnode: {{ $('Sign report').first().json.report.node }}\nerrorClass: {{ $('Sign report').first().json.report.errorClass }}\n",
+        "options": {
+          "appendAttribution": false
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Sign report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign report": {
+      "main": [
+        [
+          {
+            "node": "HMAC report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HMAC report": {
+      "main": [
+        [
+          {
+            "node": "Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email operator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Email operator",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC"
+  },
+  "pinData": {}
+}

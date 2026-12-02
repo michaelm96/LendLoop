@@ -9,7 +9,10 @@
  */
 
 import type * as admin from "../admin.js";
+import type * as crons from "../crons.js";
+import type * as http from "../http.js";
 import type * as internal_admin from "../internal/admin.js";
+import type * as jobs from "../jobs.js";
 import type * as lib_audit from "../lib/audit.js";
 import type * as lib_authz from "../lib/authz.js";
 import type * as lib_availability from "../lib/availability.js";
@@ -21,8 +24,13 @@ import type * as lib_errors from "../lib/errors.js";
 import type * as lib_functions from "../lib/functions.js";
 import type * as lib_log from "../lib/log.js";
 import type * as lib_notify from "../lib/notify.js";
+import type * as lib_outbox from "../lib/outbox.js";
+import type * as lib_routeFields from "../lib/routeFields.js";
+import type * as lib_signing from "../lib/signing.js";
 import type * as lib_validation from "../lib/validation.js";
 import type * as loans from "../loans.js";
+import type * as n8n from "../n8n.js";
+import type * as outbox from "../outbox.js";
 import type * as tools from "../tools.js";
 import type * as users from "../users.js";
 
@@ -34,7 +42,10 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   admin: typeof admin;
+  crons: typeof crons;
+  http: typeof http;
   "internal/admin": typeof internal_admin;
+  jobs: typeof jobs;
   "lib/audit": typeof lib_audit;
   "lib/authz": typeof lib_authz;
   "lib/availability": typeof lib_availability;
@@ -46,8 +57,13 @@ declare const fullApi: ApiFromModules<{
   "lib/functions": typeof lib_functions;
   "lib/log": typeof lib_log;
   "lib/notify": typeof lib_notify;
+  "lib/outbox": typeof lib_outbox;
+  "lib/routeFields": typeof lib_routeFields;
+  "lib/signing": typeof lib_signing;
   "lib/validation": typeof lib_validation;
   loans: typeof loans;
+  n8n: typeof n8n;
+  outbox: typeof outbox;
   tools: typeof tools;
   users: typeof users;
 }>;

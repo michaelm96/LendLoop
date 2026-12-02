@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { httpActionGeneric, internalMutationGeneric, mutationGeneric } from "convex/server";
+import { anyApi, httpActionGeneric, internalActionGeneric, internalMutationGeneric, internalQueryGeneric, mutationGeneric } from "convex/server";
 import { v } from "convex/values";
-import { WRAPPER, operatorMutation, userQuery } from "../../convex/lib/functions";
+import {
+  WRAPPER,
+  n8nRoute,
+  operatorMutation,
+  serviceMutation,
+  systemAction,
+  systemMutation,
+  systemQuery,
+  userQuery,
+} from "../../convex/lib/functions";
 
 // A raw builder (public, internal or http) imported from _generated/server.
 const RAW =
@@ -70,6 +79,8 @@ describe("raw builders and deny-by-default", () => {
     const raws = [
       mutationGeneric({ args: {}, handler: async () => null }),
       internalMutationGeneric({ args: {}, handler: async () => null }),
+      internalQueryGeneric({ args: {}, handler: async () => null }),
+      internalActionGeneric({ args: {}, handler: async () => null }),
       httpActionGeneric(async () => new Response("ok")),
     ];
     for (const raw of raws) {
@@ -79,6 +90,11 @@ describe("raw builders and deny-by-default", () => {
     const wrapped = [
       userQuery({ args: { x: v.optional(v.string()) }, handler: async () => null }),
       operatorMutation({ action: "x", args: {}, check: async () => ({ audit: { targetType: "users" } }), run: async () => null }),
+      systemMutation({ action: "x", args: {}, handler: async () => null }),
+      systemQuery({ args: {}, handler: async () => null }),
+      systemAction({ action: "x", args: {}, handler: async () => null }),
+      serviceMutation({ action: "x", args: {}, check: async () => ({ audit: { targetType: "users" } }), run: async () => null }),
+      n8nRoute({ action: "x", mutation: anyApi.x.y, fields: {} }),
     ];
     for (const w of wrapped) {
       expect(isRegistered(w)).toBe(true);
