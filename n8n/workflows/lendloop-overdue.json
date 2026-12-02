@@ -193,6 +193,20 @@
       }
     },
     {
+      "id": "581b5cc4-dde7-48e1-a1b9-652c193bde5f",
+      "position": [
+        1760,
+        600
+      ],
+      "name": "Report claim failure",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "parameters": {
+        "errorType": "errorMessage",
+        "errorMessage": "reminder claim call failed"
+      }
+    },
+    {
       "id": "da725555-6517-47f6-ac14-072b55ba20cf",
       "position": [
         1760,
@@ -513,7 +527,13 @@
             "index": 0
           }
         ],
-        []
+        [
+          {
+            "node": "Report claim failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
       ]
     },
     "Is granted": {

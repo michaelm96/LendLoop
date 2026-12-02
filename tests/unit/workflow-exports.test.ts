@@ -26,6 +26,7 @@ type Node = {
   maxTries?: number;
   waitBetweenTries?: number;
   webhookId?: string;
+  position: [number, number];
 };
 type Workflow = { id: string; name: string; active: boolean; nodes: Node[]; connections: Record<string, { main: Edge[][] }>; settings: Json };
 
@@ -380,6 +381,24 @@ describe("retries and error handling", () => {
     expect(outputs(w, "Send Email")[0].map((e) => e.node)).toEqual(["Sign sent"]);
     expect(outputs(w, "Send Email")[1].map((e) => e.node)).toEqual(["Sign failed"]);
   });
+  it("overdue: every node with an error output has both outputs connected (no per-loan failure is dropped)", () => {
+    const w = wf(OVERDUE);
+    const withErrorOutput = w.nodes.filter((n) => n.onError === "continueErrorOutput");
+    expect(withErrorOutput.map((n) => n.name).sort()).toEqual(["Claim", "Compose", "Send Email"]);
+    for (const n of withErrorOutput) {
+      const outs = outputs(w, n.name);
+      expect(outs.length, `${n.name} outputs`).toBe(2);
+      for (const o of outs) expect(o.length, `${n.name} output connected`).toBeGreaterThan(0);
+    }
+  });
+  it("overdue: a failed reminder claim fails the run into the error workflow, after every other loan", () => {
+    const w = wf(OVERDUE);
+    expect(outputs(w, "Claim")[1].map((e) => e.node)).toEqual(["Report claim failure"]);
+    const stop = node(w, "Report claim failure");
+    expect([stop.type, stop.parameters.errorType]).toEqual(["n8n-nodes-base.stopAndError", "errorMessage"]);
+    // executionOrder v1 runs branches top to bottom, so the stop sits below every node of the per-loan send branch.
+    for (const name of reach(w, [{ from: "Claim", output: 0 }])) expect(stop.position[1], name).toBeGreaterThan(node(w, name).position[1]);
+  });
 });
 
 describe("notify replies (R13)", () => {
@@ -469,6 +488,49 @@ describe("workflow settings", () => {
   });
   it("the error reporter starts at an Error Trigger", () => {
     expect(ofType(wf(ERRORS), "errorTrigger")).toHaveLength(1);
+  });
+});
+
+describe("security-critical nodes are pinned exactly", () => {
+  // One strict boolean condition that is true only for a literal `true`; anything else takes the refusing branch.
+  const ifTrue = (expr: string) => ({
+    conditions: {
+      options: { caseSensitive: true, leftValue: "", typeValidation: "strict", version: 2 },
+      conditions: [{ id: expect.any(String), leftValue: `={{ ${expr} }}`, rightValue: "", operator: { type: "boolean", operation: "true", singleValue: true } }],
+      combinator: "and",
+    },
+    options: {},
+  });
+  it("notify: Is valid passes only a verified request on to the claim", () => {
+    const n = node(wf(NOTIFY), "Is valid");
+    expect([n.type, n.typeVersion]).toEqual(["n8n-nodes-base.if", 2.2]);
+    expect(n.parameters).toEqual(ifTrue("$json.valid === true"));
+  });
+  for (const id of [NOTIFY, OVERDUE]) {
+    it(`${id}: Is granted passes only a claim Convex granted on to the email`, () => {
+      const n = node(wf(id), "Is granted");
+      expect([n.type, n.typeVersion]).toEqual(["n8n-nodes-base.if", 2.2]);
+      expect(n.parameters).toEqual(ifTrue("$json.send === true"));
+    });
+  }
+  it("notify: the inbound HMAC is SHA-256 hex over the webhook's raw body bytes, with the C2N key", () => {
+    const w = wf(NOTIFY);
+    const n = node(w, "HMAC request");
+    expect([n.type, n.typeVersion]).toEqual(["n8n-nodes-base.crypto", 2]);
+    expect(n.parameters).toEqual({ action: "hmac", type: "SHA256", binaryData: true, binaryPropertyName: "data", dataPropertyName: "computed", encoding: "hex" });
+    expect(n.credentials).toEqual({ crypto: { id: "lendloopCredC2N1", name: "lendloop-c2n" } });
+    expect(inbound(w, "HMAC request")).toEqual([{ from: "Webhook", output: 0 }]);
+    expect(outputs(w, "HMAC request")[0].map((e) => e.node)).toEqual(["Verify"]);
+  });
+  it("every outbound signer is SHA-256 hex over the exact body string its HTTP node sends, with the N2C key", () => {
+    const signers = workflows.flatMap((w) => ofType(w, "crypto").filter((n) => !(w.id === NOTIFY && n.name === "HMAC request")).map((n) => ({ w, n })));
+    expect(signers).toHaveLength(8);
+    for (const { w, n } of signers) {
+      const where = `${w.id}/${n.name}`;
+      expect([n.type, n.typeVersion], where).toEqual(["n8n-nodes-base.crypto", 2]);
+      expect(n.parameters, where).toEqual({ action: "hmac", type: "SHA256", value: "={{ $json.body }}", dataPropertyName: "sig", encoding: "hex" });
+      expect(n.credentials, where).toEqual({ crypto: { id: "lendloopCredN2C1", name: "lendloop-n2c" } });
+    }
   });
 });
 
