@@ -1052,7 +1052,7 @@ describe("views: myRequests and incoming", () => {
 // F-12: each loan row's automation activity. Parties see only the party-safe kinds, newest first, at most 5, kind and
 // time only (ASVS 8.2.3 projection; 14.2.6: never a detail, never an email).
 describe("views: activity (F-12)", () => {
-  const FAILURE_KINDS = ["notification_dead", "notification_skipped", "reminder_failed", "escalation_skipped", "n8n_error", "overdue_capped"];
+  const FAILURE_KINDS = ["notification_dead", "notification_skipped", "reminder_failed", "escalation_skipped", "n8n_error", "overdue_capped", "n8n_auth_failures"];
   // Inserted in order, so _creationTime (the by_loan order) and `at` rise together, as they do in production.
   const addEvents = (t: T, loanId: Id<"loans"> | undefined, events: [kind: string, at: number][], detail = "seeded") =>
     t.run(async (ctx) => {

@@ -137,7 +137,7 @@ export async function toAdminLoan(db: DatabaseReader, l: Doc<"loans">, today: st
 }
 
 // Automation health (F-13): the failure and ops kinds an admin is shown; every other kind is party activity.
-export const HEALTH_KINDS = ["notification_dead", "notification_skipped", "reminder_failed", "escalation_skipped", "n8n_error", "overdue_capped"] as const;
+export const HEALTH_KINDS = ["notification_dead", "notification_skipped", "reminder_failed", "escalation_skipped", "n8n_error", "overdue_capped", "n8n_auth_failures"] as const;
 export type HealthKind = (typeof HEALTH_KINDS)[number];
 export const HEALTH_COUNT_CAP = 1000; // a count reads at most CAP + 1 rows, so CAP + 1 means "more than CAP"
 export const HEALTH_RECENT = 20;

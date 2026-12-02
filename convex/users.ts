@@ -4,14 +4,16 @@ import { toMe } from "./lib/dto";
 import { isRecipientAddress } from "./lib/email";
 import { AppError } from "./lib/errors";
 import { identityMutation, userQuery } from "./lib/functions";
-import { cleanText } from "./lib/validation";
+import { cleanText, hasLink } from "./lib/validation";
 
-// Provisioning must never fail on a claim: anything unusable becomes "Neighbor".
+// Provisioning must never fail on a claim: anything unusable becomes "Neighbor", a name with a link included (R45: the
+// name is mailed from LendLoop's own sender).
 function displayNameFrom(raw: unknown): string {
   if (typeof raw !== "string") return "Neighbor";
   const cut = [...raw.normalize("NFC").trim()].slice(0, LIMITS.displayNameMax).join("");
   try {
-    return cleanText(cut, { min: 1, max: LIMITS.displayNameMax, multiline: false });
+    const name = cleanText(cut, { min: 1, max: LIMITS.displayNameMax, multiline: false });
+    return hasLink(name) ? "Neighbor" : name;
   } catch (e) {
     if (e instanceof AppError) return "Neighbor";
     throw e;

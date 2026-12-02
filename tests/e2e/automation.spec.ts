@@ -121,15 +121,15 @@ test("request then approve: one email each, to the right person, naming the tool
   const borrowerPage = await as(BORROWER);
   await requestInUi(borrowerPage, tool);
 
-  const created = await oneEmail(lender.email, `New request for ${tool.name}`);
-  expect(created.Text).toContain(`${borrower.firstName} would like to borrow your ${tool.name} from ${addDays(tool.today, 1)} to ${addDays(tool.today, 2)}.`);
+  const created = await oneEmail(lender.email, `New request for "${tool.name}"`);
+  expect(created.Text).toContain(`A LendLoop member, "${borrower.firstName}", would like to borrow your tool "${tool.name}" from ${addDays(tool.today, 1)} to ${addDays(tool.today, 2)}.`);
   const [loan] = await myLoans(borrowerPage, tool);
   await delivered(loan.id, "request_created");
   await rowShows(lenderPage, "/incoming", tool, "Lender notified"); // F-12, after the real n8n delivery
 
   await act(lenderPage, "/incoming", tool, /^Approve/, "Request approved.");
-  const approved = await oneEmail(borrower.email, `Your request for ${tool.name} was approved`);
-  expect(approved.Text).toContain(`${lender.firstName} approved your request to borrow ${tool.name}`);
+  const approved = await oneEmail(borrower.email, `Your request for "${tool.name}" was approved`);
+  expect(approved.Text).toContain(`A LendLoop member, "${lender.firstName}", approved your request to borrow the tool "${tool.name}"`);
   await delivered(loan.id, "request_approved");
   await rowShows(borrowerPage, "/requests", tool, "Borrower notified");
   // Held, not counted once: a duplicate send would land after the row is delivered.
@@ -144,7 +144,7 @@ test("double-clicking Request makes one loan and one email", async ({ as }) => {
   await requestInUi(borrowerPage, tool, "dblclick");
 
   expect(await myLoans(borrowerPage, tool)).toHaveLength(1);
-  await oneEmail(lender.email, `New request for ${tool.name}`);
+  await oneEmail(lender.email, `New request for "${tool.name}"`);
   await mailStays(lender.email, tool.name, 1, 15_000); // a second loan would have been emailed in the same sweep
   expect(await myLoans(borrowerPage, tool)).toHaveLength(1);
 });
@@ -156,9 +156,9 @@ test("the borrower cancels: the lender gets exactly one cancellation email", asy
   await requestInUi(borrowerPage, tool);
   await act(borrowerPage, "/requests", tool, /^Cancel request/, "Request cancelled.");
 
-  const cancelled = await oneEmail(lender.email, `Request for ${tool.name} cancelled`);
-  expect(cancelled.Text).toContain(`The request from ${runUser(BORROWER).firstName} to borrow your ${tool.name}`);
-  await oneEmail(lender.email, `New request for ${tool.name}`); // the request itself, once
+  const cancelled = await oneEmail(lender.email, `Request for "${tool.name}" cancelled`);
+  expect(cancelled.Text).toContain(`The request from a LendLoop member, "${runUser(BORROWER).firstName}", to borrow your tool "${tool.name}"`);
+  await oneEmail(lender.email, `New request for "${tool.name}"`); // the request itself, once
   await mailStays(lender.email, tool.name, 2, 10_000);
 });
 
@@ -170,12 +170,12 @@ test("the lender declines: the borrower gets exactly one decline and no approval
   await requestInUi(borrowerPage, tool);
   await act(lenderPage, "/incoming", tool, /^Decline/, "Request declined.");
 
-  const declined = await oneEmail(borrower.email, `Your request for ${tool.name} was declined`);
-  expect(declined.Text).toContain(`${runUser(LENDER).firstName} declined your request to borrow ${tool.name}`);
+  const declined = await oneEmail(borrower.email, `Your request for "${tool.name}" was declined`);
+  expect(declined.Text).toContain(`A LendLoop member, "${runUser(LENDER).firstName}", declined your request to borrow the tool "${tool.name}"`);
   const [loan] = await myLoans(borrowerPage, tool);
   await delivered(loan.id, "request_declined");
   await mailStays(borrower.email, tool.name, 1, 10_000);
-  expect(await mailTo(borrower.email, `Your request for ${tool.name} was approved`)).toEqual([]);
+  expect(await mailTo(borrower.email, `Your request for "${tool.name}" was approved`)).toEqual([]);
 });
 
 test("n8n stopped when the request is made: the request succeeds at once, and exactly one email arrives after n8n is back", async ({ as }) => {
@@ -198,7 +198,7 @@ test("n8n stopped when the request is made: the request succeeds at once, and ex
     await restore("n8n", "n8n-runners");
   }
   await n8nReady();
-  await oneEmail(lender.email, `New request for ${tool.name}`, 240_000);
+  await oneEmail(lender.email, `New request for "${tool.name}"`, 240_000);
   const [loan] = await myLoans(borrowerPage, tool);
   expect((await delivered(loan.id, "request_created")).attempts).toBeGreaterThanOrEqual(2);
   await mailStays(lender.email, tool.name, 1, 10_000);

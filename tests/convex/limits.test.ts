@@ -96,6 +96,7 @@ it("RATE_LIMITS is the plan's Global Constraints table, verbatim", () => {
     loanAction: { kind: "fixed window", rate: 60, period: HOUR },
     adminAction: { kind: "fixed window", rate: 120, period: HOUR },
     ensure: { kind: "fixed window", rate: 60, period: HOUR },
+    n8nAuthProbe: { kind: "fixed window", rate: 10, period: MINUTE, start: 0 }, // R47: the alarm's counter, no limit
   });
 });
 

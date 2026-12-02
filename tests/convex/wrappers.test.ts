@@ -1000,6 +1000,108 @@ describe("n8nRoute", () => {
     expect(res.status).toBe(200);
   });
 
+  // R46: the body is never read past the cap. A stream that serves `total` bytes in chunks of `chunk` and records what it
+  // served and whether it was cancelled, so a test can prove how far the route read.
+  function countingBody(total: number, chunk = 1024, fill?: Uint8Array) {
+    const seen = { served: 0, cancelled: false };
+    const stream = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (seen.served >= total) return c.close();
+        const n = Math.min(chunk, total - seen.served);
+        c.enqueue(fill ? fill.slice(seen.served, seen.served + n) : new Uint8Array(n).fill(0x20));
+        seen.served += n;
+      },
+      cancel() {
+        seen.cancelled = true;
+      },
+    });
+    return { stream, seen };
+  }
+  const postStream = async (t: T, stream: ReadableStream<Uint8Array>, headers: Record<string, string>) =>
+    t.fetch("/probe", { method: "POST", body: stream, headers, duplex: "half" } as RequestInit);
+  const tooLarge = async (t: T, logs: Line[], res: Response) => {
+    await expectResponse(res, 400, GENERIC[400]);
+    expect(rejects(logs)).toEqual([expect.objectContaining({ status: 400, reason: "body_too_large" })]);
+    expect(await nonces(t)).toEqual([]);
+  };
+
+  describe("the body cap is enforced before the body is read (R46)", () => {
+    it("content-length exactly MAX_BODY_BYTES with that body → 200", async () => {
+      const t = makeRouteT();
+      const body = padTo(bodyFor({ mode: "allow" }), MAX_BODY_BYTES);
+      const res = await t.fetch("/probe", { method: "POST", body, headers: { [SIGNATURE_HEADER]: await sign(body), "content-length": String(MAX_BODY_BYTES) } });
+      expect(res.status).toBe(200);
+    });
+
+    it("a stream of exactly MAX_BODY_BYTES in 1000-byte chunks and no content-length → 200 (read to its end)", async () => {
+      const t = makeRouteT();
+      const body = padTo(bodyFor({ mode: "allow" }), MAX_BODY_BYTES);
+      const { stream, seen } = countingBody(MAX_BODY_BYTES, 1000, new TextEncoder().encode(body));
+      expect((await postStream(t, stream, { [SIGNATURE_HEADER]: await sign(body) })).status).toBe(200);
+      expect(seen).toEqual({ served: MAX_BODY_BYTES, cancelled: false });
+    });
+
+    it("content-length MAX_BODY_BYTES + 1 → 400 body_too_large, the body never read", async () => {
+      const t = makeRouteT();
+      const logs = captureLogs();
+      const { stream, seen } = countingBody(MAX_BODY_BYTES + 1);
+      await tooLarge(t, logs, await postStream(t, stream, { "content-length": String(MAX_BODY_BYTES + 1) }));
+      expect(seen.served).toBeLessThanOrEqual(1024); // at most the stream's own first fill: nothing was asked of it
+      expect(seen.cancelled).toBe(false);
+    });
+
+    it("a lying content-length (10, then 1 MiB served) → 400, cut off at the cap and cancelled", async () => {
+      const t = makeRouteT();
+      const logs = captureLogs();
+      const { stream, seen } = countingBody(1 << 20);
+      await tooLarge(t, logs, await postStream(t, stream, { "content-length": "10" }));
+      expect(seen.cancelled).toBe(true);
+      // the cap plus the chunk that crossed it, and at most one chunk the stream filled ahead
+      expect(seen.served).toBeGreaterThan(MAX_BODY_BYTES);
+      expect(seen.served).toBeLessThanOrEqual(MAX_BODY_BYTES + 2 * 1024);
+    });
+
+    it("content-length exactly MAX_BODY_BYTES, then more served → 400, cut off at the cap and cancelled", async () => {
+      const t = makeRouteT();
+      const logs = captureLogs();
+      const { stream, seen } = countingBody(2 * MAX_BODY_BYTES, 4096);
+      await tooLarge(t, logs, await postStream(t, stream, { "content-length": String(MAX_BODY_BYTES) }));
+      expect(seen.cancelled).toBe(true);
+      expect(seen.served).toBeLessThanOrEqual(MAX_BODY_BYTES + 2 * 4096);
+    });
+
+    it("no content-length and a 1 MiB stream → 400, cut off at the cap and cancelled", async () => {
+      const t = makeRouteT();
+      const logs = captureLogs();
+      const { stream, seen } = countingBody(1 << 20);
+      await tooLarge(t, logs, await postStream(t, stream, {}));
+      expect(seen.cancelled).toBe(true);
+      expect(seen.served).toBeLessThanOrEqual(MAX_BODY_BYTES + 2 * 1024);
+    });
+
+    it.each(["-1", "abc", "1e3", "16.0", "0x10", "10, 10", "+10", "", " "])("content-length %j is no plain non-negative integer → 400, the body never read", async (cl) => {
+      const t = makeRouteT();
+      const logs = captureLogs();
+      const body = bodyFor({ mode: "allow" });
+      const { stream, seen } = countingBody(body.length, 1 << 16, new TextEncoder().encode(body));
+      const res = await postStream(t, stream, { [SIGNATURE_HEADER]: await sign(body), "content-length": cl });
+      if (cl.trim() === "") {
+        // the Fetch Headers API trims the value, so an empty or blank header reads as "": still no integer
+        expect(new Headers({ "content-length": cl }).get("content-length")).toBe("");
+      }
+      await tooLarge(t, logs, res);
+      expect(seen.cancelled).toBe(false);
+    });
+
+    it("content-length 0 with an empty body passes the cap (then fails as no signature: 401)", async () => {
+      const t = makeRouteT();
+      const logs = captureLogs();
+      const res = await t.fetch("/probe", { method: "POST", headers: { "content-length": "0" } });
+      await expectResponse(res, 401, GENERIC[401]);
+      expect(rejects(logs)).toEqual([expect.objectContaining({ status: 401, reason: "bad_signature" })]);
+    });
+  });
+
   type Case = { body?: Body; payload?: Record<string, unknown>; now?: number; keyId?: string; sig?: string | null; env?: [string, string | undefined][] };
   it.each<[string, Case, 400 | 401 | 500, string]>([
     ["MAX_BODY_BYTES + 1 with the keys unset → 400 (size is checked first)", { body: padTo(bodyFor({ mode: "allow" }), MAX_BODY_BYTES + 1), env: [["LENDLOOP_N2C_KEY", undefined]] }, 400, "body_too_large"],

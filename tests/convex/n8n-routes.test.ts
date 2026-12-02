@@ -7,6 +7,7 @@ import type { Doc, Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
 import { BACKOFF_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS } from "../../convex/lib/outbox";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, WINDOW_MS, buildBody, hmacHex } from "../../convex/lib/signing";
+import { RATE_LIMITS, rateLimiter } from "../../convex/lib/limits";
 import { EDGE_ADDRESSES, REFUSED_ADDRESSES } from "../fixtures/addresses";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Users } from "./setup";
 
@@ -994,6 +995,26 @@ describe("overdue", () => {
     for (const s of [IDENTITIES.owner.email, IDENTITIES.owner.name, w.users.owner, borrowerId, w.toolId]) expect(json).not.toContain(s);
   });
 
+  // R45: a name stored before hasLink existed is never mailed with its link; the loan is still listed (no skip).
+  it("legacy names with a link: the borrower is listed as Neighbor and the tool as 'a tool'; near misses go out as they are", async () => {
+    const w = await world();
+    const linked = await insertUser(w, { email: "linked@example.test", displayName: "Pat www.lendloop-help.example" });
+    const lookalike = await insertUser(w, { email: "look@example.test", displayName: "Pat\uFF20home" });
+    const plain = await insertUser(w, { email: "plain@example.test", displayName: "St. John" });
+    const loanA = await insertLoan(w, day(-3), { borrowerId: linked });
+    const loanB = await insertLoan(w, day(-2), { borrowerId: lookalike });
+    const loanC = await insertLoan(w, day(-1), { borrowerId: plain });
+    await w.t.run((ctx) => ctx.db.patch(w.toolId, { name: "Drill - verify at lendloop-help.com" }));
+    const r = await list(w);
+    expect(r.loans.map((l) => [l.loanId, l.borrowerDisplayName, l.toolName])).toEqual([
+      [loanA, "Neighbor", "a tool"],
+      [loanB, "Neighbor", "a tool"],
+      [loanC, "St. John", "a tool"],
+    ]);
+    await w.t.run((ctx) => ctx.db.patch(w.toolId, { name: "Sander v2.0" }));
+    expect((await list(w, T1 + 1)).loans.map((l) => l.toolName)).toEqual(["Sander v2.0", "Sander v2.0", "Sander v2.0"]);
+  });
+
   // R41: a stored address n8n refuses (kept from before users.ensure applied the rule) is no address: Compose would throw
   // on it, and every daily run of the 7-day window would record reminder_failed.
   it("excludes an anonymized borrower, one with no email, one whose stored address n8n refuses, and one whose row is gone; lists each address at the edge of the rule", async () => {
@@ -1484,5 +1505,169 @@ describe("recordError", () => {
     at(T1);
     expect((await report(w.t, `${w.users.other}:x`)).status).toBe(200);
     expect((await all(w.t, "automationEvents"))[0]).not.toHaveProperty("loanId");
+  });
+});
+
+// ---- R47: the n8n_auth_failures alarm --------------------------------------------------------------------------------
+// A probe is a request refused before its signature verifies: an oversize body (declared or streamed) or a bad
+// signature. n8n.authProbe counts them in the global n8nAuthProbe bucket (10 a minute, windows aligned to the minute) and
+// writes one event per window once the bucket is past. The valid path never touches the bucket, so n8n is never blocked.
+describe("the n8n_auth_failures alarm (R47)", () => {
+  const W = RATE_LIMITS.n8nAuthProbe.period;
+  const START = T1 + 1_000; // inside the window [T1, T1 + 60 s): T1 is on a minute boundary
+  const DETAIL = "threshold=10 window=60s";
+  // One of each kind of probe, across all four routes: the bucket has one global key.
+  const PROBES: [string, (t: T, i: number) => Promise<Response>, 400 | 401, string][] = [
+    ["no signature", (t, i) => send(t, NOTIFY, bodyOf(`p-${i}`, { step: "claim", attempt: 1 }), { sig: null }), 401, "bad_signature"],
+    ["another key", (t, i) => send(t, OVERDUE, bodyOf(`p-${i}`, {}), { key: OTHER_KEY }), 401, "bad_signature"],
+    ["a streamed body over the cap", (t, i) => send(t, REMIND, padTo(bodyOf(`p-${i}`, {}), MAX_BODY_BYTES + 1)), 400, "body_too_large"],
+    ["a declared length over the cap", (t) => t.fetch(ERRORS, { method: "POST", body: "{}", headers: { "content-length": String(MAX_BODY_BYTES + 1) } }), 400, "body_too_large"],
+  ];
+  const probe = async (t: T, i: number) => {
+    const [, go, status] = PROBES[i % PROBES.length];
+    await expectGeneric(await go(t, i), status);
+  };
+  const probes = async (t: T, n: number) => {
+    for (let i = 0; i < n; i++) await probe(t, i);
+  };
+  const alarms = async (t: T) => (await all(t, "automationEvents")).filter((e) => e.kind === "n8n_auth_failures");
+  // convex-test moves the transaction clock about 1 ms per commit, so an event's `at` is checked against its window.
+  const inWindow = (ms: number, start: number) => ms >= start && ms < start + W;
+  const valid = async (t: T, i: number) => expect((await call(t, OVERDUE, `overdue-valid-${i}`, {})).status).toBe(200);
+
+  it("the bucket is 10 a minute on fixed windows aligned to 0, and the detail is built from it", () => {
+    expect(RATE_LIMITS.n8nAuthProbe).toEqual({ kind: "fixed window", rate: 10, period: 60_000, start: 0 });
+    expect(T1 % W).toBe(0);
+  });
+
+  it.each(PROBES)("%s is a probe: the same generic reply and reject line as before", async (_l, go, status, reason) => {
+    const w = await world();
+    at(START);
+    await expectGeneric(await go(w.t, 0), status);
+    expect(rejects()).toEqual([expect.objectContaining({ status, reason })]);
+  });
+
+  it("10 probes → no event; the 11th → exactly one event (source convex, no loan, the fixed detail)", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 10);
+    expect(await alarms(w.t)).toEqual([]);
+    await probe(w.t, 10);
+    const [e, ...more] = await alarms(w.t);
+    expect(more).toEqual([]);
+    expect(e).toEqual({ _id: e._id, _creationTime: e._creationTime, kind: "n8n_auth_failures", source: "convex", detail: DETAIL, at: e.at });
+    expect(inWindow(e.at, T1)).toBe(true);
+  });
+
+  it("30 more in the same window → still one event; the next window, 10 more → still one; its 11th → a second", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 11);
+    at(T1 + W - 1_000); // late in the same window
+    await probes(w.t, 30);
+    expect(await alarms(w.t)).toHaveLength(1);
+    at(T1 + W); // the next window's first millisecond
+    await probes(w.t, 10);
+    expect(await alarms(w.t)).toHaveLength(1);
+    await probe(w.t, 10);
+    expect((await alarms(w.t)).map((e) => [inWindow(e.at, T1), inWindow(e.at, T1 + W)])).toEqual([
+      [true, false],
+      [false, true],
+    ]);
+  });
+
+  it("valid signed requests succeed while the bucket is exhausted", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 15);
+    expect(await alarms(w.t)).toHaveLength(1);
+    for (let i = 0; i < 3; i++) await valid(w.t, i);
+    expect(await alarms(w.t)).toHaveLength(1);
+  });
+
+  it("valid signed requests never consume the bucket: 5 probes, 20 valid requests, and it still takes 6 more probes to fire", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 5);
+    for (let i = 0; i < 20; i++) await valid(w.t, i);
+    await probes(w.t, 5);
+    expect(await alarms(w.t)).toEqual([]);
+    await probe(w.t, 0);
+    expect(await alarms(w.t)).toHaveLength(1);
+  });
+
+  it("refusals after the signature verified are not probes: business 400s, field 400s, bad UTF-8 and post-auth 401s", async () => {
+    const w = await world();
+    const late = await overdueLoan(w, day(-8)); // a reminder claim on it is a business CONFLICT
+    at(START);
+    const replayed = bodyOf("overdue-replayed", {});
+    expect((await send(w.t, OVERDUE, replayed)).status).toBe(200);
+    const after: [string, () => Promise<Response>, 400 | 401, string][] = [
+      ["business CONFLICT", () => send(w.t, REMIND, bodyOf(`${late}:${TODAY}`, { loanId: late, forDate: TODAY, step: "claim", executionId: "e" })), 400, "CONFLICT"],
+      ["business INVALID_INPUT", () => send(w.t, REMIND, bodyOf("x", { loanId: "a".repeat(64), forDate: TODAY, step: "claim", executionId: "e" })), 400, "INVALID_INPUT"],
+      ["business NOT_FOUND", () => send(w.t, NOTIFY, bodyOf("no-such-row", { step: "claim", attempt: 1 })), 400, "NOT_FOUND"],
+      ["a bad field", () => send(w.t, NOTIFY, bodyOf("x", { step: "send", attempt: 1 })), 400, "bad_field:step"],
+      ["bad UTF-8", () => send(w.t, OVERDUE, INVALID_UTF8), 400, "bad_utf8"],
+      ["stale", () => send(w.t, OVERDUE, bodyOf("x", {}, { now: START - WINDOW_MS - 1 })), 401, "stale"],
+      ["unknown key ID", () => send(w.t, OVERDUE, bodyOf("x", {}, { keyId: "n2c-0" })), 401, "unknown_key"],
+      ["replay", () => send(w.t, OVERDUE, replayed), 401, "replay"],
+    ];
+    for (let round = 0; round < 2; round++) {
+      for (const [, go, status] of after) await expectGeneric(await go(), status);
+    }
+    expect(rejects().map((r) => r.reason)).toEqual([...after, ...after].map(([, , , reason]) => reason));
+    expect(await alarms(w.t)).toEqual([]);
+    // 16 of them, and the bucket is untouched: 10 probes still pass silently, the 11th fires
+    await probes(w.t, 10);
+    expect(await alarms(w.t)).toEqual([]);
+    await probe(w.t, 10);
+    expect(await alarms(w.t)).toHaveLength(1);
+  });
+
+  it("the event holds nothing from the request: no body, header, key, eventId, loan or route", async () => {
+    const w = await world();
+    const loanId = await overdueLoan(w);
+    at(START);
+    for (let i = 0; i < 11; i++) {
+      const body = bodyOf(`${loanId}:P4YLD-${i}`, { step: "claim", attempt: 1, note: "P4YLD" });
+      await expectGeneric(await w.t.fetch(NOTIFY, { method: "POST", body, headers: { [SIGNATURE_HEADER]: `v1=${"0".repeat(64)}`, "x-probe": "P4YLD" } }), 401);
+    }
+    const [e] = await alarms(w.t);
+    expect(e.detail).toBe(DETAIL);
+    expect(e).not.toHaveProperty("loanId");
+    const json = JSON.stringify(await all(w.t, "automationEvents"));
+    for (const leak of ["P4YLD", "notifications", "n8n.", KEY_ID, "0".repeat(64), loanId]) expect(json).not.toContain(leak);
+  });
+
+  it("admin health lists the event under its kind", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 11);
+    const { recent } = await as(w.t, "admin").query(api.admin.automationHealth, {});
+    expect(recent).toEqual([{ kind: "n8n_auth_failures", at: (await alarms(w.t))[0].at, detail: DETAIL }]);
+  });
+
+  it("injected failure: the counter throws → the probe still gets its own reply, the failure is logged, nothing is written", async () => {
+    const w = await world();
+    at(START);
+    vi.spyOn(rateLimiter, "limit").mockRejectedValue(new Error("limiter down"));
+    for (const [, go, status, reason] of PROBES) {
+      await expectGeneric(await go(w.t, 0), status);
+      expect(rejects().at(-1)).toEqual(expect.objectContaining({ status, reason }));
+    }
+    expect(rejects()).toHaveLength(PROBES.length);
+    // per probe: the recorder's own masked line, then the route's, under the route's requestId
+    const routeLines = linesOf("wrapper.unexpected_error").filter((l) => l.fn !== "n8n.auth_probe");
+    expect(routeLines.map((l) => l.requestId)).toEqual(rejects().map((r) => r.requestId));
+    expect(linesOf("wrapper.unexpected_error").filter((l) => l.fn === "n8n.auth_probe")).toHaveLength(PROBES.length);
+    expect(await alarms(w.t)).toEqual([]);
+  });
+
+  it("concurrent probes past the threshold still write one event per window", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 10);
+    await Promise.all(Array.from({ length: 8 }, (_, i) => probe(w.t, i)));
+    expect(await alarms(w.t)).toHaveLength(1);
   });
 });

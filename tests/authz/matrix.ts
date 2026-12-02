@@ -66,7 +66,7 @@ export const MATRIX: Row[] = [
     fn: "users.ensure",
     kind: "mutation",
     rule:
-      "Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName, email, lastSeenAt. Never sets role, trustedLender or suspension fields. Works while suspended. Returns null.",
+      "Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName (\"Neighbor\" if unusable or holding a link, R45), email, lastSeenAt. Never sets role, trustedLender or suspension fields. Works while suspended. Returns null.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "allow",
@@ -116,7 +116,7 @@ export const MATRIX: Row[] = [
   {
     fn: "tools.create",
     kind: "mutation",
-    rule: "Provisioned, non-suspended caller. Creates a tool owned by the caller; name, category, condition and description are validated and normalized.",
+    rule: "Provisioned, non-suspended caller. Creates a tool owned by the caller; name, category, condition and description are validated and normalized. A name with a link (a URL scheme, www., @, or a bare domain, matched after NFKC; R45) is INVALID_INPUT.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "allow",
@@ -126,7 +126,7 @@ export const MATRIX: Row[] = [
   {
     fn: "tools.update",
     kind: "mutation",
-    rule: "The tool's owner only, while the tool is not removed. Anyone else, an admin included, gets NOT_FOUND so tool existence is not revealed.",
+    rule: "The tool's owner only, while the tool is not removed. Anyone else, an admin included, gets NOT_FOUND so tool existence is not revealed. Fields are validated as on create, so a name with a link is INVALID_INPUT (R45).",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "deny:NOT_FOUND",
@@ -356,7 +356,7 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
     fn: "outbox.payload",
     kind: "systemQuery",
     trigger: "Called by outbox.deliver.",
-    rule: "Stale unless the row exists, is `pending` and is on that attempt. Skip reasons, checked in order: loan_missing, tool_missing, recipient_missing, recipient_anonymized, no_email, then for an `overdue_escalation` only (re-checked at delivery, ASVS 2.3.1) loan_not_overdue (the loan is no longer `approved`) and recipient_suspended (the lender was suspended after enqueue); every other kind still reaches a suspended recipient. Otherwise the eventId (the row's eventKey) and exactly kind, recipientEmail, recipientDisplayName, counterpartyDisplayName, toolName, startDate, endDate, status and attempt (ASVS 14.2.6): the recipient's email is the only email and no internal id is among the payload fields (the envelope eventId embeds the loan id and, but for an escalation, the recipient's user id); an anonymized or missing counterparty is \"deleted user\", a missing display name \"Neighbor\".",
+    rule: "Stale unless the row exists, is `pending` and is on that attempt. Skip reasons, checked in order: loan_missing, tool_missing, recipient_missing, recipient_anonymized, no_email, then for an `overdue_escalation` only (re-checked at delivery, ASVS 2.3.1) loan_not_overdue (the loan is no longer `approved`) and recipient_suspended (the lender was suspended after enqueue); every other kind still reaches a suspended recipient. Otherwise the eventId (the row's eventKey) and exactly kind, recipientEmail, recipientDisplayName, counterpartyDisplayName, toolName, startDate, endDate, status and attempt (ASVS 14.2.6): the recipient's email is the only email and no internal id is among the payload fields (the envelope eventId embeds the loan id and, but for an escalation, the recipient's user id); an anonymized or missing counterparty is \"deleted user\", a missing display name \"Neighbor\". A stored name with a link (R45) is sent as \"Neighbor\" (recipient or counterparty) or \"a tool\" (tool name); the row still sends.",
   },
   {
     fn: "outbox.settle",
@@ -380,13 +380,19 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
     fn: "n8n.overdue",
     kind: "serviceMutation",
     trigger: "POST /n8n/overdue (n8n's daily overdue-reminder workflow).",
-    rule: "Approved loans with endDate in [today−7, today−1], oldest first, at most 200 listed. Leaves out a loan whose borrower is missing, anonymized or has no email, one whose tool row is missing (it can't be described; it takes no slot of the 200), and one with a reminder for today that is `sent` or `sending` for under 600 s. Returns forDate (today) and, per loan, exactly loanId, borrowerEmail, borrowerDisplayName (\"Neighbor\" if unset), toolName and endDate: the borrower's own email is the only email, and no lender data (ASVS 14.2.6). Writes nothing else but the nonce and its audit row (n8n.list_overdue, reason `count=<n>`), except when the list is full: 200 listed means newer overdue loans wait behind the same oldest 200, so one overdue_capped automation event (source convex, detail `count=200 forDate=<today>`) is written, at most once per forDate (ASVS 16.5.2).",
+    rule: "Approved loans with endDate in [today−7, today−1], oldest first, at most 200 listed. Leaves out a loan whose borrower is missing, anonymized or has no email, one whose tool row is missing (it can't be described; it takes no slot of the 200), and one with a reminder for today that is `sent` or `sending` for under 600 s. Returns forDate (today) and, per loan, exactly loanId, borrowerEmail, borrowerDisplayName (\"Neighbor\" if unset or holding a link, R45), toolName (\"a tool\" if it holds a link) and endDate: the borrower's own email is the only email, and no lender data (ASVS 14.2.6). Writes nothing else but the nonce and its audit row (n8n.list_overdue, reason `count=<n>`), except when the list is full: 200 listed means newer overdue loans wait behind the same oldest 200, so one overdue_capped automation event (source convex, detail `count=200 forDate=<today>`) is written, at most once per forDate (ASVS 16.5.2).",
   },
   {
     fn: "n8n.reminderStep",
     kind: "serviceMutation",
     trigger: "POST /n8n/reminders (n8n's daily overdue-reminder workflow).",
     rule: "loanId that is not a loans id INVALID_INPUT; forDate other than today or yesterday (a run that crossed UTC midnight) INVALID_INPUT; missing loan NOT_FOUND. A claim only: a loan that is not approved, or not 1-7 days past its endDate on forDate, CONFLICT (sent and failed are recorded even if the loan closed after the claim). On the (loanId, forDate) reminder: claim is granted ({send: true}; the row goes `sending` with recordedAt now and the caller's executionId) when there is no row, it `failed`, or its `sending` claim is 600 s old or more; otherwise {send: false}. sent: any state but `sent` (no row included) → `sent` with a reminder_sent event. failed: only a `sending` row claimed by the same executionId → `failed` with a reminder_failed event, so a late failed from an execution whose claim expired can't free a live re-claim; anything else is a no-op. Audited as `n8n.reminder_<step>`, target `<loanId>:<forDate>`, reason `granted=<bool>` (claim) or `applied=<bool>`.",
+  },
+  {
+    fn: "n8n.authProbe",
+    kind: "systemMutation",
+    trigger: "Called by n8nRoute for each POST /n8n/* request it refuses before the signature verifies (body_too_large or bad_signature).",
+    rule: "The n8n_auth_failures alarm (R47; ASVS 16.3.x detection, 2.4.1). Takes one token from n8nAuthProbe, a global fixed-window bucket of 10 a minute with windows aligned to 0. It is no limit: nothing on the valid path consults it, so n8n is never blocked, and a refusal after the signature verified (envelope, field or business) is not counted. The first probe past the bucket in a window writes one n8n_auth_failures automation event (source convex, no loan, detail exactly `threshold=10 window=60s`: nothing from the request), found again by a point read on (kind, at), so a window holds at most one. Writes no audit row. A failure here is logged and never changes the route's reply. Accepted cost: each probe costs one mutation.",
   },
   {
     fn: "n8n.recordError",

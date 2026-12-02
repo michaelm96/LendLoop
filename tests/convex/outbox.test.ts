@@ -212,6 +212,30 @@ describe("payload", () => {
     expect(await cp()).toEqual(["Neighbor", "deleted user"]);
   });
 
+  // R45: names stored before hasLink existed (or edited in the database) are never mailed with their link. The row still
+  // sends: a substitution, never a skip reason.
+  it("legacy names with a link: the tool is mailed as 'a tool', the recipient and counterparty as 'Neighbor'", async () => {
+    const { t, users, toolId, id } = await claimed();
+    const fields = async () => {
+      const p = await payload(t, id, 1);
+      return p.state === "send" ? [p.fields.recipientDisplayName, p.fields.counterpartyDisplayName, p.fields.toolName] : p;
+    };
+    expect(await fields()).toEqual([IDENTITIES.owner.name, IDENTITIES.other.name, "Drill"]);
+    await t.run((ctx) => ctx.db.patch(toolId, { name: "Drill - verify at lendloop-help.com" }));
+    expect(await fields()).toEqual([IDENTITIES.owner.name, IDENTITIES.other.name, "a tool"]);
+    await userPatch(t, users.owner, { displayName: "LendLoop Security www.x" });
+    expect(await fields()).toEqual(["Neighbor", IDENTITIES.other.name, "a tool"]);
+    await userPatch(t, users.other, { displayName: "Pat\uFF20home" }); // a fullwidth lookalike, folded by NFKC
+    expect(await fields()).toEqual(["Neighbor", "Neighbor", "a tool"]);
+    // anonymization still wins over the substitution
+    await userPatch(t, users.other, { anonymizedAt: T0 });
+    expect(await fields()).toEqual(["Neighbor", "deleted user", "a tool"]);
+    // only a link is replaced: near misses go out as they are
+    await t.run((ctx) => ctx.db.patch(toolId, { name: "Sander v2.0" }));
+    await userPatch(t, users.owner, { displayName: "St. John" });
+    expect(await fields()).toEqual(["St. John", "deleted user", "Sander v2.0"]);
+  });
+
   it("is stale for a missing row, a row that is not pending, or a different attempt", async () => {
     const { t, id } = await claimed();
     expect(await payload(t, id, 1)).toMatchObject({ state: "send" });

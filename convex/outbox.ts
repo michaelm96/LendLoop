@@ -7,7 +7,19 @@ import { internal } from "./_generated/api";
 import type { DatabaseReader } from "./_generated/server";
 import { systemAction, systemMutation, systemQuery } from "./lib/functions";
 import { log } from "./lib/log";
-import { FETCH_TIMEOUT_MS, LEASE_MS, MAX_ATTEMPTS, SWEEP_BATCH, deliverability, markDelivered, markFailed, webhookUrl, type LastError } from "./lib/outbox";
+import {
+  FETCH_TIMEOUT_MS,
+  LEASE_MS,
+  MAX_ATTEMPTS,
+  SWEEP_BATCH,
+  deliverability,
+  mailedName,
+  mailedToolName,
+  markDelivered,
+  markFailed,
+  webhookUrl,
+  type LastError,
+} from "./lib/outbox";
 import { SIGNATURE_HEADER, buildBody, hmacHex } from "./lib/signing";
 
 const ref = { id: v.id("outbox"), attempt: v.number() };
@@ -55,10 +67,9 @@ export const payload = systemQuery({
       fields: {
         kind: row.kind,
         recipientEmail: email,
-        recipientDisplayName: recipient.displayName || "Neighbor",
-        counterpartyDisplayName:
-          counterparty === null || counterparty.anonymizedAt !== undefined ? "deleted user" : counterparty.displayName || "Neighbor",
-        toolName: tool.name,
+        recipientDisplayName: mailedName(recipient.displayName),
+        counterpartyDisplayName: counterparty === null || counterparty.anonymizedAt !== undefined ? "deleted user" : mailedName(counterparty.displayName),
+        toolName: mailedToolName(tool.name),
         startDate: loan.startDate,
         endDate: loan.endDate,
         status: loan.status,

@@ -551,7 +551,7 @@ describe("admin.listLoans", () => {
 // F-13: automation health. Outbox rows are counted, never listed (a delivered row keeps a stale lastError); recent lists
 // the failure and ops events only, to admins only (ASVS 8.2.1; 14.2.6: names no one, carries no email).
 describe("admin.automationHealth (F-13)", () => {
-  const FAILURE_KINDS = ["notification_dead", "notification_skipped", "reminder_failed", "escalation_skipped", "n8n_error", "overdue_capped"] as const;
+  const FAILURE_KINDS = ["notification_dead", "notification_skipped", "reminder_failed", "escalation_skipped", "n8n_error", "overdue_capped", "n8n_auth_failures"] as const;
   const health = (t: T) => act(t, "admin").query(api.admin.automationHealth, {});
   type Ev = [kind: string, at: number, loanId?: Id<"loans">, detail?: string];
   // Inserted in order, so _creationTime rises with the array, as `at` does in production.
@@ -606,7 +606,7 @@ describe("admin.automationHealth (F-13)", () => {
   it("recent lists only the failure and ops kinds, newest first; activity and unknown kinds never", async () => {
     const { t, ids } = await setup();
     const loanId = await loanFixture(t, ids);
-    const failures: Ev[] = FAILURE_KINDS.map((k, i) => [k, 1_000 + i, k === "overdue_capped" ? undefined : loanId]);
+    const failures: Ev[] = FAILURE_KINDS.map((k, i) => [k, 1_000 + i, k === "overdue_capped" || k === "n8n_auth_failures" ? undefined : loanId]);
     await addEvents(t, [...failures, ["lender_notified", 2_000, loanId], ["borrower_notified", 2_001, loanId], ["reminder_sent", 2_002, loanId], ["foo", 2_003, loanId]]);
     expect((await health(t)).recent.map((e) => [e.kind, e.at])).toEqual([...failures].reverse().map(([k, at]) => [k, at]));
   });
@@ -673,11 +673,12 @@ describe("admin.automationHealth (F-13)", () => {
       ["escalation_skipped", 5, loanId, "lender_inactive"],
       ["n8n_error", 6, loanId, "workflow=LendLoop - request notification node=Send email error=NodeApiError execution=123"],
       ["overdue_capped", 7, undefined, "count=200 forDate=2026-12-10"],
+      ["n8n_auth_failures", 8, undefined, "threshold=10 window=60s"],
     ]);
     const res = await health(t);
     expect(Object.keys(res).sort()).toEqual(["dead", "pending", "recent"]);
     expect(res).toMatchObject({ pending: 1, dead: 1 });
-    expect(res.recent).toHaveLength(6);
+    expect(res.recent).toHaveLength(7);
     expectNoEmail(res);
     const json = JSON.stringify(res);
     for (const p of Object.values(PEOPLE)) expect(json).not.toContain(p.name);

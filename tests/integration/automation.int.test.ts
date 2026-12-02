@@ -5,7 +5,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
-import { buildBody } from "../../convex/lib/signing";
+import { MAX_BODY_BYTES, buildBody } from "../../convex/lib/signing";
 import { clerkApi } from "../e2e/harness";
 import {
   ALL_SERVICES,
@@ -232,6 +232,31 @@ describe("n8n → Convex routes (N2C)", () => {
     }
   });
 
+  // R46 on the real runtime: the body is read as a stream up to the cap. Exactly 16 384 signed bytes pass; 16 385 are
+  // refused, here by their declared content-length (fetch sets it from the body, so it can't lie).
+  it("R46: a signed body of exactly 16 384 bytes → 200; 16 385 bytes → 400 with the generic body", async () => {
+    const body = buildBody(N2C_ID, `overdue-${runId}-cap`, {}, Date.now());
+    const exact = body + " ".repeat(MAX_BODY_BYTES - new TextEncoder().encode(body).length);
+    expect((await post(route("overdue"), exact, await sign("LENDLOOP_N2C_KEY", exact))).status).toBe(200);
+    const over = `${exact} `;
+    expect(reply(await post(route("overdue"), over, await sign("LENDLOOP_N2C_KEY", over)))).toEqual(BAD_REQUEST);
+  });
+
+  // R47 on the real runtime: refused probes raise one n8n_auth_failures event per minute window, and signed calls still
+  // pass. The bucket is global and other tests probe too, so the test sends 25: a window boundary can't split 25 into
+  // two runs of 10 or fewer. Any event in the window of the first probe counts, whoever raised it.
+  it("R47: a burst of unsigned calls raises an n8n_auth_failures event with only the fixed detail; a signed call still passes", async () => {
+    const windowStart = Math.floor(Date.now() / 60_000) * 60_000;
+    const fresh = buildBody(N2C_ID, `overdue-${runId}-probe`, {}, Date.now());
+    for (let i = 0; i < 25; i++) expect(reply(await post(route(i % 2 ? "overdue" : "reminders"), fresh)), String(i)).toEqual(UNAUTHORIZED);
+    expect((await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-after-probes` })).status).toBe(200);
+    const event = await until("the n8n_auth_failures event", 30_000, () =>
+      convexData<AutomationEvent & { source: string; loanId?: string }>("automationEvents").find((e) => e.kind === "n8n_auth_failures" && e.at >= windowStart),
+    );
+    expect(event).toMatchObject({ source: "convex", detail: "threshold=10 window=60s" });
+    expect(event).not.toHaveProperty("loanId");
+  });
+
   // 15.4.2 on the real backend: the nonce is consumed in the mutation's transaction, so of two identical requests in
   // flight at once exactly one runs. The overdue list changes nothing, so it is the safe route to race.
   it("the same signed request sent twice at once: one 200, and the other is refused as a replay (401)", async () => {
@@ -273,9 +298,9 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
 
     const [got, ...more] = await waitForMail(lender.email, toolName, 120_000);
     expect(more).toHaveLength(0);
-    expect(got.Subject).toBe(`New request for ${toolName}`);
+    expect(got.Subject).toBe(`New request for "${toolName}"`);
     const m = await expectOnlyRecipient(got.ID, lender.email);
-    expect(m.Text).toContain(`${borrower.displayName} would like to borrow your ${toolName} from ${startDate} to ${endDate}.`);
+    expect(m.Text).toContain(`A LendLoop member, "${borrower.displayName}", would like to borrow your tool "${toolName}" from ${startDate} to ${endDate}.`);
     expect(m.Text).not.toContain(borrower.email);
     // Delivered on the real runtime: Convex's signed POST, with these fetch options, reached n8n and a 2xx settled the
     // row. That the 60 s bound fires is the hung-n8n test's job.
@@ -326,10 +351,10 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
     // The per-loan path ran to the end: the email went out AND the sent step reached Convex.
     const [got, ...more] = await waitForMail(s.borrowerEmail, s.toolName, 120_000);
     expect(more).toHaveLength(0);
-    expect(got.Subject).toBe(`Please return ${s.toolName}`);
+    expect(got.Subject).toBe(`Please return "${s.toolName}"`);
     const msg = await expectOnlyRecipient(got.ID, s.borrowerEmail);
-    expect(msg.Text).toContain(`Hi ${s.borrowerName},`);
-    expect(msg.Text).toContain(`ended on ${s.endDate}`);
+    expect(msg.Text).toContain(`Hi "${s.borrowerName}",`);
+    expect(msg.Text).toContain(`Your loan of the tool "${s.toolName}" ended on ${s.endDate}.`);
     const reminders = () => convexData<Reminder>("reminders").filter((r) => r.loanId === s.loanId);
     expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: String(first.execution?.id) })]);
 
@@ -366,7 +391,7 @@ describe("failures degrade safely", () => {
       await restore("mailpit");
     }
     const [got, ...more] = await waitForMail(lender.email, toolName, 240_000);
-    expect([got.Subject, more.length]).toEqual([`New request for ${toolName}`, 0]);
+    expect([got.Subject, more.length]).toEqual([`New request for "${toolName}"`, 0]);
     expect((await delivered(loanId)).attempts).toBeGreaterThanOrEqual(2);
     await mailStays(lender.email, toolName, 1, 10_000);
   });
@@ -389,7 +414,7 @@ describe("failures degrade safely", () => {
     }
     await n8nReady();
     const [got, ...more] = await waitForMail(lender.email, toolName, 240_000);
-    expect([got.Subject, more.length]).toEqual([`New request for ${toolName}`, 0]);
+    expect([got.Subject, more.length]).toEqual([`New request for "${toolName}"`, 0]);
     expect((await delivered(loanId)).attempts).toBeGreaterThanOrEqual(2);
     await mailStays(lender.email, toolName, 1, 10_000);
   });
@@ -422,7 +447,7 @@ describe("failures degrade safely", () => {
     // n8n now answers the requests it buffered. A stale one may still win the claim (the row is pending at that attempt),
     // or the next retry wins. Either way: exactly one email, and the row ends delivered.
     const [got, ...more] = await waitForMail(lender.email, toolName, 240_000);
-    expect([got.Subject, more.length]).toEqual([`New request for ${toolName}`, 0]);
+    expect([got.Subject, more.length]).toEqual([`New request for "${toolName}"`, 0]);
     await delivered(loanId);
     await mailStays(lender.email, toolName, 1, 15_000);
   });

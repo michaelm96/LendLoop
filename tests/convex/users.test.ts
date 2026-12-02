@@ -142,6 +142,16 @@ describe("display name and email cleaning", () => {
     ["line break", "a\nb", "Neighbor"],
     ["lone surrogate", "a\uD800b", "Neighbor"],
     ["non-string", 42, "Neighbor"],
+    // R45: a name with a link is mailed from LendLoop's own sender, so it is never stored
+    ["R45 the phishing name (a bare domain)", "LendLoop Security - verify at lendloop-help.com", "Neighbor"],
+    ["R45 www.", "www.pat", "Neighbor"],
+    ["R45 @", "pat@home", "Neighbor"],
+    ["R45 a scheme", "Pat http://x", "Neighbor"],
+    ["R45 fullwidth full stop", "pat\uFF0Ecom", "Neighbor"],
+    ["R45 a link that fits in the 60 kept", "a".repeat(54) + " x.com", "Neighbor"],
+    ["R45 a link cut off past 60 is gone with the cut", "a".repeat(59) + " x.com", "a".repeat(59)],
+    ["R45 near miss: St. John", "St. John", "St. John"],
+    ["R45 near miss: initials", "J.R.R. Tolkien", "J.R.R. Tolkien"],
   ];
   it.each(cases)("display name: %s", async (_label, name, expected) => {
     const t = makeT();
@@ -177,6 +187,14 @@ describe("display name and email cleaning", () => {
     expect((await userBySubject(t, "user_e"))!.email).toBe("pat@example.test");
     await ensureAs(t, { subject: "user_e", name: "E", email: '"pat"@example.test' });
     expect(await userBySubject(t, "user_e")).not.toHaveProperty("email");
+  });
+
+  it("R45: a re-sync whose new name holds a link replaces the stored name with Neighbor", async () => {
+    const t = makeT();
+    await ensureAs(t, { subject: "user_r", name: "Pat" });
+    expect((await userBySubject(t, "user_r"))!.displayName).toBe("Pat");
+    await ensureAs(t, { subject: "user_r", name: "Pat - lendloop-help.com" });
+    expect((await userBySubject(t, "user_r"))!.displayName).toBe("Neighbor");
   });
 });
 

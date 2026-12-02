@@ -23,6 +23,7 @@ import {
   type DatabaseWriter,
   type MutationCtx,
 } from "../_generated/server";
+import { internal } from "../_generated/api";
 import type { Doc } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
 import { PendingSessionError, SuspendedCallerError, assertAdmin, assertNotSuspended, getCaller, isActiveSession, resolveCaller } from "./authz";
@@ -45,7 +46,7 @@ type MutationDef<A extends PropertyValidators, P extends Plan, O> = {
   action: string;
   args: A;
   // The function's own bucket (lib/limits.ts). humanTiming and, for admins, adminAction always apply on top.
-  limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure">;
+  limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure" | "n8nAuthProbe">;
   check: (ctx: CheckCtx, args: ObjectType<A>) => Promise<P>; // read-only; throw AppError to deny
   run: (ctx: RunCtx, args: ObjectType<A>, plan: P) => Promise<O>; // writes only; must not throw AppError
   // For creates: the new id only exists after run. Any throw here rolls the whole mutation back.
@@ -311,12 +312,13 @@ export function operatorMutation<A extends PropertyValidators, P extends Plan, O
 
 // Layer 2 functions with no caller: crons and the outbox. Internal, so only the scheduler or another function reaches
 // them. They make no access decision and write no audit row by themselves: the function that uses one decides and
-// audits what it changes. Every throw is masked and rethrown, so a mutation rolls back.
+// audits what it changes. Every throw is masked and rethrown, so a mutation rolls back. `limit` takes one token from a
+// global bucket (no key) in lib/limits.ts, in this mutation's transaction; only n8n.authProbe uses it.
 export function systemMutation<A extends PropertyValidators, R>(def: {
   action: string;
   args: A;
   handler: (
-    ctx: { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string },
+    ctx: { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string; limit: (name: LimitName) => Promise<{ ok: boolean }> },
     args: ObjectType<A>,
   ) => Promise<R>;
 }): RegisteredMutation<"internal", ObjectType<A>, Promise<R>> {
@@ -325,8 +327,9 @@ export function systemMutation<A extends PropertyValidators, R>(def: {
     handler: async (ctx, args: ObjectType<A>): Promise<R> => {
       const requestId = crypto.randomUUID();
       const now = Date.now();
+      const limit = (name: LimitName) => rateLimiter.limit(ctx, name);
       try {
-        return await def.handler({ db: ctx.db, scheduler: ctx.scheduler, now, today: todayUtc(now), requestId }, args);
+        return await def.handler({ db: ctx.db, scheduler: ctx.scheduler, now, today: todayUtc(now), requestId, limit }, args);
       } catch (e) {
         throw masked(e, requestId, def.action);
       }
@@ -440,11 +443,34 @@ const GENERIC = { 400: "bad_request", 401: "unauthorized", 500: "server_error" }
 const respond = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
+// The body, never read past MAX_BODY_BYTES (R46; ASVS 2.4.1), or null when it is larger. A declared content-length over
+// the cap, or one that is not a plain non-negative integer, is refused unread. Then the stream is read only until it
+// passes the cap and is cancelled there, so a missing or lying content-length can't make the route buffer the rest.
+async function readCapped(request: Request): Promise<Uint8Array<ArrayBuffer> | null> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && !(/^\d+$/.test(declared) && Number(declared) <= MAX_BODY_BYTES)) return null;
+  const buf = new Uint8Array(MAX_BODY_BYTES);
+  let size = 0;
+  const reader = request.body?.getReader();
+  if (reader) {
+    for (let r = await reader.read(); !r.done; r = await reader.read()) {
+      if (size + r.value.byteLength > MAX_BODY_BYTES) {
+        await reader.cancel();
+        return null;
+      }
+      buf.set(r.value, size);
+      size += r.value.byteLength;
+    }
+  }
+  return buf.slice(0, size);
+}
+
 // n8n -> Convex. convex/http.ts registers each one inline, POST only (ASVS 4.1.4); it is never exported. The steps
 // run in order, and nothing touches the payload before the HMAC over the raw bytes is verified (ASVS 13.2.1): size,
 // config, signature, UTF-8, envelope (key ID, +/-WINDOW_MS, nonce, eventId), the route's field allow-list (ASVS 2.2.1),
 // then the service mutation. Callers only ever get a generic body (ASVS 16.5.1); every rejection logs a categorical
-// reason, never a body, payload, key, signature or nonce (ASVS 16.3.2, 16.3.3).
+// reason, never a body, payload, key, signature or nonce (ASVS 16.3.2, 16.3.3). A rejection at the size or signature
+// step is also a probe for the n8n_auth_failures alarm (ASVS 16.3.x detection); nothing on the valid path is limited.
 // P comes from `mutation` alone (NoInfer), so the compiler holds `fields` to exactly the mutation's payload keys and
 // `optional` to its optional ones: whatever the allow-list passes, the args validator accepts (a 400, never a 500).
 // An empty payload takes Record<string, never>: the mapped type would be `{}`, which skips excess-property checks.
@@ -460,17 +486,29 @@ export function n8nRoute<P, O>(def: {
       log(status === 500 ? "error" : "warn", "n8n.reject", { requestId, route: def.action, status, reason });
       return respond(status, { error: GENERIC[status] });
     };
+    // Refused before the signature verified (an oversize body or a bad signature): a probe, counted by n8n.authProbe for
+    // the n8n_auth_failures alarm (R47). Nothing from the request is passed. The alarm never changes the reply: a failed
+    // count is logged under this requestId and the request is refused as it would have been.
+    const probe = async (status: 400 | 401, reason: string) => {
+      const res = reject(status, reason);
+      try {
+        await ctx.runMutation(internal.n8n.authProbe, {});
+      } catch (e) {
+        masked(e, requestId, def.action);
+      }
+      return res;
+    };
     // One catch for every step, so no throw reaches Convex's default error response.
     try {
-      const body = new Uint8Array(await request.arrayBuffer());
-      if (body.byteLength > MAX_BODY_BYTES) return reject(400, "body_too_large");
+      const body = await readCapped(request);
+      if (body === null) return await probe(400, "body_too_large");
       const key = process.env.LENDLOOP_N2C_KEY;
       const keyId = process.env.LENDLOOP_N2C_KEY_ID;
       if (!key || !keyId) {
         log("error", "n8n.config_missing", { requestId, route: def.action });
         return reject(500, "config_missing");
       }
-      if (!(await verifySignature(key, body, request.headers.get(SIGNATURE_HEADER)))) return reject(401, "bad_signature");
+      if (!(await verifySignature(key, body, request.headers.get(SIGNATURE_HEADER)))) return await probe(401, "bad_signature");
       let text: string;
       try {
         text = new TextDecoder("utf-8", { fatal: true }).decode(body);

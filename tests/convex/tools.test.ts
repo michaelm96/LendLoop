@@ -54,6 +54,8 @@ async function expectRejectedInput(t: T, who: Who, args: Record<string, unknown>
   expect(await toolCount(t)).toBe(before);
 }
 
+// R45: a name a mail client would autolink. Each case is one mutation; humanTiming allows 10 per user per test instance.
+const LINK_NAMES = ["Drill lendloop-help.com", "www.drill", "drill@home", "HTTPS://drill", "Drill\uFF0Eshop"];
 describe("tools.create", () => {
   it("creates an owned tool, normalizes text and audits the new id on the allow row", async () => {
     const { t, users } = await setup();
@@ -151,6 +153,22 @@ describe("tools.create", () => {
       expect.objectContaining({ decision: "deny", actorId: users.owner }),
     ]);
   });
+
+  it("a name with a link: INVALID_INPUT, no tool, one deny row per call whose reason is categorical (never the name)", async () => {
+    const { t, users } = await setup();
+    for (const name of LINK_NAMES) expect(await as(t, "owner").mutation(api.tools.create, { ...BASE, name })).toEqual({ ok: false, code: "INVALID_INPUT" });
+    expect(await toolCount(t)).toBe(0);
+    const rows = (await auditRows(t)).filter((r) => r.action === "tools.create");
+    expect(rows).toEqual(LINK_NAMES.map(() => expect.objectContaining({ decision: "deny", actorId: users.owner, targetType: "unresolved", reason: "name contains a web address" })));
+    for (const name of LINK_NAMES) expect(JSON.stringify(rows)).not.toContain(name);
+  });
+
+  it("near misses pass: DeWalt 20V, v2.0, St. John, e.g., a link in the description", async () => {
+    const { t } = await setup();
+    for (const over of [{ name: "DeWalt 20V" }, { name: "Sander v2.0" }, { name: "St. John's ladder" }, { name: "e.g. a drill" }, { description: "Manual at bosch.de" }])
+      expect((await as(t, "owner").mutation(api.tools.create, { ...BASE, ...over })).ok).toBe(true);
+    expect(await toolCount(t)).toBe(5);
+  });
 });
 
 describe("tools.update", () => {
@@ -231,6 +249,16 @@ describe("tools.update", () => {
     }
     expect(await getTool(t, id)).toMatchObject({ name: "Drill", description: "Cordless drill" });
     expect((await auditRows(t)).filter((r) => r.action === "tools.update" && r.decision === "deny")).toHaveLength(5);
+  });
+
+  it("a name with a link: INVALID_INPUT, the tool unchanged, one categorical deny row per call", async () => {
+    const { t, users } = await setup();
+    const id = await seedTool(t, users.owner);
+    const before = await getTool(t, id);
+    for (const name of LINK_NAMES) expect(await as(t, "owner").mutation(api.tools.update, { toolId: id, ...BASE, name })).toEqual({ ok: false, code: "INVALID_INPUT" });
+    expect(await getTool(t, id)).toEqual(before);
+    const rows = (await auditRows(t)).filter((r) => r.action === "tools.update");
+    expect(rows).toEqual(LINK_NAMES.map(() => expect.objectContaining({ decision: "deny", actorId: users.owner, targetType: "unresolved", reason: "name contains a web address" })));
   });
 
   it("anonymous: UNAUTHENTICATED and no audit row; suspended owner: ACCOUNT_SUSPENDED", async () => {

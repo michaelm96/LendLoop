@@ -5,6 +5,7 @@ import type { DatabaseReader, DatabaseWriter } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { isRecipientAddress } from "./email";
 import { log } from "./log";
+import { hasLink } from "./validation";
 
 export const BACKOFF_MS = [60_000, 300_000, 1_800_000, 7_200_000, 21_600_000];
 export const MAX_ATTEMPTS = 6;
@@ -53,6 +54,11 @@ export function webhookUrl(base: string | undefined): string | null {
 }
 
 type Row = Doc<"outbox">;
+
+// The names n8n is handed to mail (outbox.payload, n8n.overdue). A name stored before hasLink existed (or edited in the
+// database) may hold a link; it is never mailed: a person becomes "Neighbor" and a tool "a tool" (R45).
+export const mailedName = (name: string | undefined): string => (!name || hasLink(name) ? "Neighbor" : name);
+export const mailedToolName = (name: string): string => (hasLink(name) ? "a tool" : name);
 
 // Whether a row may still be emailed, from the current loan, tool and recipient: a skip reason, or the documents the
 // email is built from. outbox.payload (Convex's delivery) and n8n's claim (the real send gate) both call it. payload's

@@ -3,13 +3,15 @@
 // check (read-only) makes every decision and puts it in the plan and the audit reason; run applies exactly that
 // decision. So a claim, a confirmation or a failure is one atomic step gated on the row's current state, and a
 // stale or concurrent call can't corrupt a row or send twice (ASVS 2.3.3, 15.4.2). Business-rule denials are
-// AppErrors from check: a 400 with the generic body, never a 500 (ASVS 16.5.3).
+// AppErrors from check: a 400 with the generic body, never a 500 (ASVS 16.5.3). authProbe, below them, is the routes'
+// own alarm counter, not a write-back.
 import { v } from "convex/values";
 import { addDays, daysBetween } from "./lib/dates";
 import { isRecipientAddress } from "./lib/email";
 import { AppError } from "./lib/errors";
-import { serviceMutation } from "./lib/functions";
-import { SEND_LEASE_MS, deliverability, markDelivered, markFailed } from "./lib/outbox";
+import { serviceMutation, systemMutation } from "./lib/functions";
+import { RATE_LIMITS } from "./lib/limits";
+import { SEND_LEASE_MS, deliverability, mailedName, mailedToolName, markDelivered, markFailed } from "./lib/outbox";
 import { cleanText } from "./lib/validation";
 
 const vStep = v.union(v.literal("claim"), v.literal("sent"), v.literal("failed"));
@@ -62,6 +64,7 @@ export const notificationStep = serviceMutation({
 
 // POST /n8n/overdue. Oldest endDate first; the cap counts listed loans, so loans already reminded never hide later ones.
 // Each item carries exactly these 5 fields: the borrower's own email is the only email, and no lender data (ASVS 14.2.6).
+// A stored name with a link is mailed as "Neighbor" or "a tool" (R45).
 export const overdue = serviceMutation({
   action: "n8n.list_overdue",
   args: {},
@@ -79,7 +82,7 @@ export const overdue = serviceMutation({
       if (reminder?.status === "sent" || (reminder?.status === "sending" && now - reminder.recordedAt < REMINDER_LEASE_MS)) continue;
       const tool = await db.get(loan.toolId); // a soft-removed tool keeps its name; a missing one can't be described
       if (tool === null) continue;
-      loans.push({ loanId: loan._id, borrowerEmail: borrower.email, borrowerDisplayName: borrower.displayName || "Neighbor", toolName: tool.name, endDate: loan.endDate });
+      loans.push({ loanId: loan._id, borrowerEmail: borrower.email, borrowerDisplayName: mailedName(borrower.displayName), toolName: mailedToolName(tool.name), endDate: loan.endDate });
       if (loans.length === OVERDUE_MAX) break;
     }
     // Every overdue_capped event at or after today's UTC midnight is today's: `at` and forDate come from the same now.
@@ -131,6 +134,24 @@ export const reminderStep = serviceMutation({
       if (step !== "claim") await db.insert("automationEvents", { loanId, kind: `reminder_${step}`, source: "n8n", detail: `forDate=${forDate}`, at: now });
     }
     return step === "claim" ? { send: apply } : {};
+  },
+});
+
+// n8nRoute runs this for every /n8n/* request it refuses before the signature verifies (an oversize body or a bad
+// signature), never on the valid path, so n8n is never limited (R47; ASVS 16.3.x detection, 2.4.1). The n8nAuthProbe
+// bucket only drives the alarm: the first probe past it in a window writes one n8n_auth_failures event, found again by
+// a point read on (kind, at), as overdue_capped is. Nothing from the request is recorded. Accepted cost: each probe now
+// costs one mutation.
+export const authProbe = systemMutation({
+  action: "n8n.auth_probe",
+  args: {},
+  handler: async ({ db, now, limit }) => {
+    if ((await limit("n8nAuthProbe")).ok) return null;
+    const { rate, period } = RATE_LIMITS.n8nAuthProbe;
+    const windowStart = now - (now % period); // the bucket's windows start at 0
+    const raised = await db.query("automationEvents").withIndex("by_kind_at", (q) => q.eq("kind", "n8n_auth_failures").gte("at", windowStart)).first();
+    if (raised === null) await db.insert("automationEvents", { kind: "n8n_auth_failures", source: "convex", detail: `threshold=${rate} window=${period / 1000}s`, at: now });
+    return null;
   },
 });
 
