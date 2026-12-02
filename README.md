@@ -153,3 +153,68 @@ docker compose exec -T -e N8N_RUNNERS_MODE=internal -e N8N_RUNNERS_BROKER_PORT=5
 ```
 
 If a run started this way fails, the CLI exits before its error workflow finishes, so nothing reaches Convex or `ops@lendloop.test`: check the exit code (1 on failure).
+
+## 8. Limits, retention and the bad-signature alarm
+
+What an operator needs to know about the Layer 2 controls. Numbers come from `convex/lib/limits.ts`, `convex/lib/retention.ts`, `convex/crons.ts`, `lib/publicLimit.ts` and `docker-compose.yml`.
+
+**Rate limits** (ASVS 2.4.1, 2.4.2):
+
+| What | Limit | Per |
+|---|---|---|
+| Public page `/` (and `HEAD /`) | 60 requests a minute | client IP |
+| Any signed-in user or admin mutation | 60 a minute, burst of 10 | user |
+| Create a tool | 10 an hour | user |
+| Edit or remove a tool | 60 an hour | user |
+| Request a loan | 20 an hour | user |
+| Approve, decline, cancel, mark returned or not returned | 60 an hour, shared | user |
+| Admin mutations | 120 an hour | admin |
+| `users.ensure` (first sign-in sync) | 60 an hour | Clerk subject |
+
+- Over the `/` limit the app answers `429 Too Many Requests` with `Retry-After: <seconds>` and `Cache-Control: no-store`. The `/` limit is in memory per Next process and keys on the first `x-forwarded-for` hop, which a client can spoof unless a proxy you control overwrites it. With no `x-forwarded-for` header at all, every client shares one bucket (key `local`) and the 60 a minute is for all of them together. Production needs an edge or WAF limit.
+- Over a function limit Convex refuses the call with `RATE_LIMITED` and the UI says "Slow down a moment and try again." The refusal is logged but writes no audit row. Windows are fixed with a random start per key, so up to twice the rate can pass across a boundary. `users.ensure` over its limit is not fatal.
+- Not limited: operator commands, crons and the signed `/n8n/*` routes (see the alarm below).
+
+**Retention** (ASVS 14.2.7). A cron runs daily at 03:00 UTC as a chain of steps, one table each, in this order:
+
+| Table | Kept | Measured from |
+|---|---|---|
+| Closed loans (declined, cancelled, returned, not returned) | 180 days | `closedAt` (creation time for rows closed before Layer 2) |
+| Reminders | 90 days | `recordedAt` |
+| Automation events | 90 days | `at` |
+| Outbox rows: delivered or skipped | 30 days | settle time |
+| Outbox rows: dead | 90 days | settle time |
+| Audit events | 365 days | `at` |
+| Removed tools | 30 days, and only once no loan references the tool | `removedAt` |
+| Users | anonymized after 365 days inactive, never deleted | `lastSeenAt` |
+
+- Each table step deletes at most 500 rows per transaction. A step that deletes a full 500 runs again in the same run, up to 200 passes (100,000 rows per table per night). If pass 200 is still full, the run logs `retention.backlog` (warn) and the rest waits for the next night; a repeated `retention.backlog` means the table is growing faster than it is cleaned. Removed tools stop for the night at the first page that holds a tool a loan still references.
+- Users: at most 100 anonymizations per run (and about 100 listings removed by them), single pass. Anything over waits for the next run.
+- A user is anonymized only with no live listing and no requested or approved loan on either side. A suspended user's hidden listings do not block it.
+- Used request nonces are purged hourly at minute 30, at most 1,000 a run. Other crons: the outbox sweep every minute, and the loan jobs (escalation and request expiry) daily at 00:15 UTC.
+- A finished run writes one audit row, `retention.run`, with the counts. If a step fails the chain stops and writes no audit row: look for `retention.step_failed` in `npx convex logs`.
+- By hand: `npx convex run retention:run '{}'`.
+
+**The bad-signature alarm.** Requests to `/n8n/*` whose body is over 16,384 bytes or whose signature fails, both refused before the signature is verified, are counted in one global bucket of 10 a minute. The eleventh in one clock minute (a fixed UTC minute, not a rolling 60 seconds, so refusals that straddle a minute boundary can add up to twice the rate without raising it) writes one `n8n_auth_failures` automation event (detail `threshold=10 window=60s`), at most one per minute window. Nothing is blocked and the reply to the caller does not change. The cause of each refusal is also in `npx convex logs` as `n8n.reject` with a categorical reason (ASVS 16.3.1, 16.3.3). An admin sees the event under **Automation health** on `/admin`. The routes are reachable by anyone who can reach Convex, so on hosted Convex put a per-source limit at the edge.
+
+**n8n execution data.** n8n keeps each run's data, including recipient addresses, in its Postgres, so compose sets:
+
+| Setting | Value | Why |
+|---|---|---|
+| `EXECUTIONS_DATA_SAVE_ON_SUCCESS` | `none` | successful runs are not saved |
+| `EXECUTIONS_DATA_SAVE_ON_ERROR` | `all` | failed runs are kept for debugging |
+| `EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS` | `false` | editor runs are not saved |
+| `EXECUTIONS_DATA_PRUNE`, `EXECUTIONS_DATA_MAX_AGE` | `true`, 168 hours | failed runs are deleted after 7 days |
+| `EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL` | 1 minute | a pruned run's data is hard-deleted within about a minute (n8n's default is 15) |
+| `N8N_PAYLOAD_SIZE_MAX` | 0.0625 MiB (65,536 bytes) | bounds what an unauthenticated webhook body can make n8n store; it is global, so editor saves over 64 KiB fail with a 413 |
+
+`anonymizeUser` does not reach n8n: erasure reaches it only through that maximum age, so a failed run that named the user can survive 7 days. Runs you annotate or vote on are never pruned. No execution timeout is set, because n8n cannot cancel a send in flight and a timeout would add unconfirmed sends.
+
+**Mailpit** (dev only: it is the mail catcher, so nothing reaches a real inbox) keeps at most 500 messages (`MP_MAX_MESSAGES`) and nothing older than 7 days (`MP_MAX_AGE`). A real deployment needs a real SMTP provider with its own retention.
+
+**Operator notes.**
+- A notification goes out within about a minute of the action. A failed send retries after about 1 minute, 5 minutes, 30 minutes, 2 hours and 6 hours (give or take 10%), then the row is `dead` and counted under Automation health.
+- Overdue reminders run daily at 08:00 UTC for loans 1 to 7 days overdue, at most 200 a run. A longer list writes an `overdue_capped` event. A loan more than 7 days overdue gets one escalation email to its lender. If the lender is suspended or anonymized it is skipped and shown as `escalation_skipped`, so close the loan with `closeLoan` (section 5).
+- Suspended users still get notifications and reminders.
+- `n8n` must have an owner account before `setup-automation.sh` runs (section 3), and `npm run check` stops n8n for one E2E case (section 7).
+- A stored email that fails the shared address rule is treated as no email: no mail is sent to it, and `setRole` cannot find that user by it.
