@@ -629,21 +629,26 @@ describe("notificationStep", () => {
   // R38: on the live path Convex's deliver still waits on n8n when the claim is refused, and n8n answers 409. Up to the
   // 60 s fetch timeout may pass between deliver's payload and that claim. On a 409 deliver re-runs payload: a row that
   // stopped being deliverable is settled skipped with the real reason, so attempt 6 never goes dead for it; a still
-  // deliverable one keeps the http_409 failure; a row that moved on is left alone (ASVS 15.4.2).
+  // deliverable one keeps the http_409 failure; a row that moved on is left alone. The send itself is gated at the claim.
   describe("a claim refused while deliver waits (R38)", () => {
     type During = (w: World, loanId: Id<"loans">, id: Id<"outbox">) => Promise<unknown>;
     const returnLoan: During = (w, loanId) => w.t.run((ctx) => ctx.db.patch(loanId, { status: "returned" }));
-    // The sweep leases the next attempt of an escalation, and deliver POSTs it to the stubbed fetch, which plays n8n:
-    // `during` runs first (what happens between payload and the claim), then n8n claims through the signed route and
-    // answers 409 when refused, as the notify workflow does. `claims: false` is n8n failing to reach Convex (also 409).
-    async function live(attempts: number, o: { during?: During; claims?: boolean } = {}) {
+    const anonymize: During = (w) => w.t.run((ctx) => ctx.db.patch(w.users.other, { anonymizedAt: T1, email: undefined, displayName: undefined }));
+    // The sweep leases the next attempt (an escalation to the lender unless `kind` says otherwise), and deliver POSTs it
+    // to the stubbed fetch, which plays n8n: `during` runs first (what happens between payload and the claim), then n8n
+    // claims through the signed route and answers 409 when refused, as the notify workflow does. `claims: false` is n8n
+    // failing to reach Convex (also 409).
+    type Live = { during?: During; claims?: boolean; kind?: Doc<"outbox">["kind"]; to?: "owner" | "other" };
+    async function live(attempts: number, { kind = "overdue_escalation", to = "owner", ...o }: Live = {}) {
       vi.spyOn(Math, "random").mockReturnValue(0); // the lowest backoff: 0.9 × 60 s
       vi.stubEnv("N8N_WEBHOOK_BASE_URL", "http://n8n:5678/webhook");
       vi.stubEnv("LENDLOOP_C2N_KEY", "ab".repeat(32));
       vi.stubEnv("LENDLOOP_C2N_KEY_ID", "c2n-1");
       const w = await world();
       const loanId = await insertLoan(w, day(-8));
-      const id = await insertOutbox(w, loanId, { kind: "overdue_escalation", recipientId: w.users.owner, eventKey: `${loanId}:escalation`, attempts });
+      const recipientId = w.users[to];
+      const eventKey = kind === "overdue_escalation" ? `${loanId}:escalation` : `${loanId}:v2:${recipientId}`;
+      const id = await insertOutbox(w, loanId, { kind, recipientId, eventKey, attempts });
       const replies: unknown[] = [];
       vi.stubGlobal(
         "fetch",
@@ -666,13 +671,18 @@ describe("notificationStep", () => {
       return { w, loanId, id, swept, replies, claims, row: (await get(w.t, id))!, events: await all(w.t, "automationEvents") };
     }
 
-    it.each([0, 5])("from attempts %i: the loan returned between payload and the claim → claim refused, 409, and deliver settles it skipped (loan_not_overdue), never dead", async (attempts) => {
-      const { loanId, swept, replies, claims, row, events } = await live(attempts, { during: returnLoan });
+    // The re-check covers every kind and keeps the real reason: a request email's recipient erased mid-fetch too.
+    it.each([
+      ["an escalation's loan returned", "loan_not_overdue", 0, "overdue_escalation", "owner", returnLoan],
+      ["an escalation's loan returned", "loan_not_overdue", 5, "overdue_escalation", "owner", returnLoan],
+      ["a request email's recipient anonymized (erased)", "recipient_anonymized", 5, "request_approved", "other", anonymize],
+    ] as const)("%s between payload and the claim → claim refused, 409, and deliver settles it skipped (%s) from attempts %i, never dead", async (_l, reason, attempts, kind, to, during) => {
+      const { loanId, swept, replies, claims, row, events } = await live(attempts, { kind, to, during });
       const n = attempts + 1;
       expect(replies).toEqual([{ status: 200, body: { send: false } }]);
-      expect(claims).toEqual([`attempt=${n} granted=false skip=loan_not_overdue`]);
-      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: "loan_not_overdue" })]);
-      expect(row).toEqual({ ...swept, status: "skipped", lastError: "loan_not_overdue", nextAttemptAt: events[0].at });
+      expect(claims).toEqual([`attempt=${n} granted=false skip=${reason}`]);
+      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: reason })]);
+      expect(row).toEqual({ ...swept, attempts: n, status: "skipped", lastError: reason, nextAttemptAt: events[0].at });
       expect(linesOf("outbox.attempt_failed")).toEqual([]);
     });
 
