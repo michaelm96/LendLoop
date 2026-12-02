@@ -26,6 +26,7 @@ import {
   convexData,
   convexRun,
   credentialCount,
+  healthy,
   executionsAfter,
   lastExecutionId,
   mail,
@@ -42,6 +43,7 @@ import {
   seedOverdueLoan,
   sign,
   signedPost,
+  unpause,
   until,
   waitForMail,
   workflowIds,
@@ -83,8 +85,12 @@ afterAll(async () => {
 beforeEach(clearMail);
 
 afterEach(async () => {
-  await restore(...ALL_SERVICES);
-  while (seeded.length > 0) cleanupSeeded(seeded.pop()!);
+  try {
+    unpause("n8n"); // the hung-n8n test pauses it; its own finally unpauses first
+  } finally {
+    await restore(...ALL_SERVICES);
+    while (seeded.length > 0) cleanupSeeded(seeded.pop()!);
+  }
 });
 
 // A real request through the API: the lender lists a tool named `toolName`, the borrower asks for it.
@@ -232,7 +238,8 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
     const m = await expectOnlyRecipient(got.ID, lender.email);
     expect(m.Text).toContain(`${borrower.displayName} would like to borrow your ${toolName} from ${startDate} to ${endDate}.`);
     expect(m.Text).not.toContain(borrower.email);
-    // Delivered on the real runtime: fetch with redirect "manual" and the abort timer work there.
+    // Delivered on the real runtime: Convex's signed POST, with these fetch options, reached n8n and a 2xx settled the
+    // row. That the 60 s bound fires is the hung-n8n test's job.
     const row = await delivered(loanId);
 
     const resent = await signedPost(
@@ -336,9 +343,10 @@ describe("failures degrade safely", () => {
     let loanId = "";
     try {
       ({ loanId } = await request(toolName));
+      // A stopped container drops out of Docker's DNS, so the POST fails at once: "network", never "timeout".
       const failed = await until("a failed delivery while n8n is down", 150_000, () => {
         const r = rowOf(loanId);
-        return r?.status === "pending" && r.attempts >= 1 && (r.lastError === "network" || r.lastError === "timeout") ? r : undefined;
+        return r?.status === "pending" && r.attempts >= 1 && r.lastError === "network" ? r : undefined;
       });
       expect(failed.attempts).toBeGreaterThanOrEqual(1);
       expect(await mailTo(lender.email, toolName)).toEqual([]);
@@ -350,6 +358,38 @@ describe("failures degrade safely", () => {
     expect([got.Subject, more.length]).toEqual([`New request for ${toolName}`, 0]);
     expect((await delivered(loanId)).attempts).toBeGreaterThanOrEqual(2);
     await mailStays(lender.email, toolName, 1, 10_000);
+  });
+
+  // Paused, n8n still accepts the connection but never answers: the hung peer that the 60 s bound exists for.
+  // outbox.sweep writes "timeout" only at attempt 6 or for a malformed count, and an expired 120 s attempt lease
+  // re-claims a row without touching lastError. So "timeout" on a young pending row can only come from post()'s 60 s
+  // bound (an AbortController plus a Promise.race timer). It proves that bound returns "timeout" on the real runtime,
+  // not specifically that the fetch was aborted.
+  it("n8n hung (paused) then resumed: the 60 s bound settles the attempt as timeout, and exactly one email arrives", { timeout: 660_000 }, async () => {
+    const toolName = mark("n8n Hung Drill");
+    compose("pause", "n8n");
+    let loanId = "";
+    try {
+      ({ loanId } = await request(toolName));
+      const hung = await until("a timed-out delivery while n8n is paused", 150_000, () => {
+        const r = rowOf(loanId);
+        return r?.status === "pending" && r.lastError === "timeout" ? r : undefined;
+      });
+      expect(hung.attempts).toBeGreaterThanOrEqual(1);
+      expect(hung.attempts).toBeLessThan(6);
+      expect(await mailTo(lender.email, toolName)).toEqual([]);
+    } finally {
+      unpause("n8n"); // at once, so few requests pile up in n8n's buffer
+      await healthy("n8n");
+      await restore("n8n", "n8n-runners");
+    }
+    await n8nReady();
+    // n8n now answers the requests it buffered. A stale one may still win the claim (the row is pending at that attempt),
+    // or the next retry wins. Either way: exactly one email, and the row ends delivered.
+    const [got, ...more] = await waitForMail(lender.email, toolName, 240_000);
+    expect([got.Subject, more.length]).toEqual([`New request for ${toolName}`, 0]);
+    await delivered(loanId);
+    await mailStays(lender.email, toolName, 1, 15_000);
   });
 
   it("Convex down: a failed run can't be reported, so the operator gets the four-field email instead", async () => {

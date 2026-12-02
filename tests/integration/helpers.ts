@@ -145,6 +145,20 @@ const convexUp = () =>
       return undefined;
     }
   });
+// Unpauses a paused service. A running service that isn't paused makes `docker compose unpause` fail, and that one
+// failure is tolerated; any other is thrown.
+export function unpause(service: string): void {
+  try {
+    compose("unpause", service);
+  } catch (e) {
+    if (!/Container \w+ is not paused/.test(String((e as { stderr?: unknown }).stderr))) throw e;
+  }
+}
+// Health checks fail while a container is paused, so it can be `unhealthy` right after unpausing, which
+// `up --wait` would refuse: wait for the next passing check first.
+export const healthy = (service: string) =>
+  until(`${service} to be healthy`, 120_000, () => (compose("ps", "--format", "{{.Health}}", service).trim() === "healthy" ? true : undefined));
+
 export const ALL_SERVICES = ["convex-backend", "n8n", "n8n-runners", "mailpit"];
 // Starts what is stopped and waits for health (a no-op for running services); Convex also until /version answers.
 export async function restore(...services: string[]): Promise<void> {

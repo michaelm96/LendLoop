@@ -154,10 +154,11 @@ test("n8n stopped when the request is made: the request succeeds at once, and ex
   try {
     await requestInUi(borrowerPage, tool);
     const [loan] = await myLoans(borrowerPage, tool);
-    // An attempt was made and failed while n8n was down, and nothing was sent.
+    // An attempt was made and failed while n8n was down ("network": a stopped container is gone from Docker's DNS), and
+    // nothing was sent.
     await until("a failed delivery while n8n is down", 150_000, () => {
       const [r] = outboxFor(loan.id, "request_created");
-      return r?.status === "pending" && r.attempts >= 1 && (r.lastError === "network" || r.lastError === "timeout") ? r : undefined;
+      return r?.status === "pending" && r.attempts >= 1 && r.lastError === "network" ? r : undefined;
     });
     expect(await mailTo(lender.email, tool.name)).toEqual([]);
   } finally {
