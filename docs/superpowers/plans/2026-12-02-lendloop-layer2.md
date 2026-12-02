@@ -806,7 +806,20 @@ Still unverified, so each has a probe step and a named fallback:
   - A removed tool is deleted only when `by_tool_status_end` holds no loan for that tool.
   - Anonymizes at most 100 inactive users through `anonymizeAccount`.
   - Writes **one** audit row: action `retention.run`, actor `system`, targetType `retention`, reason `loans=… reminders=… automationEvents=… outbox=… tools=… auditEvents=… anonymized=…`.
-- `internal.retention.purgeNonces` (systemMutation) deletes `usedNonces` with `expiresAt < now` through `by_expires`, at most 1 000 per run.
+- `internal.retention.purgeNonces` (systemMutation) deletes `usedNonces` with `expiresAt < now` through `by_expires`, at most 1 000 per run. The comparison is strict `<`: the nonce TTL equals the freshness span with no margin, so `<=` would reopen a replay window.
+
+**Amendment (2026-12-02, carried from the Layer 2 reviews; ASVS 14.2.7, 14.2.6, 14.2.4).** Convex is not the only place personal data lives. This task also covers the following:
+- **n8n execution history** (ruling R16). n8n's Postgres keeps every execution's data by default, and that data includes `recipientEmail` and display names. `anonymizeUser` never reaches it, which is an erasure gap.
+  - In `docker-compose.yml` for n8n, set `EXECUTIONS_DATA_SAVE_ON_SUCCESS=none` and keep error executions for debugging.
+  - Set `EXECUTIONS_DATA_PRUNE=true` with a documented `EXECUTIONS_DATA_MAX_AGE` in hours, so error executions age out too. Failed executions hold the same fields.
+  - Prune orphaned `crashed` executions from failed CLI runs (ruling R19).
+  - Pin these env lines in a test.
+  - In the Layer 3 retention docs, state that erasure reaches n8n only through this max age.
+- **Mailpit** keeps every delivered message. It is dev-only, so document its retention (or set `MP_MAX_MESSAGES`) in the same docs section.
+- **The integration helpers must be reworked.** `tests/integration/helpers.ts` `runOverdue` and its execution lookups read *successful* `execution_entity` rows, so they break once success data is no longer saved. Find runs another way, for example by the CLI's exit status plus Convex state, and keep every integration assertion's meaning.
+- **Pin the binary-data mode.** The overdue workflow's verify step depends on `N8N_DEFAULT_BINARY_DATA_MODE` staying inline: it fails closed to 401, and the reminders go dead. Pin it in compose, and add a test.
+- **Skipped-row fields.** `loan_missing` skips and dead-branch events keep a deleted loan's id. Retention by loan must delete or expire them with the loan's rows. Pin the skipped-row fields.
+- **SMTP timeouts.** Check nodemailer's socket and greeting timeouts against the 600 s n8n send lease, and pin or set them so a hung SMTP cannot outlive the lease.
 
 - [ ] **Step 1: Write the failing tests:**
   - **Cutoffs:** for each table, a row exactly at the cutoff is kept and a row 1 ms older is deleted.
@@ -825,7 +838,9 @@ Still unverified, so each has a probe step and a named fallback:
   - **Already anonymized:** not touched again.
   - **Batch cap:** 501 old reminders → 500 deleted, and the next run deletes the last one.
   - **Second run:** deletes nothing new, and writes one more run row.
-  - **`purgeNonces`:** removes only expired nonces.
+  - **`purgeNonces`:** removes only expired nonces. A nonce with `expiresAt === now` is kept; one with `now − 1` is deleted.
+  - **n8n retention env:** a compose pin test for `EXECUTIONS_DATA_SAVE_ON_SUCCESS=none`, `EXECUTIONS_DATA_PRUNE=true`, `EXECUTIONS_DATA_MAX_AGE` and the binary-data mode. The integration suite must stay green with the reworked helpers.
+  - **closedAt (Task 1 carry):** an explicit `closedAt` assertion for operator `closeLoan` and for the suspend and anonymize cascades.
   - **`anonymizeUser` regression:** the operator command's existing tests still pass unchanged.
 - [ ] **Step 2: Run them.** Expected: FAIL.
 - [ ] **Step 3: Implement** it, then add the crons and registry rows.
