@@ -150,7 +150,7 @@ test("the lender declines: the borrower gets exactly one decline and no approval
 });
 
 test("n8n stopped when the request is made: the request succeeds at once, and exactly one email arrives after n8n is back", async ({ as }) => {
-  test.setTimeout(800_000); // poll bounds 550 s (150 failed attempt + 90 n8nReady + 240 email + 60 delivered + 10 hold) + worst-case `up --wait` of n8n 220 s (start_period 20 + 20 retries × (5 s interval + 5 s timeout)) + UI 30 s = 800 s
+  test.setTimeout(910_000); // poll bounds 550 s (150 failed attempt + 90 n8nReady + 240 email + 60 delivered + 10 hold) + worst-case `up --wait`: n8n 220 s (start_period 20 + 20 × (5 s interval + 5 s timeout)), then n8n-runners chained behind it 110 s (10 + 10 × 10) + UI 30 s = 910 s
   const lender = runUser(LENDER);
   const tool = await lenderTool(await as(LENDER), "Notify Outage Grinder");
   const borrowerPage = await as(BORROWER);
