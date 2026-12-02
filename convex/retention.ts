@@ -1,8 +1,10 @@
-// Retention (spec §6.8; ASVS 14.2.7) and the nonce purge. A run is a chain of per-table steps, each its own transaction
-// (R61): one transaction for every table could pass Convex's 4,096 index-range limit, since every db.delete and db.patch
-// also reads its document by id (convex-backend transaction.rs get_inner). A failing step stops the chain: the earlier
-// steps stay committed, the wrapper logs the failure, and no run audit row is written. Each step logs its count, so a
-// chain that breaks part-way shows in the logs. Every step takes its cutoffs from the run's start time.
+// Retention (spec §6.8; ASVS 14.2.7) and the nonce purge. A run is a chain of per-table steps, each pass its own
+// transaction (R61): one transaction for every table could pass Convex's 4,096 index-range limit, since every db.delete
+// and db.patch also reads its document by id (convex-backend transaction.rs get_inner). A delete step that fills its
+// cap runs again as a new pass in the same run, up to RETENTION.maxPasses, so a backlog bigger than one pass still
+// clears (R75); the users step runs once. A failing pass stops the chain: the earlier passes stay committed, the wrapper
+// logs the failure, and no run audit row is written. Each pass logs its count, so a chain that breaks part-way shows in
+// the logs. Every pass takes its cutoffs from the run's start time.
 import { v, type Infer } from "convex/values";
 import type { PaginationResult, Scheduler } from "convex/server";
 import { internal } from "./_generated/api";
@@ -28,7 +30,7 @@ async function drop(db: DatabaseWriter, rows: { _id: Id<TableNames> }[]): Promis
 // cutoff is checked per row rather than in the range, because a cursor is valid only for the query that produced it
 // (the backend's InvalidCursor): rename the cursor if a scan's range ever changes. Reaching the cutoff or the end of the
 // range wraps to the start. When the cap stops a page early (`full`), the cursor stays where it was: the rows handled
-// have left the range, and the rest are read again next run.
+// have left the range, and the rest are read again by the next pass (R75; for users, the next run).
 async function scan<D>(
   db: DatabaseWriter,
   name: Doc<"retentionCursors">["name"],
@@ -89,8 +91,9 @@ async function noOpenActivity(db: DatabaseWriter, u: Doc<"users">): Promise<bool
   return !(await db.query("loans").withIndex("by_lender", (q) => q.eq("lenderId", u._id)).collect()).some(open);
 }
 
-// The chain, in order. Worst case per step in index ranges, as the backend counts them (one per db.query or paginate,
-// one per db.get, db.patch or db.delete); each stays near 1,000 of the 4,096 limit, for headroom (R61):
+// The chain, in order. Worst case per pass in index ranges, as the backend counts them (one per db.query or paginate,
+// one per db.get, db.patch or db.delete); each stays near 1,000 of the 4,096 limit, for headroom (R61). Every figure is
+// one transaction: a re-run pass (R75) is a new one, so the table holds for each.
 //   loans             4 scans + 500 deletes                                                       =   504
 //   tools             cursor read and write 2 + 1 page + 500 × (loan check + delete)              = 1,003 (1,004 after a reset)
 //   outbox            3 scans + 500 deletes                                                       =   503
@@ -173,6 +176,17 @@ const vStep = v.union(
   v.literal("auditEvents"),
   v.literal("users"),
 );
+type Step = (typeof ORDER)[number];
+
+// What follows a pass that handled n rows (R75). A delete step that filled its cap may have left rows behind, so it runs
+// again, up to RETENTION.maxPasses; a full batch on the last pass is a backlog, and the chain moves on. Users run once a
+// run: their caps are anonymizations and listing removals, and inactive-user inflow is tiny. step undefined: the end.
+export function nextPass(step: Step, n: number, pass: number): { step: Step | undefined; pass: number; backlog: boolean } {
+  const full = step !== "users" && n === R.perTable;
+  if (full && pass < R.maxPasses) return { step, pass: pass + 1, backlog: false };
+  return { step: ORDER[ORDER.indexOf(step) + 1], pass: 1, backlog: full };
+}
+
 const vCounts = v.object({
   loans: v.number(),
   tools: v.number(),
@@ -185,8 +199,7 @@ const vCounts = v.object({
 type Counts = Infer<typeof vCounts>;
 type SysCtx = { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string };
 
-async function advance(c: SysCtx, step: (typeof ORDER)[number], counts: Counts, runId: string, at: number): Promise<null> {
-  const i = ORDER.indexOf(step);
+async function advance(c: SysCtx, step: Step, counts: Counts, runId: string, at: number, pass: number): Promise<null> {
   // Never later than this step's own clock, so a hand-run step can't move a cutoff forward.
   let n: number;
   try {
@@ -196,11 +209,13 @@ async function advance(c: SysCtx, step: (typeof ORDER)[number], counts: Counts, 
     log("error", "retention.step_failed", { requestId: c.requestId, runId, step, errorName: e instanceof Error ? e.name : typeof e });
     throw e;
   }
-  const done = { ...counts, [step]: n };
+  const done = { ...counts, [step]: counts[step] + n }; // summed across passes
   log("info", "retention.step", { requestId: runId, step, count: n });
-  const next = ORDER[i + 1];
-  if (next !== undefined) {
-    await c.scheduler.runAfter(0, internal.retention.step, { step: next, counts: done, runId, at });
+  const then = nextPass(step, n, pass);
+  // Rows past the run's last pass outlive their retention period until a later run: say so, as a full count looks healthy.
+  if (then.backlog) log("warn", "retention.backlog", { requestId: runId, step, passes: pass });
+  if (then.step !== undefined) {
+    await c.scheduler.runAfter(0, internal.retention.step, { step: then.step, counts: done, runId, at, pass: then.pass });
     return null;
   }
   await writeAudit(c.db, {
@@ -220,13 +235,14 @@ const ZERO: Counts = { loans: 0, tools: 0, outbox: 0, reminders: 0, automationEv
 export const run = systemMutation({
   action: "retention.run",
   args: {},
-  handler: (c): Promise<null> => advance(c, ORDER[0], ZERO, c.requestId, c.now),
+  handler: (c): Promise<null> => advance(c, ORDER[0], ZERO, c.requestId, c.now, 1),
 });
 
 export const step = systemMutation({
   action: "retention.step",
-  args: { step: vStep, counts: vCounts, runId: v.string(), at: v.number() },
-  handler: (c, a): Promise<null> => advance(c, a.step, a.counts, a.runId, a.at),
+  // pass is optional so a step scheduled before R75 still validates; missing means the first.
+  args: { step: vStep, counts: vCounts, runId: v.string(), at: v.number(), pass: v.optional(v.number()) },
+  handler: (c, a): Promise<null> => advance(c, a.step, a.counts, a.runId, a.at, a.pass ?? 1),
 });
 
 // A nonce lives exactly the freshness span (lib/functions.ts NONCE_TTL_MS = 2 × WINDOW_MS, with no margin), so an

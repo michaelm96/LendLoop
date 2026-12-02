@@ -11,6 +11,7 @@ import schema from "../../convex/schema";
 import { anonymizeAccount } from "../../convex/lib/cascade";
 import { TERMINAL_STATUSES } from "../../convex/lib/domain";
 import { RETENTION } from "../../convex/lib/retention";
+import { nextPass } from "../../convex/retention";
 import { as, auditRows, makeT, modules, seedUsers, type T, type Users } from "./setup";
 
 const DAY = 86_400_000;
@@ -90,6 +91,9 @@ const lastCounts = async (t: T) => parse((await runRows(t)).at(-1)!.reason);
 const cursorOf = (t: T, name: "tools" | "users") =>
   t.run(async (ctx) => (await ctx.db.query("retentionCursors").withIndex("by_name", (q) => q.eq("name", name)).unique())?.cursor);
 const isAnonymized = async (t: T, id: Id<"users">) => (await get(t, id))!.anonymizedAt !== undefined;
+// Each pass of a step logs its own count (R75).
+const passes = (step: string) => logs.filter((l) => l.event === "retention.step" && l.step === step).map((l) => l.count);
+const stepOf = (key: Key) => (key === "anonymized" ? "users" : key);
 
 // ---------------------------------------------------------------------------------------------------------------
 describe("cutoffs: a row exactly at the cutoff is kept, one 1 ms older is deleted", () => {
@@ -137,6 +141,7 @@ describe("cutoffs: a row exactly at the cutoff is kept, one 1 ms older is delete
       removedToolMs: 30 * DAY,
       inactiveUserMs: 365 * DAY,
       perTable: 500,
+      maxPasses: 200, // R75: 200 × 500 covers one account's 86,400 daily denials
       anonymizations: 100,
       nonces: 1000,
       listingRemovals: 100,
@@ -393,39 +398,124 @@ describe("batch caps: exactly the cap, and one past it", () => {
     ],
   ];
 
+  // A delete step's cap is per pass (R75): a full pass runs the step again, so exactly the cap takes one more, empty, pass.
   it.each(CAPS)("%s: exactly the cap all go in one run", async (_label, key, cap, seed, left) => {
     const w = await world();
     await seed(w, cap);
     await retain(w.t);
     expect(await left(w)).toBe(0);
     expect(await lastCounts(w.t)).toEqual({ ...ZERO, [key]: cap });
+    expect(passes(stepOf(key))).toEqual(key === "anonymized" ? [cap] : [cap, 0]);
   });
 
-  it.each(CAPS)("%s: one past the cap leaves one, and the next run takes it", async (_label, key, cap, seed, left) => {
+  it.each(CAPS.filter(([, key]) => key !== "anonymized"))("%s: one past the cap all go in the same run, the last one in a second pass", async (_label, key, cap, seed, left) => {
+    const w = await world();
+    await seed(w, cap + 1);
+    await retain(w.t);
+    expect(await left(w)).toBe(0);
+    expect(await lastCounts(w.t)).toEqual({ ...ZERO, [key]: cap + 1 });
+    expect(passes(key)).toEqual([cap, 1]);
+  });
+
+  // The users step stays one pass a run: its caps are anonymizations and listing removals, not perTable.
+  it.each(CAPS.filter(([, key]) => key === "anonymized"))("%s: one past the cap leaves one, and the next run takes it", async (_label, key, cap, seed, left) => {
     const w = await world();
     await seed(w, cap + 1);
     await retain(w.t);
     expect(await left(w)).toBe(1);
     expect(await lastCounts(w.t)).toEqual({ ...ZERO, [key]: cap });
+    expect(passes("users")).toEqual([cap]);
     await retain(w.t, RUN + DAY);
     expect(await left(w)).toBe(0);
     expect(await lastCounts(w.t)).toEqual({ ...ZERO, [key]: 1 });
   });
 
-  it("the outbox cap is per table, not per status: 250 delivered, 250 skipped and 1 dead leave one", async () => {
+  it("the outbox cap is per pass across statuses: 250 delivered, 250 skipped and 1 dead go 500, then 1", async () => {
     const w = await world();
     await bulk(w.t, 501, (db, i) => row.outbox(db, w, i < 250 ? "delivered" : i < 500 ? "skipped" : "dead", old));
     await retain(w.t);
-    expect(await count(w.t, "outbox")).toBe(1);
+    expect(await count(w.t, "outbox")).toBe(0);
+    expect(passes("outbox")).toEqual([500, 1]);
   });
 
-  it("501 old reminders: 500 go, the next run deletes the last one", async () => {
+  // ASVS 14.2.7: a backlog past one pass still clears in one run. auditEvents grows fastest (claims and sends are both
+  // audited, and one signed-in account's denials can add 86,400 rows a day).
+  type Flow = [key: Key, age: number, add: (db: DatabaseWriter, w: W, ts: number) => Promise<string>, left: (w: W) => Promise<string[]>];
+  const FLOWS: Flow[] = [
+    ["auditEvents", 365 * DAY, (db, _w, ts) => row.audit(db, ts), (w) => w.t.run(async (ctx) => (await ctx.db.query("auditEvents").collect()).filter((r) => r.action === "seed.row").map((r) => r._id))],
+    ["reminders", 90 * DAY, (db, w, ts) => row.reminder(db, w, ts), (w) => w.t.run(async (ctx) => (await ctx.db.query("reminders").collect()).map((r) => r._id))],
+  ];
+  it.each(FLOWS)("%s: 1,200 old rows all go in one run, over three passes; every young row stays", async (key, age, add, left) => {
+    const w = await world();
+    for (let k = 0; k < 3; k++) await bulk(w.t, 400, (db) => add(db, w, old));
+    // Exactly at the cutoff (kept), and a day old.
+    const young = await w.t.run(async (ctx) => [await add(ctx.db, w, RUN - age), await add(ctx.db, w, RUN - DAY)]);
+    await retain(w.t);
+    expect((await left(w)).sort()).toEqual(young.sort());
+    expect(passes(key)).toEqual([500, 500, 200]);
+    expect((await runRows(w.t)).map((r) => parse(r.reason))).toEqual([{ ...ZERO, [key]: 1200 }]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+describe("passes (R75): a full delete step runs again in the same run, up to RETENTION.maxPasses", () => {
+  const P = RETENTION.perTable;
+  const M = RETENTION.maxPasses;
+  const MULTI = ["loans", "tools", "outbox", "reminders", "automationEvents", "auditEvents"] as const;
+
+  it.each(MULTI)("%s: a full batch → the same step again, pass + 1", (step) => {
+    expect(nextPass(step, P, 1)).toEqual({ step, pass: 2, backlog: false });
+  });
+
+  it.each([
+    ["one under the cap → the next step", "reminders", P - 1, 1, { step: "automationEvents", pass: 1, backlog: false }],
+    ["nothing → the next step", "loans", 0, 1, { step: "tools", pass: 1, backlog: false }],
+    ["one under the cap on the last pass → the next step, no backlog", "outbox", P - 1, M, { step: "reminders", pass: 1, backlog: false }],
+    ["a full batch on the pass before the last → one more pass", "tools", P, M - 1, { step: "tools", pass: M, backlog: false }],
+    ["a full batch on the last pass → the next step, with a backlog", "reminders", P, M, { step: "automationEvents", pass: 1, backlog: true }],
+    ["auditEvents full on the last pass → users, with a backlog", "auditEvents", P, M, { step: "users", pass: 1, backlog: true }],
+    ["users with its cap full → the end of the chain", "users", RETENTION.anonymizations, 1, { step: undefined, pass: 1, backlog: false }],
+    ["users never runs again, even on a count equal to perTable", "users", P, 1, { step: undefined, pass: 1, backlog: false }],
+  ] as const)("%s", (_label, step, n, pass, expected) => {
+    expect(nextPass(step, n, pass)).toEqual(expected);
+  });
+
+  const counts = { loans: 0, tools: 0, outbox: 0, reminders: 0, automationEvents: 0, auditEvents: 0, users: 0 };
+  const old = RUN - 1000 * DAY;
+  const handRun = async (t: T, pass?: number) => {
+    vi.setSystemTime(RUN);
+    await t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at: RUN, ...(pass === undefined ? {} : { pass }) });
+    await t.finishAllScheduledFunctions(() => {});
+  };
+  const chain = () => logs.filter((l) => l.event === "retention.step").map((l) => [l.step, l.count]);
+  const backlog = () => logs.filter((l) => l.event === "retention.backlog");
+
+  it("a full batch on the last pass logs retention.backlog with the run, step and passes, and the chain moves on", async () => {
     const w = await world();
     await bulk(w.t, 501, (db) => row.reminder(db, w, old));
-    await retain(w.t);
-    expect(await count(w.t, "reminders")).toBe(1);
-    await retain(w.t, RUN + DAY);
+    await handRun(w.t, M);
+    expect(await count(w.t, "reminders")).toBe(1); // waits for the next run
+    expect(backlog()).toEqual([{ at: expect.any(String), level: "warn", event: "retention.backlog", requestId: "run-p", step: "reminders", passes: M }]);
+    expect(chain()).toEqual([["reminders", 500], ["automationEvents", 0], ["auditEvents", 0], ["users", 0]]);
+    expect(await lastCounts(w.t)).toEqual({ ...ZERO, reminders: 500 });
+  });
+
+  it("a full batch on the pass before the last runs once more, and no backlog is logged", async () => {
+    const w = await world();
+    await bulk(w.t, 501, (db) => row.reminder(db, w, old));
+    await handRun(w.t, M - 1);
     expect(await count(w.t, "reminders")).toBe(0);
+    expect(backlog()).toEqual([]);
+    expect(chain().slice(0, 3)).toEqual([["reminders", 500], ["reminders", 1], ["automationEvents", 0]]);
+  });
+
+  it("a step scheduled before passes existed (no pass) validates and counts as pass 1", async () => {
+    const w = await world();
+    await bulk(w.t, 501, (db) => row.reminder(db, w, old));
+    await handRun(w.t);
+    expect(await count(w.t, "reminders")).toBe(0);
+    expect(backlog()).toEqual([]);
+    expect(await lastCounts(w.t)).toEqual({ ...ZERO, reminders: 501 });
   });
 });
 
