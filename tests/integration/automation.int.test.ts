@@ -129,6 +129,11 @@ describe("the stack", () => {
     expect(workflowIds()).toEqual(["lendloopErrorWf1", "lendloopNotify01", "lendloopOverdue1"]);
     expect(credentialCount()).toBe(3);
   });
+  // 8.4.2: with no owner, n8n's setup screen makes its first visitor the instance admin.
+  it("n8n has an owner account: the setup screen is closed", async () => {
+    const settings = (await (await fetch("http://127.0.0.1:5678/rest/settings")).json()) as { data: { userManagement: { showSetupOnFirstLoad: unknown } } };
+    expect(settings.data.userManagement.showSetupOnFirstLoad).toBe(false);
+  });
 });
 
 describe("Convex → n8n webhook (C2N)", () => {
@@ -298,7 +303,8 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
 });
 
 describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () => {
-  it("one email and one sent row per overdue loan however often it runs; a quiet run fails nothing", async () => {
+  // Poll bounds: runOverdue 240 s + waitForMail 120 s + runOverdue 240 s + mailStays 10 s = 610 s, plus the CLI seeding.
+  it("one email and one sent row per overdue loan however often it runs; a quiet run fails nothing", { timeout: 660_000 }, async () => {
     const listed = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-today` });
     const forDate = (JSON.parse(listed.text) as { forDate: string }).forDate; // Convex's today, not this machine's
     const s = seedOverdueLoan(`task8-${runId}`, forDate);
@@ -393,7 +399,8 @@ describe("failures degrade safely", () => {
   // re-claims a row without touching lastError. So "timeout" on a young pending row can only come from post()'s 60 s
   // bound (an AbortController plus a Promise.race timer). It proves that bound returns "timeout" on the real runtime,
   // not specifically that the fetch was aborted.
-  it("n8n hung (paused) then resumed: the 60 s bound settles the attempt as timeout, and exactly one email arrives", { timeout: 660_000 }, async () => {
+  // Poll bounds: 150 s + healthy 120 s + n8nReady 90 s + waitForMail 240 s + delivered 60 s + mailStays 15 s = 675 s, plus the restore.
+  it("n8n hung (paused) then resumed: the 60 s bound settles the attempt as timeout, and exactly one email arrives", { timeout: 720_000 }, async () => {
     const toolName = mark("n8n Hung Drill");
     compose("pause", "n8n");
     let loanId = "";
@@ -420,7 +427,8 @@ describe("failures degrade safely", () => {
     await mailStays(lender.email, toolName, 1, 15_000);
   });
 
-  it("Convex down: a failed run can't be reported, so the operator gets the four-field email instead", async () => {
+  // Poll bounds: runOverdue 240 s + the operator email 120 s + restoring Convex (/version) 120 s = 480 s.
+  it("Convex down: a failed run can't be reported, so the operator gets the four-field email instead", { timeout: 540_000 }, async () => {
     const m = mark("Ops Fallback");
     const to = `ops-check-${runId}@lendloop.test`;
     compose("stop", "convex-backend");

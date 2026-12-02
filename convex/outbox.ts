@@ -52,6 +52,12 @@ export const payload = systemQuery({
     if (recipient === null) return skip("recipient_missing");
     if (recipient.anonymizedAt !== undefined) return skip("recipient_anonymized");
     if (!recipient.email) return skip("no_email");
+    // An escalation waits in the outbox (backoff, sweep) after the daily job enqueued it, so it is re-checked here: the
+    // loan may have closed, or the lender been suspended, since (Decision 4; ASVS 2.3.1). Other kinds still go (R24).
+    if (row.kind === "overdue_escalation") {
+      if (loan.status !== "approved") return skip("loan_not_overdue");
+      if (recipient.suspendedAt !== undefined) return skip("recipient_suspended");
+    }
     const counterparty = await db.get(row.recipientId === loan.lenderId ? loan.borrowerId : loan.lenderId);
     // Exactly these fields reach n8n (ASVS 14.2.6): the recipient's own email is the only email, and no internal id is
     // among them. The envelope eventId (the eventKey) embeds the loan id and, but for an escalation, the recipient's user id.

@@ -3,7 +3,8 @@
 #   1. Convex env: the webhook base URL and the four LENDLOOP_* values, each piped on stdin (never in argv).
 #   2. n8n credentials: both HMAC keys and the Mailpit SMTP, from a private temp file removed on exit.
 #   3. The three workflows: imported (the same ID overwrites) and published, the error reporter first.
-# Needs .env with the LENDLOOP_* values (scripts/gen-automation-keys.sh), .env.local for npx convex, and the stack up.
+# Needs .env with the LENDLOOP_* values (scripts/gen-automation-keys.sh), .env.local for npx convex, the stack up, and
+# an n8n owner account (refuses without one, before changing anything).
 # Never prints a key.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -19,6 +20,14 @@ hex64='^[0-9a-f]{64}$'
 # The workflows pin these IDs (n8n can't read env), so any other value would fail every signature check.
 [ "$c2n_id" = c2n-1 ] && [ "$n2c_id" = n2c-1 ] || { echo "LENDLOOP_C2N_KEY_ID must be c2n-1 and LENDLOOP_N2C_KEY_ID n2c-1" >&2; exit 1; }
 docker compose ps --status running --services | grep -qx n8n || { echo "n8n is not running: docker compose up -d --wait" >&2; exit 1; }
+# Before anything is set or imported: an n8n with no owner account makes its first visitor the instance admin, who
+# could sign as lendloop-n2c and mail through lendloop-smtp (ASVS 8.4.2). Fails closed: anything but an explicit
+# `false` (including n8n not answering) stops here. The owner creates the account; this script never does.
+settings=$(curl -sf -m 10 http://127.0.0.1:5678/rest/settings || true) # read whole: `| grep -q` can SIGPIPE curl
+[[ $settings == *'"showSetupOnFirstLoad":false'* ]] || {
+  echo "n8n has no owner account yet (or did not answer): open http://127.0.0.1:5678, create the owner with a password from your password manager, then run this again" >&2
+  exit 1
+}
 
 # 1. Convex env. printf is a shell builtin, so the value never reaches a process's argv (convex prints only the name).
 set_convex() { printf '%s' "$2" | npx convex env set "$1"; }

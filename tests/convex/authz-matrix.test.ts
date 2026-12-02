@@ -103,6 +103,12 @@ describe("matrix completeness", () => {
     expect(jobs.map((j) => j.job)).toContain("outbox-sweep"); // not vacuous
     for (const { job, fn } of jobs) expect(SYSTEM_FUNCTIONS.find((s) => s.fn === fn)?.trigger, `${job} → ${fn}`).toContain(job);
   });
+  it("the cron schedules are the plan's: the outbox sweep every minute, the loan jobs daily at 00:15 UTC", () => {
+    expect(Object.fromEntries(Object.entries(crons.crons).map(([job, c]) => [job, c.schedule]))).toEqual({
+      "outbox-sweep": { type: "interval", minutes: 1 },
+      "loan-jobs": { type: "daily", hourUTC: 0, minuteUTC: 15 },
+    });
+  });
   it("the HTTP routes are exactly HTTP_ROUTES, and every route handler is built by n8nRoute", () => {
     expect(routesOf(http)).toEqual(HTTP_ROUTES.map((r) => `${r.method} ${r.path}`).sort());
     expect(untaggedRoutes(http)).toEqual([]);

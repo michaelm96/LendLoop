@@ -343,20 +343,27 @@ describe("node settings", () => {
 
 describe("retries and error handling", () => {
   const cfg = (n: Node) => [n.retryOnFail ?? false, n.maxTries, n.waitBetweenTries, n.onError ?? "stopWorkflow"];
-  it("notify: claim 3 x 5000, email 3 x 5000, sent and failed 5 x 5000 that always continue", () => {
+  it("notify: claim 3 x 5000, the email never retries, sent and failed 5 x 5000 that always continue", () => {
     const w = wf(NOTIFY);
     expect(cfg(node(w, "Claim"))).toEqual([true, 3, 5000, "continueErrorOutput"]);
-    expect(cfg(node(w, "Send Email"))).toEqual([true, 3, 5000, "continueErrorOutput"]);
+    expect(cfg(node(w, "Send Email"))).toEqual([false, undefined, undefined, "continueErrorOutput"]);
     expect(cfg(node(w, "Sent"))).toEqual([true, 5, 5000, "continueRegularOutput"]);
     expect(cfg(node(w, "Failed"))).toEqual([true, 5, 5000, "continueRegularOutput"]);
+  });
+  // R29: n8n 3.4.1 re-runs a node whose first item came out as an error, even under continueErrorOutput, so a retried
+  // Send Email whose SMTP reply was lost after DATA sends the email again. The outbox backoff is the retry.
+  it("no Send Email in any workflow retries", () => {
+    const sends = workflows.flatMap((w) => ofType(w, "emailSend").map((n) => [`${w.id}/${n.name}`, n.retryOnFail ?? false] as const));
+    expect(sends.map(([where]) => where).sort()).toEqual([`${ERRORS}/Email operator`, `${NOTIFY}/Send Email`, `${OVERDUE}/Send Email`]);
+    for (const [where, retries] of sends) expect(retries, where).toBe(false);
   });
   it("overdue: the list call retries 3 x 5000; per-loan claim and email never retry (a retry re-runs every item)", () => {
     const w = wf(OVERDUE);
     expect(cfg(node(w, "List overdue"))).toEqual([true, 3, 5000, "stopWorkflow"]);
     expect(cfg(node(w, "Claim"))).toEqual([false, undefined, undefined, "continueErrorOutput"]);
     expect(cfg(node(w, "Send Email"))).toEqual([false, undefined, undefined, "continueErrorOutput"]);
-    expect(cfg(node(w, "Sent"))).toEqual([true, 5, 5000, "continueRegularOutput"]);
-    expect(cfg(node(w, "Failed"))).toEqual([true, 5, 5000, "continueRegularOutput"]);
+    expect(cfg(node(w, "Sent"))).toEqual([true, 5, 5000, "continueErrorOutput"]);
+    expect(cfg(node(w, "Failed"))).toEqual([true, 5, 5000, "continueErrorOutput"]);
   });
   it("errors: the report retries 3 x 5000 and falls back to the operator email", () => {
     const w = wf(ERRORS);
@@ -371,15 +378,28 @@ describe("retries and error handling", () => {
     expect(outputs(w, "Send Email")[0].map((e) => e.node)).toEqual(["Sign sent"]);
     expect(outputs(w, "Send Email")[1].map((e) => e.node)).toEqual(["Sign failed"]);
   });
-  it("overdue: every node with an error output has both outputs connected (no per-loan failure is dropped)", () => {
+  it("overdue: every node with an error output has it connected (no per-loan failure is dropped); only the write-backs end on success", () => {
     const w = wf(OVERDUE);
     const withErrorOutput = w.nodes.filter((n) => n.onError === "continueErrorOutput");
-    expect(withErrorOutput.map((n) => n.name).sort()).toEqual(["Claim", "Compose", "Send Email"]);
+    expect(withErrorOutput.map((n) => n.name).sort()).toEqual(["Claim", "Compose", "Failed", "Send Email", "Sent"]);
     for (const n of withErrorOutput) {
       const outs = outputs(w, n.name);
       expect(outs.length, `${n.name} outputs`).toBe(2);
-      for (const o of outs) expect(o.length, `${n.name} output connected`).toBeGreaterThan(0);
+      expect(outs[1].length, `${n.name} error output connected`).toBeGreaterThan(0);
+      expect(outs[0].length > 0, `${n.name} success output connected`).toBe(!["Sent", "Failed"].includes(n.name));
     }
+  });
+  // R30: a failed write-back leaves the reminder `sending` with no other trace, so it fails the run into the error
+  // workflow. n8n's v1 order runs a node's children depth first, whatever their canvas position, so this Stop runs
+  // right after the node that failed. The sent branch sits above the failed branch: a Stop can then only cut the
+  // write-backs of reminders that were never sent (retried once the 600 s claim lapses), never of ones that went out.
+  it("overdue: a failed sent or failed write-back fails the run into the error workflow", () => {
+    const w = wf(OVERDUE);
+    const stop = node(w, "Report write-back failure");
+    expect([stop.type, stop.typeVersion, stop.parameters]).toEqual(["n8n-nodes-base.stopAndError", 1, { errorType: "errorMessage", errorMessage: "reminder write-back call failed" }]);
+    for (const name of ["Sent", "Failed"]) expect(outputs(w, name), name).toEqual([[], [{ node: stop.name, type: "main", index: 0 }]]);
+    expect(inbound(w, stop.name).map((e) => `${e.from}#${e.output}`).sort()).toEqual(["Failed#1", "Sent#1"]);
+    expect(node(w, "Sign sent").position[1]).toBeLessThan(node(w, "Sign failed").position[1]);
   });
   it("overdue: a failed reminder claim fails the run into the error workflow, after every other loan", () => {
     const w = wf(OVERDUE);
@@ -646,6 +666,8 @@ describe("Verify (notify)", () => {
       ["display name zero width", c2nBody({ recipientDisplayName: "a\u200Bb" })],
       ["display name lone surrogate", c2nBody({ recipientDisplayName: "a\uD800" })],
       ["display name number", c2nBody({ recipientDisplayName: 7 })],
+      ["recipientDisplayName empty", c2nBody({ recipientDisplayName: "" })],
+      ["counterpartyDisplayName empty", c2nBody({ counterpartyDisplayName: "" })],
       ["email two addresses", c2nBody({ recipientEmail: "a@x.test,b@y.test" })],
       ["email comma, one @", c2nBody({ recipientEmail: "eve,a@x.test" })],
       ["email semicolon", c2nBody({ recipientEmail: "a@x.test;b" })],
@@ -681,7 +703,7 @@ describe("Verify (notify)", () => {
     const headers = { "x-lendloop-signature": `v1=${computed}` };
     const hook: Item = { json: { headers }, binary: { data: { data: "filesystem-v2", id: "filesystem-v2:abc", mimeType: "application/json" } } };
     const [out] = await runNode(wf(NOTIFY), "Verify", { input: [{ json: { headers, computed } }], nodes: { Webhook: [hook] } });
-    expect(out.json.valid).toBe(false);
+    expect(out.json).toEqual({ valid: false, reason: "no_body" });
   });
   it("never throws: a missing Webhook binary is a refusal", async () => {
     const headers = { "x-lendloop-signature": "v1=" + "a".repeat(64) };
@@ -873,6 +895,11 @@ describe("Compose (overdue reminder)", () => {
     const m = await compose({ toolName: "L\r\nBcc: e@x.test", borrowerDisplayName: "B\nC" });
     expect(m.subject).not.toMatch(/[\r\n]/);
     expect(m.text.split("\n").some((l) => l.startsWith("Bcc:"))).toBe(false);
+  });
+  it("the recipient is at most 254 characters: 254 is sent, 255 throws", async () => {
+    const at254 = `${"a".repeat(244)}@x.test.zz`;
+    expect((await compose({ borrowerEmail: at254 })).to).toBe(at254);
+    await expect(compose({ borrowerEmail: `a${at254}` })).rejects.toThrow("recipient is not one address");
   });
   for (const bad of ["a@x.test,b@y.test", "eve,a@x.test", "Eve <e@x.test>", "a b@x.test", "a@x.test\r\nBcc: e@y.test", "nobody", 7]) {
     it(`throws on a recipient that is not one address: ${JSON.stringify(bad)}`, async () => {

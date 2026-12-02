@@ -80,6 +80,7 @@ export default defineSchema({
     attempts: v.number(),
     nextAttemptAt: v.number(),
     lastError: v.optional(v.string()),
+    claimedAttempt: v.optional(v.number()), // the last attempt n8n's claim was granted on: one claim per attempt
   })
     .index("by_eventKey", ["eventKey"])
     .index("by_status_next", ["status", "nextAttemptAt"]),

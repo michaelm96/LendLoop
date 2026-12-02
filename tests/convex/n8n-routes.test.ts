@@ -392,6 +392,19 @@ describe.each(SPECS)("POST $path", (spec) => {
   });
 });
 
+// With both directions' keys and IDs set, so a route reading the wrong one fails on direction, not on config_missing.
+it("key direction: only the N2C key with the N2C key ID passes; a C2N-signed body → 401 bad_signature, the C2N key ID → 401 unknown_key", async () => {
+  vi.stubEnv("LENDLOOP_C2N_KEY", OTHER_KEY);
+  vi.stubEnv("LENDLOOP_C2N_KEY_ID", "c2n-1");
+  const w = await world();
+  at(T1);
+  const go = (keyId: string, key: string) => send(w.t, OVERDUE, bodyOf(`overdue-${keyId}`, {}, { keyId }), { key });
+  expect((await go(KEY_ID, KEY)).status).toBe(200);
+  await expectGeneric(await go(KEY_ID, OTHER_KEY), 401);
+  await expectGeneric(await go("c2n-1", KEY), 401);
+  expect(rejects().map((r) => r.reason)).toEqual(["bad_signature", "unknown_key"]);
+});
+
 // ---- POST /n8n/notifications -----------------------------------------------------------------------------------
 describe("notificationStep", () => {
   const notify = (t: T, eventKey: string, step: string, attempt: number) => call(t, NOTIFY, eventKey, { step, attempt });
@@ -423,6 +436,55 @@ describe("notificationStep", () => {
     at(T1);
     expect(await notify(w.t, eventKey, "claim", attempt)).toEqual({ status: 200, body: { send: false } });
     expect(await get(w.t, id)).toEqual(before);
+  });
+
+  // R26: n8n's failed puts the row back to `pending` on the same attempt, so the gate also remembers which attempt was
+  // claimed: a second claim of that attempt would send a second email in it.
+  describe("one claim per attempt (claimedAttempt)", () => {
+    it("claim(1) → failed(1) → claim(1) is refused and changes nothing; once the sweep moves the row to attempt 2, claim(2) is granted", async () => {
+      const { w, id, eventKey } = await notifyFixture({ attempts: 1 });
+      at(T1);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "failed", 1)).toEqual({ status: 200, body: {} });
+      const failed = (await get(w.t, id))!;
+      expect(failed).toMatchObject({ status: "pending", attempts: 1, lastError: "send_failed", claimedAttempt: 1 });
+      at(T1 + 2_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(failed);
+      // The backoff passes and the sweep claims attempt 2 for Convex (its deliver stays queued: timers are frozen).
+      at(Math.ceil(failed.nextAttemptAt));
+      await w.t.mutation(internal.outbox.sweep, {});
+      expect(await get(w.t, id)).toMatchObject({ status: "pending", attempts: 2, claimedAttempt: 1 });
+      at(Math.ceil(failed.nextAttemptAt) + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 2)).toEqual({ status: 200, body: { send: true } });
+      expect(await get(w.t, id)).toMatchObject({ status: "sending", attempts: 2, claimedAttempt: 2 });
+      const reasons = (await auditRows(w.t)).filter((r) => r.action === "n8n.notification_claim").map((r) => r.reason);
+      expect(reasons).toEqual(["attempt=1 granted=true", "attempt=1 granted=false", "attempt=2 granted=true"]);
+    });
+
+    it("a first, late claim of attempt 1 after Convex's own timeout settled attempt 1 is still granted", async () => {
+      const { w, id, eventKey } = await notifyFixture({ attempts: 1 });
+      at(T1);
+      await w.t.mutation(internal.outbox.settle, { id, attempt: 1, outcome: "failed", error: "timeout" });
+      expect(await get(w.t, id)).toMatchObject({ status: "pending", attempts: 1, lastError: "timeout" });
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      expect(await get(w.t, id)).toMatchObject({ status: "sending", attempts: 1, claimedAttempt: 1, nextAttemptAt: T1 + 1_000 + SEND_LEASE_MS });
+    });
+
+    it.each([
+      ["no claimedAttempt (written before the field existed)", {}],
+      ["claimedAttempt from an earlier attempt", { claimedAttempt: 1 }],
+    ])("a pending row on attempt 2 with %s: claim(2) is granted once, then refused", async (_l, extra) => {
+      const { w, id, eventKey } = await notifyFixture({ attempts: 2, ...extra });
+      at(T1);
+      expect(await notify(w.t, eventKey, "claim", 2)).toEqual({ status: 200, body: { send: true } });
+      const claimed = (await get(w.t, id))!;
+      expect(claimed).toMatchObject({ status: "sending", attempts: 2, claimedAttempt: 2 });
+      expect(await notify(w.t, eventKey, "claim", 2)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(claimed);
+    });
   });
 
   it.each(["sending", "delivered", "dead", "skipped"] as const)("a claim on a %s row is refused and changes nothing", async (status) => {
@@ -753,6 +815,44 @@ describe("overdue", () => {
       return ctx.db.insert("loans", { toolId: w.toolId, lenderId: w.users.owner, borrowerId: w.users.other, startDate: day(-3), endDate: day(-1), status: "approved", version: 1 });
     });
     expect((await list(w)).loans.map((l) => l.loanId)).toEqual([later]);
+  });
+
+  // R28: a full list repeats the same oldest 200 every day, so newer overdue loans get no reminder until older ones
+  // leave the window. The list is unchanged; the cap is flagged once per forDate.
+  describe("a capped list is never silent", () => {
+    const capEvents = async (t: T) => (await all(t, "automationEvents")).filter((e) => e.kind === "overdue_capped");
+    const seed = (w: World, n: number) =>
+      w.t.run(async (ctx) => {
+        for (let i = 0; i < n; i++)
+          await ctx.db.insert("loans", { toolId: w.toolId, lenderId: w.users.owner, borrowerId: w.users.other, startDate: day(-4), endDate: day(-2), status: "approved", version: 1 });
+      });
+
+    it("200 listed → one overdue_capped event for the day; a second list the same day writes no second one", async () => {
+      const w = await world();
+      await seed(w, 201);
+      expect((await list(w)).loans).toHaveLength(200);
+      expect(await capEvents(w.t)).toEqual([
+        { _id: expect.any(String), _creationTime: expect.any(Number), kind: "overdue_capped", source: "convex", detail: `count=200 forDate=${TODAY}`, at: T1 },
+      ]);
+      expect((await list(w, T1 + 1_000)).loans).toHaveLength(200);
+      expect(await capEvents(w.t)).toHaveLength(1);
+    });
+
+    it("the next day's capped list writes that day's event", async () => {
+      const w = await world();
+      await seed(w, 200);
+      await list(w);
+      const next = await list(w, T1 + 86_400_000);
+      expect([next.forDate, next.loans.length]).toEqual([day(1), 200]);
+      expect((await capEvents(w.t)).map((e) => e.detail)).toEqual([`count=200 forDate=${TODAY}`, `count=200 forDate=${day(1)}`]);
+    });
+
+    it("199 listed → no event", async () => {
+      const w = await world();
+      await seed(w, 199);
+      expect((await list(w)).loans).toHaveLength(199);
+      expect(await capEvents(w.t)).toEqual([]);
+    });
   });
 
   it("audits the list as n8n.list_overdue with the count; logs no email", async () => {

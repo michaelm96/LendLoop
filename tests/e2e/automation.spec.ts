@@ -1,5 +1,6 @@
 // Browser E2E of the notification flow (Task 8, owner decision 2026-12-02): a UI action, its outbox row, n8n, and the
-// email in Mailpit, on the real stack. Delivery waits for the 1-minute outbox sweep, so each test allows 5 minutes and
+// email in Mailpit, on the real stack. Delivery waits for the 1-minute outbox sweep, so each test allows at least 5 minutes
+// (more where its own poll bounds add up to more) and
 // polls the Mailpit API with a bound (never a fixed sleep). Only notify-lender and notify-borrower act here, so nothing
 // mixes with flows.spec.ts; every email count is scoped to this test's recipient and its own tool name (R17).
 import { test as base, expect, type Page } from "@playwright/test";
@@ -86,6 +87,7 @@ const delivered = (loanId: string, kind: string) =>
   });
 
 test("request then approve: one email each, to the right person, naming the tool and the other party only", async ({ as }) => {
+  test.setTimeout(420_000); // poll bounds: 2 x (120 s email + 60 s delivered) + 2 x 10 s holds = 380 s, plus the UI
   const [lender, borrower] = [runUser(LENDER), runUser(BORROWER)];
   const lenderPage = await as(LENDER);
   const tool = await lenderTool(lenderPage, "Notify Happy Saw");
@@ -101,7 +103,9 @@ test("request then approve: one email each, to the right person, naming the tool
   const approved = await oneEmail(borrower.email, `Your request for ${tool.name} was approved`);
   expect(approved.Text).toContain(`${lender.firstName} approved your request to borrow ${tool.name}`);
   await delivered(loan.id, "request_approved");
-  expect(await mailTo(lender.email, tool.name)).toHaveLength(1); // nothing more to the lender
+  // Held, not counted once: a duplicate send would land after the row is delivered.
+  await mailStays(borrower.email, tool.name, 1, 10_000);
+  await mailStays(lender.email, tool.name, 1, 10_000); // nothing more to the lender
 });
 
 test("double-clicking Request makes one loan and one email", async ({ as }) => {
@@ -146,7 +150,7 @@ test("the lender declines: the borrower gets exactly one decline and no approval
 });
 
 test("n8n stopped when the request is made: the request succeeds at once, and exactly one email arrives after n8n is back", async ({ as }) => {
-  test.setTimeout(420_000); // up to 150 s for the failed attempt, then up to 240 s for the retry
+  test.setTimeout(600_000); // poll bounds: 150 s failed attempt + 90 s n8nReady + 240 s email + 60 s delivered + 10 s hold = 550 s, plus the restore
   const lender = runUser(LENDER);
   const tool = await lenderTool(await as(LENDER), "Notify Outage Grinder");
   const borrowerPage = await as(BORROWER);

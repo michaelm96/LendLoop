@@ -85,6 +85,15 @@ describe("verifySignature", () => {
       expect(await verifySignature(v.key, body, h)).toBe(false);
     });
   }
+  // ASVS 11.2.4. A hex === gives the same answers, so only the source shows it (as the n8n Verify pin does).
+  it("compares in constant time: crypto.subtle.verify, never a hex string compare", () => {
+    const [src] = Object.values(import.meta.glob("../../convex/lib/signing.ts", { query: "?raw", import: "default", eager: true })) as string[];
+    const start = src.indexOf("export async function verifySignature(");
+    expect(start).toBeGreaterThan(-1);
+    const fn = src.slice(start, src.indexOf("\n}\n", start) + 2);
+    expect(fn).toContain('crypto.subtle.verify("HMAC"');
+    expect(fn).not.toMatch(/hmacHex|slice\(3\)\s*[!=]==/);
+  });
 });
 
 describe("newNonce / buildBody", () => {

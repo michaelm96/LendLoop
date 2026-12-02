@@ -25,6 +25,8 @@ export type LastError =
   | "recipient_anonymized"
   | "no_email"
   | "lender_inactive"
+  | "loan_not_overdue" // an escalation whose loan left `approved` before delivery
+  | "recipient_suspended" // an escalation whose lender was suspended before delivery
   | `http_${number}`;
 
 // Backoff after failed attempt 1-5, with ±10 % jitter (rand in [0, 1)) so rows that failed together don't retry together.

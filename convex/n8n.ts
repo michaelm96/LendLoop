@@ -13,13 +13,16 @@ import { cleanText } from "./lib/validation";
 
 const vStep = v.union(v.literal("claim"), v.literal("sent"), v.literal("failed"));
 const OVERDUE_DAYS = 7; // overdue = approved with endDate in [today−7, today−1]
-const OVERDUE_MAX = 200; // per list; the rest come up on a later run (spec §6.6)
+// Per list (spec §6.6). A full list repeats the same oldest 200 every day, so newer overdue loans get no reminder until
+// older ones leave the window: a full list writes an overdue_capped event, once per forDate (ASVS 16.5.2).
+const OVERDUE_MAX = 200;
 // A reminder claim holds for the same 600 s as an outbox send lease; after that it may be re-claimed (Decision 2).
 const REMINDER_LEASE_MS = SEND_LEASE_MS;
 
 // POST /n8n/notifications. The envelope eventId is the outbox eventKey. n8n claims right before sending and confirms
 // after, so each attempt sends at most one email: only the pending row on that attempt (set by the sweep) can be
-// claimed; sent counts whatever the attempt; failed applies only to n8n's own claim on that attempt.
+// claimed, and only once (n8n's failed puts the row back to pending on the same attempt, so claimedAttempt remembers
+// it); sent counts whatever the attempt; failed applies only to n8n's own claim on that attempt.
 export const notificationStep = serviceMutation({
   action: ({ step }) => `n8n.notification_${step}`,
   args: { step: vStep, attempt: v.number() },
@@ -28,16 +31,16 @@ export const notificationStep = serviceMutation({
     if (row === null) throw new AppError("NOT_FOUND", "outbox_row_missing");
     const apply =
       step === "claim"
-        ? row.status === "pending" && row.attempts === attempt
+        ? row.status === "pending" && row.attempts === attempt && row.claimedAttempt !== attempt
         : step === "sent"
           ? row.status === "pending" || row.status === "sending"
           : row.status === "sending" && row.attempts === attempt;
     const reason = `attempt=${attempt} ${step === "claim" ? "granted" : "applied"}=${apply}`;
     return { row, apply, audit: { targetType: "outbox", targetId: row._id, reason } };
   },
-  run: async ({ db, now, requestId }, { step }, { row, apply }) => {
+  run: async ({ db, now, requestId }, { step, attempt }, { row, apply }) => {
     if (step === "claim") {
-      if (apply) await db.patch(row._id, { status: "sending", nextAttemptAt: now + SEND_LEASE_MS });
+      if (apply) await db.patch(row._id, { status: "sending", nextAttemptAt: now + SEND_LEASE_MS, claimedAttempt: attempt });
       return { send: apply };
     }
     if (apply && step === "sent") await markDelivered(db, row, now);
@@ -67,9 +70,16 @@ export const overdue = serviceMutation({
       loans.push({ loanId: loan._id, borrowerEmail: borrower.email, borrowerDisplayName: borrower.displayName || "Neighbor", toolName: tool.name, endDate: loan.endDate });
       if (loans.length === OVERDUE_MAX) break;
     }
-    return { loans, audit: { targetType: "loans", reason: `count=${loans.length}` } };
+    // Every overdue_capped event at or after today's UTC midnight is today's: `at` and forDate come from the same now.
+    const capped =
+      loans.length === OVERDUE_MAX &&
+      (await db.query("automationEvents").withIndex("by_at", (q) => q.gte("at", Date.parse(today))).filter((q) => q.eq(q.field("kind"), "overdue_capped")).first()) === null;
+    return { loans, capped, audit: { targetType: "loans", reason: `count=${loans.length}` } };
   },
-  run: async ({ today }, _args, { loans }) => ({ forDate: today, loans }),
+  run: async ({ db, now, today }, _args, { loans, capped }) => {
+    if (capped) await db.insert("automationEvents", { kind: "overdue_capped", source: "convex", detail: `count=${OVERDUE_MAX} forDate=${today}`, at: now });
+    return { forDate: today, loans };
+  },
 });
 
 // POST /n8n/reminders. Claim before sending, then sent or failed, all on the (loanId, forDate) row. forDate may be

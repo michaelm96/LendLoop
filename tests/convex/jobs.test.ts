@@ -136,9 +136,25 @@ describe("escalation", () => {
         await ctx.db.insert("loans", { toolId: w.toolId, lenderId: w.users.owner, borrowerId: w.users.other, startDate: "2026-10-01", endDate: "2026-10-05", status: "approved", version: 1 });
     });
     await run(w.t);
-    const late = await addLoan(w, "approved", "2026-11-01", "2026-11-05");
+    // Older than the backlog, so the newest-first scan reaches it only after all 200 already-escalated loans.
+    const late = await addLoan(w, "approved", "2026-09-01", "2026-09-05");
     await run(w.t);
     expect((await outbox(w.t)).some((r) => r.loanId === late)).toBe(true);
+    expect((await runRows(w.t)).map((r) => r.reason)).toEqual(["escalated=200 skipped=0 expired=0", "escalated=1 skipped=0 expired=0"]);
+  });
+
+  it("skipped rows count toward the cap: 201 loans of a suspended lender → 200 skipped, the last one next run", async () => {
+    const w = await world();
+    await w.t.run(async (ctx) => {
+      await ctx.db.patch(w.users.owner, { suspendedAt: 5 });
+      for (let i = 0; i < 201; i++)
+        await ctx.db.insert("loans", { toolId: w.toolId, lenderId: w.users.owner, borrowerId: w.users.other, startDate: "2026-11-01", endDate: "2026-11-05", status: "approved", version: 1 });
+    });
+    await run(w.t);
+    expect((await outbox(w.t)).filter((r) => r.status === "skipped")).toHaveLength(200);
+    expect((await runRows(w.t))[0].reason).toBe("escalated=0 skipped=200 expired=0");
+    await run(w.t);
+    expect((await outbox(w.t)).filter((r) => r.status === "skipped")).toHaveLength(201);
   });
 
   // Already-escalated, still-approved old loans (their lenders never act): the backlog that only grows.
@@ -178,6 +194,34 @@ describe("escalation", () => {
     await expect(
       w.t.run((ctx) => enqueueNotification(ctx.db, { loanId: id, version: 1, kind: "overdue_escalation", recipientId: w.users.owner, now: NOW })),
     ).rejects.toThrow("overdue_escalation must use enqueueEscalation");
+  });
+});
+
+// Both decisions read `today`, the UTC date at the run: they flip exactly at UTC midnight. A fresh world per instant,
+// seeded at NOW, so each run's clock is exactly the instant set (convex-test creeps about 1 ms per commit).
+describe("UTC midnight", () => {
+  const LAST = Date.parse("2026-12-10T23:59:59.999Z");
+  it.each<[number, string[], string[]]>([
+    // [run at, the endDates escalated, the startDates declined]
+    [LAST, ["2026-12-02"], []],
+    [LAST + 1, ["2026-12-02", "2026-12-03"], ["2026-12-10"]],
+  ])("a run at %i: escalates endDates %j, declines startDates %j", async (ms, escalated, declined) => {
+    const w = await world();
+    const loans: Record<string, Id<"loans">> = {
+      "2026-12-02": await addLoan(w, "approved", "2026-11-28", "2026-12-02"), // today−8 at LAST
+      "2026-12-03": await addLoan(w, "approved", "2026-11-29", "2026-12-03"), // today−7 at LAST, today−8 at LAST + 1
+    };
+    const requests: Record<string, Id<"loans">> = {
+      "2026-12-10": await addLoan(w, "requested", "2026-12-10", "2026-12-12"), // today at LAST, today−1 at LAST + 1
+      "2026-12-11": await addLoan(w, "requested", "2026-12-11", "2026-12-12"), // today at LAST + 1
+    };
+    vi.setSystemTime(ms);
+    await run(w.t);
+    expect((await runRows(w.t)).map((r) => r.at)).toEqual([ms]);
+    const keys = (await outbox(w.t)).filter((r) => r.kind === "overdue_escalation").map((r) => r.eventKey).sort();
+    expect(keys).toEqual(escalated.map((d) => `${loans[d]}:escalation`).sort());
+    for (const [d, id] of Object.entries(requests))
+      expect((await w.t.run((ctx) => ctx.db.get(id)))!.status, d).toBe(declined.includes(d) ? "declined" : "requested");
   });
 });
 

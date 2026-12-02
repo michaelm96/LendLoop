@@ -224,21 +224,28 @@ describe("payload", () => {
     expect(await payload(t, id, 1)).toEqual({ state: "stale" });
   });
 
-  // Each row breaks everything from that reason onwards, so only the order decides which reason wins.
+  // Each row breaks everything from that reason onwards, so only the order decides which reason wins. The row is an
+  // escalation of an approved loan, so the two escalation-only reasons (R27) come last.
+  const LATER = ["returned", "suspended"];
   it.each([
-    ["loan_missing", ["loan", "tool", "recipient"]],
-    ["tool_missing", ["tool", "recipient"]],
-    ["recipient_missing", ["recipient"]],
-    ["recipient_anonymized", ["anonymized", "email"]],
-    ["no_email", ["email"]],
+    ["loan_missing", ["loan", "tool", "recipient", ...LATER]],
+    ["tool_missing", ["tool", "recipient", ...LATER]],
+    ["recipient_missing", ["recipient", ...LATER]],
+    ["recipient_anonymized", ["anonymized", "email", ...LATER]],
+    ["no_email", ["email", ...LATER]],
+    ["loan_not_overdue", LATER],
+    ["recipient_suspended", ["suspended"]],
   ])("skip reasons are checked in order: %s", async (reason, breaks) => {
     const { t, users, toolId, loanId, id } = await claimed();
     await t.run(async (ctx) => {
+      await ctx.db.patch(id, { kind: "overdue_escalation", eventKey: `${loanId}:escalation` });
+      await ctx.db.patch(loanId, { status: breaks.includes("returned") ? "returned" : "approved" });
+      if (breaks.includes("suspended")) await ctx.db.patch(users.owner, { suspendedAt: T0 });
+      if (breaks.includes("anonymized")) await ctx.db.patch(users.owner, { anonymizedAt: T0 });
+      if (breaks.includes("email")) await ctx.db.patch(users.owner, { email: undefined });
       if (breaks.includes("loan")) await ctx.db.delete(loanId);
       if (breaks.includes("tool")) await ctx.db.delete(toolId);
       if (breaks.includes("recipient")) await ctx.db.delete(users.owner);
-      if (breaks.includes("anonymized")) await ctx.db.patch(users.owner, { anonymizedAt: T0 });
-      if (breaks.includes("email")) await ctx.db.patch(users.owner, { email: undefined });
     });
     expect(await payload(t, id, 1)).toEqual({ state: "skip", reason });
   });
@@ -293,6 +300,56 @@ describe("skips", () => {
     await settle(t, { id, attempt: 2, outcome: "skipped", error: "no_email" });
     expect(await rowOf(t, id)).toMatchObject({ status: "sending", attempts: 2 });
     expect(await events(t)).toEqual([]);
+  });
+});
+
+// R27: an escalation is enqueued once and may wait in backoff; by delivery the loan may have closed or the lender been
+// suspended (Decision 4). Only escalations are re-checked: other kinds still reach a suspended recipient (R24).
+describe("an escalation is re-checked at delivery", () => {
+  // The setup's lender row, turned into the escalation of an approved loan.
+  async function escalation() {
+    const s = await setup();
+    await s.t.run(async (ctx) => {
+      await ctx.db.patch(s.loanId, { status: "approved" });
+      await ctx.db.patch(s.id, { kind: "overdue_escalation", eventKey: `${s.loanId}:escalation` });
+    });
+    return s;
+  }
+
+  it("control: the loan still approved and the lender active → emailed to the lender", async () => {
+    const { t, id } = await escalation();
+    const calls = stubFetch(status(200));
+    await sweepAndDeliver(t);
+    expect(calls.map((c) => [c.json.kind, c.json.recipientEmail, c.json.status])).toEqual([["overdue_escalation", IDENTITIES.owner.email, "approved"]]);
+    expect((await rowOf(t, id)).status).toBe("delivered");
+  });
+
+  it.each([
+    ["the loan was returned since", "loan_not_overdue", { status: "returned" }, null],
+    ["the loan was closed as not returned since", "loan_not_overdue", { status: "notReturned" }, null],
+    ["the lender was suspended after enqueue", "recipient_suspended", null, { suspendedAt: T0 }],
+  ] as const)("%s → skipped (%s) without fetching", async (_l, reason, loanPatch, lenderPatch) => {
+    const { t, users, id, loanId } = await escalation();
+    await t.run(async (ctx) => {
+      if (loanPatch) await ctx.db.patch(loanId, loanPatch);
+      if (lenderPatch) await ctx.db.patch(users.owner, lenderPatch);
+    });
+    const calls = stubFetch(status(200));
+    await sweepAndDeliver(t);
+    expect(calls).toEqual([]);
+    const [ev] = await events(t);
+    expect(await events(t)).toHaveLength(1);
+    expect(ev).toMatchObject({ loanId, kind: "notification_skipped", source: "convex", detail: reason });
+    expect(await rowOf(t, id)).toMatchObject({ status: "skipped", attempts: 1, lastError: reason, nextAttemptAt: ev.at });
+  });
+
+  it("other kinds are unchanged: a suspended lender still gets the request_created email (R24)", async () => {
+    const { t, users, id } = await setup();
+    await t.run((ctx) => ctx.db.patch(users.owner, { suspendedAt: T0 }));
+    const calls = stubFetch(status(200));
+    await sweepAndDeliver(t);
+    expect(calls.map((c) => [c.json.kind, c.json.recipientEmail])).toEqual([["request_created", IDENTITIES.owner.email]]);
+    expect((await rowOf(t, id)).status).toBe("delivered");
   });
 });
 
@@ -365,7 +422,7 @@ describe("failure categories", () => {
     await sweep(t);
     vi.runOnlyPendingTimers(); // starts the deliver
     while (calls.length === 0) await realTick();
-    vi.advanceTimersByTime(FETCH_TIMEOUT_MS - 1);
+    vi.advanceTimersByTime(59_999);
     for (let i = 0; i < 20; i++) await realTick();
     expect(await rowOf(t, id)).toMatchObject({ status: "pending", attempts: 1 });
     expect((await rowOf(t, id)).lastError).toBeUndefined();
@@ -374,7 +431,7 @@ describe("failure categories", () => {
     await t.finishInProgressScheduledFunctions();
     expect(calls[0].init.signal!.aborted).toBe(true);
     expect(await rowOf(t, id)).toMatchObject({ status: "pending", attempts: 1, lastError: "timeout" });
-    expect(failedAt()).toBeGreaterThanOrEqual(T0 + FETCH_TIMEOUT_MS);
+    expect(failedAt()).toBeGreaterThanOrEqual(T0 + 60_000);
   });
 
   it("a fetch that rejects when its signal aborts → timeout", async () => {
@@ -398,7 +455,7 @@ describe("failure categories", () => {
     expect(logs.raw.join("\n")).not.toContain("ENOTFOUND"); // a category, never the error text
   });
 
-  it.each([[302], [301], [307], [400], [401], [404], [409], [500], [503]])("a %i → http_<status>, never following a redirect", async (s) => {
+  it.each([[300], [302], [301], [307], [400], [401], [404], [409], [500], [503]])("a %i → http_<status>, never following a redirect", async (s) => {
     const { t, id } = await setup();
     const calls = stubFetch(() => new Response("secret body from n8n", { status: s, headers: s < 400 ? { location: "http://evil.example/" } : {} }));
     await sweepAndDeliver(t);
@@ -443,6 +500,13 @@ describe("config", () => {
 });
 
 describe("leases", () => {
+  // The plan's numbers: a Convex attempt holds its row 120 s, past the 60 s fetch bound, so a live attempt is never
+  // re-claimed while its fetch can still settle.
+  it("the fetch bound is 60 s and the Convex attempt lease 120 s, longer than the fetch", () => {
+    expect([FETCH_TIMEOUT_MS, LEASE_MS]).toEqual([60_000, 120_000]);
+    expect(LEASE_MS).toBeGreaterThan(FETCH_TIMEOUT_MS);
+  });
+
   it("two sweeps within 60 s → one claim, one fetch", async () => {
     const { t, id } = await setup();
     const calls = stubFetch(status(200));
@@ -463,7 +527,7 @@ describe("leases", () => {
     const lease = (await rowOf(t, id)).nextAttemptAt;
     // The claim's own clock: runAfter(0) schedules the deliver at exactly the sweep's `now`.
     const [job] = await scheduled(t);
-    expect(lease - job.scheduledTime).toBeCloseTo(LEASE_MS, 1);
+    expect(lease - job.scheduledTime).toBeCloseTo(120_000, 1);
     vi.setSystemTime(lease - 1);
     await sweep(t);
     expect(await rowOf(t, id)).toMatchObject({ attempts: 1, nextAttemptAt: lease });
