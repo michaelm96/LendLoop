@@ -249,7 +249,7 @@ It gets its own unit tests, including a tampered-signature case, an expired case
   - Per-run caps: outbox sweep 25 rows a minute, overdue list 200 loans, request expiry 200 a day; anything over is picked up on a later run (Layer 2 plan, 2026-12-02).
   - This covers the case where n8n is down, so its own error workflow never fires.
 - **n8n side.**
-  - HTTP and Email nodes retry 3–5 times, ≤ 5 s apart (n8n's cap), then stop the workflow.
+  - *(Amended 2026-12-03, rulings R29 and R23. Originally: "HTTP and Email nodes retry 3–5 times, ≤ 5 s apart (n8n's cap), then stop the workflow." Now: only the signed HTTP Request nodes retry, ≤ 5 s apart (n8n's cap): the Claim call in the notify workflow (3 tries), the List overdue call in the overdue workflow (3), the error workflow's Report call (3), and the `sent` and `failed` calls in both workflows (5). The per-loan Claim call in the overdue workflow never retries, because a node retry re-runs every item. Send Email nodes never retry, because a retried send can deliver twice after a lost SMTP reply. Convex's outbox backoff (1 m, 5 m, 30 m, 2 h, 6 h) is the retry for notifications. An overdue reminder whose send fails is recorded `reminder_failed` and is not retried that day.)*
   - Every workflow points at an Error workflow. That workflow signs a minimal error report (workflow name, execution ID, node name, error class, and **no payload or PII**) and POSTs it to Convex `/n8n/automation-errors`, with a fallback email to the operator mailbox in Mailpit if Convex can't be reached.
 - **Reminders.**
   - The schedule runs daily at a fixed UTC time, with workflow timezone `UTC`, `GENERIC_TIMEZONE=UTC`, and "Run the most recent missed execution" turned on.

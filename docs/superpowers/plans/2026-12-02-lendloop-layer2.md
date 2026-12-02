@@ -586,7 +586,7 @@ Still unverified, so each has a probe step and a named fallback:
     - **After the claim:**
       - **the call failed, or the reply isn't `send: true`** → Respond 409 `{"error":"not_claimable"}`, and nothing is sent
       - **`send: true`** → Code "Compose": a plain-text subject and body per kind, with CR and LF stripped from every interpolated value
-      - → Send Email: `lendloop-smtp`, `emailFormat: "text"`, `retryOnFail`, `maxTries: 3`, `waitBetweenTries: 5000`, `onError: "continueErrorOutput"`
+      - → Send Email: `lendloop-smtp`, `emailFormat: "text"`, `retryOnFail`, `maxTries: 3`, `waitBetweenTries: 5000`, `onError: "continueErrorOutput"` *(Amended 2026-12-03, ruling R29. Originally `retryOnFail`, `maxTries: 3`, `waitBetweenTries: 5000`. Now no Send Email retry: n8n 3.4.1 re-runs a node whose first item came out as an error, so a retried send can deliver twice after a lost SMTP reply. The outbox backoff is the retry.)*
     - **After Send Email:**
       - **success** → a signed `sent` call (`retryOnFail` **5** × 5000, `onError: "continueRegularOutput"`) → Respond 200 `{"sent":true}`
       - **error output** → a signed `failed` call (same retries) → Respond 502 `{"error":"send_failed"}`
@@ -817,9 +817,9 @@ Still unverified, so each has a probe step and a named fallback:
   - In the Layer 3 retention docs, state that erasure reaches n8n only through this max age.
 - **Mailpit** keeps every delivered message. It is dev-only, so document its retention (or set `MP_MAX_MESSAGES`) in the same docs section.
 - **The integration helpers must be reworked.** `tests/integration/helpers.ts` `runOverdue` and its execution lookups read *successful* `execution_entity` rows, so they break once success data is no longer saved. Find runs another way, for example by the CLI's exit status plus Convex state, and keep every integration assertion's meaning.
-- **Pin the binary-data mode.** The overdue workflow's verify step depends on `N8N_DEFAULT_BINARY_DATA_MODE` staying inline: it fails closed to 401, and the reminders go dead. Pin it in compose, and add a test.
+- **Pin the binary-data mode.** The overdue workflow's verify step depends on `N8N_DEFAULT_BINARY_DATA_MODE` staying inline: it fails closed to 401, and the reminders go dead. Pin it in compose, and add a test. *(Amended 2026-12-03, Task 11b ruling. Originally: "Pin the binary-data mode. The overdue workflow's verify step depends on `N8N_DEFAULT_BINARY_DATA_MODE` staying inline". n8n 3.x has no inline binary-data mode: `docker-compose.yml` pins the default, `N8N_DEFAULT_BINARY_DATA_MODE: filesystem`, and `tests/unit/compose-retention.test.ts` pins that line. What keeps the Webhook's raw body inline for Verify is that no workflow sets `binaryMode: "combined"`, so every workflow's settings are pinned instead, in `tests/unit/workflow-exports.test.ts`.)*
 - **Skipped-row fields.** `loan_missing` skips and dead-branch events keep a deleted loan's id. Retention by loan must delete or expire them with the loan's rows. Pin the skipped-row fields.
-- **SMTP timeouts.** Check nodemailer's socket and greeting timeouts against the 600 s n8n send lease, and pin or set them so a hung SMTP cannot outlive the lease.
+- **SMTP timeouts.** Check nodemailer's socket and greeting timeouts against the 600 s n8n send lease, and pin or set them so a hung SMTP cannot outlive the lease. *(Amended 2026-12-03, ruling R70. Originally: "Check nodemailer's socket and greeting timeouts against the 600 s n8n send lease, and pin or set them so a hung SMTP cannot outlive the lease." n8n 3.4.1's Send Email node passes no timeouts to nodemailer, and `executionTimeout` cannot cancel an in-flight send, so neither is set and the lease stays 600 s. The residual: a pathologically slow-but-accepting SMTP server, or a manual same-day re-run during a slow run, can produce a duplicate email. It is documented in Layer 3.)*
 
 - [ ] **Step 1: Write the failing tests:**
   - **Cutoffs:** for each table, a row exactly at the cutoff is kept and a row 1 ms older is deleted.
