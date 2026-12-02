@@ -325,3 +325,12 @@ export const OPERATOR_FUNCTIONS: OperatorFn[] = [
     rule: "Closes an approved loan whose startDate <= today as returned (sets returnedAt), or as notReturned once overdue (endDate < today); any other state CONFLICT, missing loan NOT_FOUND. The same rules as loans.markReturned and loans.markNotReturned, for a lender who can't act (suspended, or about to be anonymized). Goes through the loan transition (version bump) and notifies nobody. Audited as loans.operator_close with reason approved -> <outcome>. Returns loanId and the new status.",
   },
 ];
+
+// Layer 2 internal functions with no caller: crons, the outbox and n8n's service mutations. authz-matrix.test.ts pins
+// that OPERATOR_FUNCTIONS and this list together are exactly the internal functions, each with its wrapper kind.
+export type SystemFn = { fn: string; kind: "systemMutation" | "systemQuery" | "systemAction" | "serviceMutation"; trigger: string; rule: string };
+export const SYSTEM_FUNCTIONS: SystemFn[] = [];
+
+// n8n -> Convex routes in convex/http.ts. authz-matrix.test.ts pins this list to http.getRoutes(), each handler built by n8nRoute.
+export type HttpRoute = { method: "POST"; path: string; rule: string };
+export const HTTP_ROUTES: HttpRoute[] = [];

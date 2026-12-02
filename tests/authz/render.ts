@@ -1,8 +1,10 @@
-import type { OperatorFn, Row } from "./matrix";
+import type { HttpRoute, OperatorFn, Row, SystemFn } from "./matrix";
 
 const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\s*\n\s*/g, " ");
 
-export function renderAuthzDoc(rows: Row[], operator: OperatorFn[]): string {
+const orNone = (lines: string[], header: string[]) => (lines.length === 0 ? ["None yet."] : [...header, ...lines]);
+
+export function renderAuthzDoc(rows: Row[], operator: OperatorFn[], system: SystemFn[], routes: HttpRoute[]): string {
   return [
     "# Authorization matrix",
     "",
@@ -26,6 +28,24 @@ export function renderAuthzDoc(rows: Row[], operator: OperatorFn[]): string {
     "| Function | Rule |",
     "|---|---|",
     ...operator.map((o) => `| \`${o.fn}\` | ${cell(o.rule)} |`),
+    "",
+    "## System functions",
+    "",
+    "Internal functions with no caller, so they are not in the client `api` either. `systemMutation`, `systemQuery` and `systemAction` serve crons and the outbox: they make no access decision of their own, and the trigger says what runs each one. `serviceMutation` is n8n's write-back: in production it is reached through an n8n HTTP route after the signature check, and, like every internal function, by `npx convex run` with the deployment admin key. It consumes the request nonce in the same transaction as its effect, so a replayed request is refused; an allow writes an audit row with `actor: \"n8n\"` and no `actorId`, a deny is recorded in the log only.",
+    "",
+    ...orNone(
+      system.map((s) => `| \`${s.fn}\` | ${s.kind} | ${cell(s.trigger)} | ${cell(s.rule)} |`),
+      ["| Function | Kind | Trigger | Rule |", "|---|---|---|---|"],
+    ),
+    "",
+    "## n8n HTTP routes",
+    "",
+    "Built by `n8nRoute` and registered `POST` only in `convex/http.ts`. Each request is checked in this order: a body over 16384 bytes is 400; an unset key or key ID (server configuration) is 500; an HMAC-SHA256 signature over the raw body that does not verify is 401; a body that is not UTF-8 is 400; an envelope with the wrong version, key ID, nonce or eventId, or an `issuedAt` more than 300 s from server time, is 401; a payload field outside the route's allow-list, missing or failing its check is 400; then the service mutation runs (replay 401, deny 400, an unexpected error 500). Responses are `application/json` with `cache-control: no-store`, and callers only ever get `{\"error\":\"bad_request\"}`, `{\"error\":\"unauthorized\"}` or `{\"error\":\"server_error\"}`; the reason goes to the log.",
+    "",
+    ...orNone(
+      routes.map((r) => `| ${r.method} \`${r.path}\` | ${cell(r.rule)} |`),
+      ["| Route | Rule |", "|---|---|"],
+    ),
     "",
   ].join("\n");
 }

@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { anyApi } from "convex/server";
 import { ConvexError } from "convex/values";
 import { api } from "../../convex/_generated/api";
+import { todayUtc } from "../../convex/lib/dates";
 import { encodeLogValue, log } from "../../convex/lib/log";
+import { MAX_BODY_BYTES, SIGNATURE_HEADER, buildBody, hmacHex } from "../../convex/lib/signing";
 import { FORBIDDEN } from "../../convex/lib/validation";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 
@@ -55,6 +57,7 @@ async function convexErrorOf(p: Promise<unknown>): Promise<ConvexError<{ code: s
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 describe("query wrappers", () => {
@@ -696,5 +699,276 @@ describe("session status: only an active (MFA-complete) session reaches the API"
     expect((await t.withIdentity(session("active")).query(api.users.me, {})).displayName).toBe("Olive Owner");
     expect((await t.withIdentity(session("active")).mutation(api.tools.create, tool)).ok).toBe(true);
     expect((await t.withIdentity(session("active", "admin")).query(api.admin.listLoans, page1)).page).toEqual([]);
+  });
+});
+
+// Layer 2 wrappers (no caller identity): serviceMutation for n8n's signed write-backs, system* for crons and the outbox.
+const NONCE = "0123456789abcdef0123456789abcdef";
+const serviceArgs = (mode: string, eventId = "evt-1", nonce = NONCE) => ({ nonce, eventId, payload: { mode } });
+const nonces = (t: T) => t.run((ctx) => ctx.db.query("usedNonces").collect());
+const events = (t: T) => t.run((ctx) => ctx.db.query("automationEvents").collect());
+const EMPTY = Object.fromEntries(TABLES.map((n) => [n, []]));
+const wrapperLines = (logs: Line[]) => logs.filter((l) => String(l.event).startsWith("wrapper."));
+
+describe("serviceMutation", () => {
+  it("allow: returns data, consumes the nonce for 600 s and writes one n8n audit row with no actorId", async () => {
+    const t = makeProbeT();
+    const logs = captureLogs();
+    const res = await t.mutation(probe.service, serviceArgs("allow"));
+    expect(res).toMatchObject({ ok: true, data: { eventId: "evt-1", checkEventId: "evt-1", writerMethodsOnCheckDb: [] } });
+    const { now, today, requestId } = res.data;
+    expect(requestId).toMatch(UUID);
+    expect(today).toBe(todayUtc(now));
+    expect(await nonces(t)).toEqual([expect.objectContaining({ nonce: NONCE, expiresAt: now + 600_000 })]);
+    expect(await events(t)).toHaveLength(1);
+    const rows = await auditRows(t);
+    expect(rows).toEqual([
+      expect.objectContaining({ requestId, actor: "n8n", action: "probe.service", targetType: "automationEvents", targetId: "evt-1", reason: "probe reason", decision: "allow" }),
+    ]);
+    expect(rows[0]).not.toHaveProperty("actorId");
+    expect(logs).toEqual([]);
+  });
+
+  it("the same nonce again is a REPLAY before check runs: logged, with no second audit row or effect", async () => {
+    const t = makeProbeT();
+    expect(await t.mutation(probe.service, serviceArgs("allow"))).toMatchObject({ ok: true });
+    const before = await snapshot(t);
+    const logs = captureLogs();
+    // deny would deny and checkCrash would throw: REPLAY for both proves check never ran
+    for (const mode of ["allow", "deny", "checkCrash"]) {
+      expect(await t.mutation(probe.service, serviceArgs(mode, "evt-2"))).toEqual({ ok: false, code: "REPLAY" });
+    }
+    expect(await snapshot(t)).toEqual(before);
+    const lines = logs.filter((l) => l.event === "n8n.replay");
+    expect(lines).toHaveLength(3);
+    for (const l of lines) {
+      expect(Object.keys(l).sort()).toEqual(["_method", "at", "event", "eventId", "fn", "level", "requestId"]);
+      expect(l).toMatchObject({ level: "warn", fn: "probe.service", eventId: "evt-2" });
+      expect(l.requestId).toMatch(UUID);
+    }
+    expect(logs.filter((l) => l.event !== "n8n.replay")).toEqual([]);
+    expect(JSON.stringify(logs)).not.toContain(NONCE);
+  });
+
+  it("check deny: {ok:false, code}, logged with actor n8n, no audit row or effect, and the nonce stays consumed", async () => {
+    const t = makeProbeT();
+    const logs = captureLogs();
+    expect(await t.mutation(probe.service, serviceArgs("deny"))).toEqual({ ok: false, code: "CONFLICT" });
+    expect(await auditRows(t)).toEqual([]);
+    expect(await events(t)).toEqual([]);
+    expect(await nonces(t)).toEqual([expect.objectContaining({ nonce: NONCE })]);
+    const deny = logs.filter((l) => l.event === "authz.deny");
+    expect(deny).toEqual([
+      expect.objectContaining({ level: "warn", fn: "probe.service", actor: "n8n", eventId: "evt-1", decision: "deny", code: "CONFLICT", reason: "probe service deny" }),
+    ]);
+    expect(deny[0]).not.toHaveProperty("actorId");
+    expect(deny[0].requestId).toMatch(UUID);
+    // The deny committed the nonce: the same request in allow mode is now a replay.
+    expect(await t.mutation(probe.service, serviceArgs("allow"))).toEqual({ ok: false, code: "REPLAY" });
+  });
+
+  it.each([
+    ["a TypeError from check", "checkCrash", "wrapper.unexpected_error", "TypeError"],
+    ["an Error from run", "runThrows", "wrapper.unexpected_error", "Error"],
+    ["an AppError from run (a bug, not a deny)", "runAppError", "wrapper.unexpected_error", "AppError"],
+    ["a foreign ConvexError from check", "checkForeign", "wrapper.foreign_convex_error", "ConvexError"],
+    ["a foreign ConvexError from run", "runForeign", "wrapper.foreign_convex_error", "ConvexError"],
+  ])("%s: masked and rethrown; the whole transaction rolls back, nonce included", async (_label, mode, event, errorName) => {
+    const t = makeProbeT();
+    const logs = captureLogs();
+    await expectMasked(t.mutation(probe.service, serviceArgs(mode)), "S3CRET");
+    expect(await snapshot(t)).toEqual(EMPTY);
+    const lines = wrapperLines(logs);
+    expect(lines).toEqual([expect.objectContaining({ event, errorName, fn: "probe.service", level: "error" })]);
+    expect(lines[0].requestId).toMatch(UUID);
+    expect(logs.filter((l) => l.event === "authz.deny" || l.event === "n8n.replay")).toEqual([]);
+    expect(JSON.stringify(logs)).not.toMatch(/probe bug|must not deny|S3CRET/);
+    // The rollback proof: the same nonce is still unused, so a retry in allow mode goes through.
+    expect(await t.mutation(probe.service, serviceArgs("allow"))).toMatchObject({ ok: true });
+  });
+
+  it("the payload validator refuses a field the service did not declare; nothing is written", async () => {
+    const t = makeProbeT();
+    await expect(t.mutation(probe.service, { nonce: NONCE, eventId: "evt-1", payload: { mode: "allow", extra: 1 } })).rejects.toThrow();
+    expect(await snapshot(t)).toEqual(EMPTY);
+  });
+});
+
+describe("system wrappers", () => {
+  it("systemMutation: ctx carries db, scheduler, now, today and a fresh requestId; it writes no audit row and logs no decision", async () => {
+    const t = makeProbeT();
+    const logs = captureLogs();
+    const a = await t.mutation(probe.systemWrite, {});
+    const b = await t.mutation(probe.systemWrite, {});
+    expect(a.scheduler).toBe("function");
+    expect(a.requestId).toMatch(UUID);
+    expect(b.requestId).not.toBe(a.requestId);
+    expect(a.today).toBe(todayUtc(a.now));
+    expect(await events(t)).toHaveLength(2);
+    expect(await auditRows(t)).toEqual([]);
+    expect(logs).toEqual([]);
+  });
+
+  const FAILS = [
+    ["Error", "error", "wrapper.unexpected_error", "Error"],
+    ["AppError", "appError", "wrapper.unexpected_error", "AppError"],
+    ["foreign ConvexError", "foreign", "wrapper.foreign_convex_error", "ConvexError"],
+  ];
+
+  it.each(FAILS)("systemMutation: a thrown %s is masked, logged once with fn and requestId, and rolled back", async (_l, fail, event, errorName) => {
+    const t = makeProbeT();
+    const logs = captureLogs();
+    await expectMasked(t.mutation(probe.systemWrite, { fail }), "S3CRET");
+    expect(await snapshot(t)).toEqual(EMPTY);
+    const lines = wrapperLines(logs);
+    expect(lines).toEqual([expect.objectContaining({ event, errorName, fn: "probe.systemWrite", level: "error" })]);
+    expect(lines[0].requestId).toMatch(UUID);
+    expect(JSON.stringify(logs)).not.toMatch(/probe bug|no caller|S3CRET/);
+  });
+
+  it("systemQuery: reads with now and today, makes no decision, and a throw is masked and logged with the function's name", async () => {
+    const t = makeProbeT();
+    await t.mutation(probe.systemWrite, {});
+    const logs = captureLogs();
+    const r = await t.query(probe.systemRead, {});
+    expect(r.events).toBe(1);
+    expect(r.today).toBe(todayUtc(r.now));
+    expect(logs).toEqual([]);
+    for (const [, fail] of FAILS) await expectMasked(t.query(probe.systemRead, { fail }), "S3CRET");
+    expect(wrapperLines(logs).map((l) => [l.event, l.errorName, l.fn])).toEqual(FAILS.map(([, , event, errorName]) => [event, errorName, "testProbe:systemRead"]));
+    expect(JSON.stringify(logs)).not.toMatch(/probe bug|no caller|S3CRET/);
+  });
+
+  it("systemAction: ctx carries runQuery, runMutation, now and its own requestId", async () => {
+    const t = makeProbeT();
+    const r = await t.action(probe.systemRun, {});
+    expect(r.requestId).toMatch(UUID);
+    expect(r.wrote.requestId).toMatch(UUID);
+    expect(r.wrote.requestId).not.toBe(r.requestId);
+    expect(r.read.events).toBe(1);
+    expect(typeof r.now).toBe("number");
+  });
+
+  it.each(FAILS)("systemAction: a thrown %s is masked and logged once with fn and requestId", async (_l, fail, event, errorName) => {
+    const t = makeProbeT();
+    const logs = captureLogs();
+    await expectMasked(t.action(probe.systemRun, { fail }), "S3CRET");
+    const lines = wrapperLines(logs);
+    expect(lines).toEqual([expect.objectContaining({ event, errorName, fn: "probe.systemRun", level: "error" })]);
+    expect(lines[0].requestId).toMatch(UUID);
+    expect(JSON.stringify(logs)).not.toMatch(/probe bug|no caller|S3CRET/);
+    // Actions are not transactional: the mutation the action already ran stays committed.
+    expect(await events(t)).toHaveLength(1);
+  });
+});
+
+// A cheap direct check through a test-only router mounted as convex/http. Each case pins one step of the order
+// (size, config, signature, UTF-8, envelope, payload, mutation); Task 5 runs the full matrix against every real route.
+describe("n8nRoute", () => {
+  const KEY = "ab".repeat(32);
+  const KEY_ID = "n2c-1";
+  const BAD_SIG = `v1=${"0".repeat(64)}`;
+  const INVALID_UTF8 = new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]);
+  const GENERIC = { 400: '{"error":"bad_request"}', 401: '{"error":"unauthorized"}', 500: '{"error":"server_error"}' } as const;
+  const REJECT_KEYS = ["_method", "at", "event", "level", "reason", "route", "status"];
+  const makeRouteT = () =>
+    makeT({
+      "../../convex/testProbe.ts": () => import("./probe"),
+      "../../convex/http.ts": async () => ({ default: (await import("./probe")).probeHttp }),
+    });
+  type Body = string | Uint8Array<ArrayBuffer>;
+  const sign = async (body: Body, key = KEY) => `v1=${await hmacHex(key, body)}`;
+  const bodyFor = (payload: Record<string, unknown>, o: { now?: number; keyId?: string } = {}) =>
+    buildBody(o.keyId ?? KEY_ID, "evt-1", payload, o.now ?? Date.now());
+  // JSON allows trailing whitespace, so padding keeps a body valid while setting its exact byte size.
+  const padTo = (body: string, bytes: number) => body + " ".repeat(bytes - new TextEncoder().encode(body).length);
+  async function post(t: T, body: Body, sig?: string | null) {
+    const s = sig === undefined ? await sign(body) : sig;
+    return t.fetch("/probe", { method: "POST", body, headers: s === null ? {} : { [SIGNATURE_HEADER]: s } });
+  }
+  async function expectResponse(res: Response, status: number, body: string) {
+    expect(res.status).toBe(status);
+    expect(res.headers.get("content-type")).toBe("application/json");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.text()).toBe(body);
+  }
+  const rejects = (logs: Line[]) => logs.filter((l) => l.event === "n8n.reject");
+
+  beforeEach(() => {
+    vi.stubEnv("LENDLOOP_N2C_KEY", KEY);
+    vi.stubEnv("LENDLOOP_N2C_KEY_ID", KEY_ID);
+  });
+
+  it("a signed request runs the service mutation: 200 with its data; the identical request again is a replay → 401", async () => {
+    const t = makeRouteT();
+    const logs = captureLogs();
+    const body = bodyFor({ mode: "allow", note: "hi" });
+    const res = await post(t, body);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("application/json");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.json()).toMatchObject({ eventId: "evt-1", checkEventId: "evt-1" });
+    expect(rejects(logs)).toEqual([]);
+    await expectResponse(await post(t, body), 401, GENERIC[401]);
+    expect(rejects(logs)).toEqual([expect.objectContaining({ route: "probe.route", status: 401, reason: "replay", level: "warn" })]);
+    expect(logs.filter((l) => l.event === "n8n.replay")).toHaveLength(1);
+    expect(await auditRows(t)).toHaveLength(1);
+    expect(await events(t)).toHaveLength(1);
+  });
+
+  it("a body of exactly MAX_BODY_BYTES is accepted", async () => {
+    const t = makeRouteT();
+    const res = await post(t, padTo(bodyFor({ mode: "allow" }), MAX_BODY_BYTES));
+    expect(res.status).toBe(200);
+  });
+
+  type Case = { body?: Body; payload?: Record<string, unknown>; now?: number; keyId?: string; sig?: string | null; env?: [string, string | undefined][] };
+  it.each<[string, Case, 400 | 401 | 500, string]>([
+    ["MAX_BODY_BYTES + 1 with the keys unset → 400 (size is checked first)", { body: padTo(bodyFor({ mode: "allow" }), MAX_BODY_BYTES + 1), env: [["LENDLOOP_N2C_KEY", undefined]] }, 400, "body_too_large"],
+    ["the key unset and a bad signature → 500 (config before the signature)", { sig: BAD_SIG, env: [["LENDLOOP_N2C_KEY", undefined]] }, 500, "config_missing"],
+    ["the key ID unset → 500", { env: [["LENDLOOP_N2C_KEY_ID", undefined]] }, 500, "config_missing"],
+    ["an empty key → 500", { env: [["LENDLOOP_N2C_KEY", ""]] }, 500, "config_missing"],
+    ["no signature header → 401", { sig: null }, 401, "bad_signature"],
+    ["a malformed signature header → 401", { sig: "v1=XYZ" }, 401, "bad_signature"],
+    ["a bad signature over invalid UTF-8 → 401 (the signature before UTF-8)", { body: INVALID_UTF8, sig: BAD_SIG }, 401, "bad_signature"],
+    ["a valid signature over invalid UTF-8 → 400", { body: INVALID_UTF8 }, 400, "bad_utf8"],
+    ["issuedAt 300 001 ms old → 401", { now: Date.now() - 300_001 }, 401, "stale"],
+    ["another key ID → 401", { keyId: "n2c-0" }, 401, "unknown_key"],
+    ["an undeclared payload field → 400", { payload: { mode: "allow", extra: "x" } }, 400, "unknown_field:extra"],
+    ["a missing payload field → 400", { payload: {} }, 400, "missing_field:mode"],
+    ["a payload field that fails its check → 400", { payload: { mode: "checkCrash" } }, 400, "bad_field:mode"],
+    ["a check deny → 400 with the code as the reason", { payload: { mode: "deny" } }, 400, "CONFLICT"],
+    ["run throws → 500", { payload: { mode: "runThrows" } }, 500, "unexpected_error"],
+    ["run throws a foreign ConvexError → 500", { payload: { mode: "runForeign" } }, 500, "unexpected_error"],
+  ])("%s", async (_label, c, status, reason) => {
+    const t = makeRouteT();
+    const body = c.body ?? bodyFor(c.payload ?? { mode: "allow" }, { now: c.now, keyId: c.keyId });
+    const sig = c.sig === undefined ? await sign(body) : c.sig;
+    for (const [k, val] of c.env ?? []) vi.stubEnv(k, val);
+    const logs = captureLogs();
+    await expectResponse(await post(t, body, sig), status, GENERIC[status]);
+    const lines = rejects(logs);
+    expect(lines).toEqual([expect.objectContaining({ route: "probe.route", status, reason, level: status === 500 ? "error" : "warn" })]);
+    expect(Object.keys(lines[0]).sort()).toEqual(REJECT_KEYS);
+    expect(logs.some((l) => l.event === "n8n.config_missing")).toBe(reason === "config_missing");
+    // A deny commits the nonce; every other rejection writes nothing.
+    expect(await nonces(t)).toHaveLength(reason === "CONFLICT" ? 1 : 0);
+    expect(await auditRows(t)).toEqual([]);
+    expect(await events(t)).toEqual([]);
+    // Never the key, the signature, the nonce or a payload value in a log line.
+    const logged = JSON.stringify(logs);
+    for (const secret of [KEY, sig?.slice(3), typeof body === "string" ? (JSON.parse(body) as { nonce: string }).nonce : undefined, "S3CRET", "probe bug"]) {
+      if (secret) expect(logged).not.toContain(secret);
+    }
+  });
+
+  it("a mutation throw is masked at both layers: one wrapper line from the mutation, one from the route", async () => {
+    const t = makeRouteT();
+    const logs = captureLogs();
+    await expectResponse(await post(t, bodyFor({ mode: "runForeign" })), 500, GENERIC[500]);
+    expect(wrapperLines(logs).map((l) => [l.event, l.fn])).toEqual([
+      ["wrapper.foreign_convex_error", "probe.service"],
+      ["wrapper.unexpected_error", "probe.route"],
+    ]);
   });
 });

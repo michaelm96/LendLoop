@@ -105,7 +105,7 @@ export default defineSchema({
     at: v.number(),
     requestId: v.string(),
     actorId: v.optional(v.id("users")),
-    actor: v.union(v.literal("user"), v.literal("operator"), v.literal("system")),
+    actor: v.union(v.literal("user"), v.literal("operator"), v.literal("system"), v.literal("n8n")),
     action: v.string(),
     targetType: v.string(),
     targetId: v.optional(v.string()),
