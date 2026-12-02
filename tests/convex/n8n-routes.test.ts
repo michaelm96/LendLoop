@@ -1436,6 +1436,79 @@ describe("reminderStep", () => {
     expect(rejects().map((l) => l.reason)).toEqual(["NOT_FOUND", "bad_field:loanId", "INVALID_INPUT"]);
     expect(await all(w.t, "reminders")).toEqual([]);
   });
+
+  // M5 (ASVS 15.4.2, 14.2.4): a claim re-checks the borrower with the overdue list's own rule, in the claiming
+  // transaction, so a borrower erased (anonymizeUser doesn't wait for loans they borrow) or left without a usable address
+  // after the list was read is never mailed. A skip is {send: false} with the reason in the audit row, never a 400: a 400
+  // goes down the overdue Claim node's error output into Report claim failure, which fails the run into the error workflow.
+  describe("the claim re-checks the borrower with the overdue list's rule (M5)", () => {
+    const patchOther = (w: World, u: Partial<Doc<"users">>) => w.t.run((ctx) => ctx.db.patch(w.users.other, u));
+    const anonymize = (w: World) => w.t.mutation(internal.internal.admin.anonymizeUser, { userId: w.users.other });
+    const reasons = async (t: T, step: string) => (await auditRows(t)).filter((r) => r.action === `n8n.reminder_${step}`).map((r) => r.reason);
+    type Change = (w: World) => Promise<unknown>;
+    const CASES: [label: string, change: Change, skip: string | null][] = [
+      ["a borrower unchanged", async () => {}, null],
+      ...EDGE_ADDRESSES.map(([label, email]): [string, Change, null] => [`an address at the edge of the rule (${label})`, (w) => patchOther(w, { email }), null]),
+      ["a borrower anonymized through the operator's anonymizeUser", anonymize, "borrower_anonymized"],
+      ["a borrower whose row is gone", (w) => w.t.run((ctx) => ctx.db.delete(w.users.other)), "borrower_missing"],
+      ["a borrower whose email is gone", (w) => patchOther(w, { email: undefined }), "no_email"],
+      ...REFUSED_ADDRESSES.map(([label, email]): [string, Change, string] => [`a stored address n8n refuses (${label})`, (w) => patchOther(w, { email }), "no_email"]),
+    ];
+
+    it.each(CASES)("%s after the loan was listed: the claim agrees with the next list", async (_label, change, skip) => {
+      const { w, loanId } = await fixture();
+      at(T1);
+      expect((await call(w.t, OVERDUE, "run-1", {})).body.loans).toEqual([expect.objectContaining({ loanId })]);
+      at(T1 + 1_000);
+      await change(w);
+      at(T1 + 2_000);
+      expect(((await call(w.t, OVERDUE, "run-2", {})).body.loans as unknown[]).length).toBe(skip === null ? 1 : 0);
+      const before = await snapshot(w.t, DOMAIN);
+      at(T1 + 3_000);
+      expect(await remind(w.t, loanId, "claim")).toEqual({ status: 200, body: { send: skip === null } });
+      expect(await reasons(w.t, "claim")).toEqual([skip === null ? "granted=true" : `granted=false skip=${skip}`]);
+      expect((await auditRows(w.t)).find((r) => r.action === "n8n.reminder_claim")).toMatchObject({ actor: "n8n", targetType: "reminders", targetId: `${loanId}:${TODAY}` });
+      if (skip === null) expect(await remindersOf(w.t, loanId)).toEqual([expect.objectContaining({ status: "sending", recordedAt: T1 + 3_000 })]);
+      else expect(await snapshot(w.t, DOMAIN)).toEqual(before); // no reminders row, no event: nothing but the nonce and audit row
+      expect(linesOf("authz.deny")).toEqual([]);
+    });
+
+    it("a claim the reminder row already refuses keeps its plain reason: the borrower is checked only when the row allows", async () => {
+      const { w, loanId } = await fixture();
+      await insertReminder(w, loanId, TODAY, "sent", T0);
+      await anonymize(w);
+      at(T1);
+      expect((await remind(w.t, loanId, "claim")).body).toEqual({ send: false });
+      expect(await reasons(w.t, "claim")).toEqual(["granted=false"]);
+    });
+
+    // R14: only a claim checks state. Once n8n holds a claim the email may be out, so its outcome is recorded.
+    it.each([
+      ["sent", "reminder_sent"],
+      ["failed", "reminder_failed"],
+    ] as const)("a borrower anonymized after the claim: %s is still applied", async (step, kind) => {
+      const { w, loanId } = await fixture();
+      at(T1);
+      expect((await remind(w.t, loanId, "claim")).body).toEqual({ send: true });
+      at(T1 + 1_000);
+      await anonymize(w);
+      at(T1 + 5_000);
+      expect(await remind(w.t, loanId, step)).toEqual({ status: 200, body: {} });
+      expect(await remindersOf(w.t, loanId)).toEqual([expect.objectContaining({ status: step, recordedAt: T1 + 5_000 })]);
+      expect(await reminderEvents(w.t)).toEqual([expect.objectContaining({ loanId, kind })]);
+      expect(await reasons(w.t, step)).toEqual(["applied=true"]);
+    });
+
+    it("sent with no row, for an anonymized borrower, is still recorded", async () => {
+      const { w, loanId } = await fixture();
+      await anonymize(w);
+      at(T1);
+      expect(await remind(w.t, loanId, "sent")).toEqual({ status: 200, body: {} });
+      expect(await remindersOf(w.t, loanId)).toEqual([expect.objectContaining({ status: "sent", recordedAt: T1 })]);
+      expect(await reminderEvents(w.t)).toEqual([expect.objectContaining({ loanId, kind: "reminder_sent" })]);
+      expect(await reasons(w.t, "sent")).toEqual(["applied=true"]);
+    });
+  });
 });
 
 // ---- POST /n8n/automation-errors -------------------------------------------------------------------------------
