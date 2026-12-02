@@ -766,7 +766,7 @@ Still unverified, so each has a probe step and a named fallback:
 **Interfaces:**
 - `convex/lib/limits.ts` exports `rateLimiter = new RateLimiter(components.rateLimiter, LIMITS)`, `LIMITS` (the Global Constraints table) and `type LimitName`.
 - `MutationDef` gains `limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure">`.
-- **The `auditedMutation` order:** `getCaller` → `assertAdmin` → `humanTiming` → (`adminAction` when admin) → `def.limit` → `check`.
+- **The `auditedMutation` order:** `resolveCaller` → `humanTiming` → `assertNotSuspended` → `assertAdmin` → (`adminAction` when admin) → `def.limit` → `check`. *(Amended 2026-12-03, ruling R50. Originally `getCaller` → `assertAdmin` → `humanTiming`, which let a suspended or non-admin caller write one deny audit row per call with no limit.)*
   - **Over a limit:** returns `{ok:false, code:"RATE_LIMITED"}` and logs `authz.deny` with reason `<name> retryAfter=<ms>`. It writes **no audit row**, and no business data.
 - `identityMutation` applies `ensure`, keyed by `identity.subject`.
 - **Test registration:** `import rateLimiterTest from "@convex-dev/rate-limiter/test"; rateLimiterTest.register(t)` inside `makeT`. This was checked against the published 0.4.3 `src/test.ts`, which also registers `rateLimiter/batchWorker`.
