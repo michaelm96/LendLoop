@@ -5,7 +5,7 @@
 import { v } from "convex/values";
 import type { DatabaseReader } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
-import { closeOpenActivity, suspendAccount, unsuspendAccount } from "../lib/cascade";
+import { anonymizeAccount, suspendAccount, unsuspendAccount } from "../lib/cascade";
 import { AppError } from "../lib/errors";
 import { operatorMutation } from "../lib/functions";
 import { transition } from "../lib/notify";
@@ -68,9 +68,7 @@ export const unsuspendUser = operatorMutation({
   },
 });
 
-// Spec §6.8: close open activity, soft-remove listings, then wipe the personal fields. Loans and audit rows keep only
-// the id, so the user shows as "deleted user". Privileges drop too (least privilege, ASVS 8.2): signing in again
-// reactivates the row through users.ensure as a plain, untrusted user.
+// Spec §6.8: the erasure request path; the work is anonymizeAccount (lib/cascade.ts), shared with retention.
 export const anonymizeUser = operatorMutation({
   action: "operator.users.anonymize",
   args: { userId: v.id("users") },
@@ -88,12 +86,7 @@ export const anonymizeUser = operatorMutation({
     if (open.length > 0) throw new AppError("CONFLICT", `user ${userId} lends loans in progress, close them with closeLoan first: ${open.join(", ")}`);
     return { audit: { targetType: "users", targetId: userId, reason: `role ${u.role} -> user, trustedLender ${u.trustedLender} -> false` } };
   },
-  run: async ({ db, now, today, requestId }, { userId }) => {
-    const out = await closeOpenActivity(db, userId, { mode: "anonymize", now, today, requestId, actor: "operator" });
-    // suspendedAt and suspendedBy stay, so a reactivated row is still suspended; the reason is free text and goes.
-    await db.patch(userId, { email: undefined, displayName: undefined, suspensionReason: undefined, anonymizedAt: now, role: "user", trustedLender: false });
-    return out;
-  },
+  run: ({ db, now, today, requestId }, { userId }) => anonymizeAccount(db, userId, { now, today, requestId, actor: "operator" }),
 });
 
 // Closes a loan in progress that its lender can't: a suspended lender, or one about to be anonymized (spec §6.8).

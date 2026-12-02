@@ -1427,3 +1427,46 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     expect(await act(t, "owner").query(api.tools.mine, {})).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------
+// Task 1 carry (Layer 2 retention reads closedAt): every close through these paths stamps it, and only those.
+describe("closedAt on operator and cascade closes", () => {
+  const closedAts = async (t: T, m: Mixed) => {
+    const out: Record<string, number | undefined> = {};
+    for (const [k, id] of Object.entries(m.loans)) out[k] = (await getLoan(t, id))!.closedAt;
+    return out;
+  };
+  const stamped = (keys: readonly string[]) => Object.fromEntries(Object.keys(AFTER_USER_CASCADE).map((k) => [k, keys.includes(k) ? NOWISH : undefined]));
+
+  it("admin suspendUser stamps closedAt on exactly the loans its cascade closes", async () => {
+    const { t, ids } = await setup();
+    const m = await mixedSeed(t, ids);
+    expect(await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.owner, reason: "fraud" })).toMatchObject({ ok: true });
+    expect(await closedAts(t, m)).toEqual(stamped(CLOSED_BY_USER_CASCADE));
+  });
+
+  it("operator suspendUser stamps closedAt on exactly the loans its cascade closes", async () => {
+    const { t, ids } = await setup();
+    const m = await mixedSeed(t, ids);
+    await t.mutation(op.suspendUser, { email: PEOPLE.owner.email, reason: "fraud" });
+    expect(await closedAts(t, m)).toEqual(stamped(CLOSED_BY_USER_CASCADE));
+  });
+
+  it("operator anonymizeUser stamps closedAt on exactly the loans its cascade closes (and closeLoan on the two it closed first)", async () => {
+    const { t, ids } = await setup();
+    const m = await mixedSeed(t, ids);
+    await t.mutation(op.closeLoan, { loanId: m.loans.lendToday, outcome: "returned" });
+    await t.mutation(op.closeLoan, { loanId: m.loans.lendOverdue, outcome: "notReturned" });
+    expect(await closedAts(t, m)).toEqual(stamped(["lendToday", "lendOverdue"]));
+    await t.mutation(op.anonymizeUser, { userId: ids.owner });
+    expect(await closedAts(t, m)).toEqual(stamped([...CLOSED_BY_USER_CASCADE, "lendToday", "lendOverdue"]));
+  });
+
+  it.each(["returned", "notReturned"] as const)("operator closeLoan as %s stamps closedAt", async (outcome) => {
+    const { t, ids } = await setup();
+    const loanId = await seedLoan(t, await seedTool(t, ids.owner), ids.other, "approved", -5, -1);
+    expect(await getLoan(t, loanId)).not.toHaveProperty("closedAt");
+    await t.mutation(op.closeLoan, { loanId, outcome });
+    expect((await getLoan(t, loanId))!.closedAt).toEqual(NOWISH);
+  });
+});

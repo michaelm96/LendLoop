@@ -400,6 +400,24 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
     trigger: "POST /n8n/automation-errors (n8n's error workflow).",
     rule: "Records one n8n_error automation event whose detail is exactly the workflow, node, error class and execution ID, each cleaned to 1-100 characters (else INVALID_INPUT); never a payload or PII. Linked to a loan when the envelope eventId's prefix before the first `:` is a loans id; `err-<executionId>` links nothing. Each report is its own occurrence, so a second report records a second event; n8n's retry of the same request reuses its nonce and is refused as a replay. Audited as n8n.record_error.",
   },
+  {
+    fn: "retention.run",
+    kind: "systemMutation",
+    trigger: "Cron retention, daily at 03:00 UTC.",
+    rule: "Starts one retention run (spec §6.8, ASVS 14.2.7): runs the loans step itself and schedules retention.step for the rest, one transaction per step (R61), in the order loans, tools, outbox, reminders, automationEvents, auditEvents, users. Every cutoff is measured from this call's time, and \"older than\" is strictly before the cutoff. Loans step: closed loans (declined, cancelled, returned, notReturned) closed more than 180 days ago, by closedAt, or by _creationTime when closedAt is unset (rows closed before Layer 2), at most 500 per run across the four statuses. Requested and approved loans are never deleted. Its requestId names the whole run.",
+  },
+  {
+    fn: "retention.step",
+    kind: "systemMutation",
+    trigger: "Scheduled by retention.run, and by each step for the next one.",
+    rule: "One retention step per call, carrying the run's start time, requestId and the counts so far; the start time is never taken later than the step's own clock. tools: removed tools whose removedAt is more than 30 days old and that no loan references (any status), at most 500 per run; live tools are never deleted. outbox: delivered or skipped rows settled more than 30 days ago and dead rows more than 90 days ago (by nextAttemptAt, the settle time), at most 500 per run; pending and sending rows are never deleted. reminders (by recordedAt) and automationEvents (by at): more than 90 days old, at most 500 each. auditEvents: more than 365 days old (by at), at most 500; nothing else deletes audit rows. users: non-anonymized users last seen more than 365 days ago with no requested or approved loan on either side and no live listing are anonymized through the operator's cascade (email, displayName and suspensionReason cleared, role user, trustedLender false, anonymizedAt set; actor system), at most 100 per run; anonymized users are never read again. The tools and users scans read a page (500 tools, 300 users) from a cursor kept in retentionCursors and wrap to the start at the cutoff or the end, so blocked rows can't starve the rows behind them. Each step logs retention.step with its count. The users step, last, writes the run's one audit row: action retention.run, actor system, targetType retention, reason `loans=<n> reminders=<n> automationEvents=<n> outbox=<n> tools=<n> auditEvents=<n> anonymized=<n>`, written even when all are 0. A failing step stops the chain: earlier steps stay committed and no run row is written.",
+  },
+  {
+    fn: "retention.purgeNonces",
+    kind: "systemMutation",
+    trigger: "Cron nonce-purge, hourly at :30.",
+    rule: "Deletes usedNonces whose expiresAt is strictly before now, at most 1000 per run (the rest wait for the next run). A nonce whose expiresAt equals now is kept: its TTL equals the freshness span, so its envelope may still be fresh. Logs retention.purge_nonces with the count; writes no audit row.",
+  },
 ];
 
 // n8n -> Convex routes in convex/http.ts. authz-matrix.test.ts pins this list to http.getRoutes(), each handler built by n8nRoute.
