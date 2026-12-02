@@ -53,6 +53,7 @@ export const overdue = serviceMutation({
   args: {},
   check: async ({ db, now, today }) => {
     const loans = [];
+    // shortcut: the scan is unbounded (about 3 reads per scanned loan), so at roughly 1,350 simultaneously overdue loans it fails loudly with a 500 and then the error workflow; bound it like convex/jobs.ts ESCALATION_SCAN_LIMIT if loan volume grows.
     const window = db
       .query("loans")
       .withIndex("by_status_end", (q) => q.eq("status", "approved").gte("endDate", addDays(today, -OVERDUE_DAYS)).lte("endDate", addDays(today, -1)));

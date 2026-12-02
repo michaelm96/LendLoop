@@ -346,7 +346,7 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
     fn: "outbox.payload",
     kind: "systemQuery",
     trigger: "Called by outbox.deliver.",
-    rule: "Stale unless the row exists, is `pending` and is on that attempt. Skip reasons, checked in order: loan_missing, tool_missing, recipient_missing, recipient_anonymized, no_email. Otherwise the eventId (the row's eventKey) and exactly kind, recipientEmail, recipientDisplayName, counterpartyDisplayName, toolName, startDate, endDate, status and attempt (ASVS 14.2.6): the recipient's email is the only email and no internal id is sent; an anonymized or missing counterparty is \"deleted user\", a missing display name \"Neighbor\".",
+    rule: "Stale unless the row exists, is `pending` and is on that attempt. Skip reasons, checked in order: loan_missing, tool_missing, recipient_missing, recipient_anonymized, no_email. Otherwise the eventId (the row's eventKey) and exactly kind, recipientEmail, recipientDisplayName, counterpartyDisplayName, toolName, startDate, endDate, status and attempt (ASVS 14.2.6): the recipient's email is the only email and no internal id is among the payload fields (the envelope eventId embeds the loan id and, but for an escalation, the recipient's user id); an anonymized or missing counterparty is \"deleted user\", a missing display name \"Neighbor\".",
   },
   {
     fn: "outbox.settle",
@@ -370,7 +370,7 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
     fn: "n8n.overdue",
     kind: "serviceMutation",
     trigger: "POST /n8n/overdue (n8n's daily overdue-reminder workflow).",
-    rule: "Approved loans with endDate in [today−7, today−1], oldest first, at most 200 listed. Leaves out a loan whose borrower is missing, anonymized or has no email, and one with a reminder for today that is `sent` or `sending` for under 600 s. Returns forDate (today) and, per loan, exactly loanId, borrowerEmail, borrowerDisplayName (\"Neighbor\" if unset), toolName and endDate: the borrower's own email is the only email, and no lender data (ASVS 14.2.6). Writes no domain data (only the nonce and its audit row: n8n.list_overdue, reason `count=<n>`).",
+    rule: "Approved loans with endDate in [today−7, today−1], oldest first, at most 200 listed. Leaves out a loan whose borrower is missing, anonymized or has no email, one whose tool row is missing (it can't be described; it takes no slot of the 200), and one with a reminder for today that is `sent` or `sending` for under 600 s. Returns forDate (today) and, per loan, exactly loanId, borrowerEmail, borrowerDisplayName (\"Neighbor\" if unset), toolName and endDate: the borrower's own email is the only email, and no lender data (ASVS 14.2.6). Writes no domain data (only the nonce and its audit row: n8n.list_overdue, reason `count=<n>`).",
   },
   {
     fn: "n8n.reminderStep",

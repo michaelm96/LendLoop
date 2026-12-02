@@ -25,6 +25,7 @@ import type * as lib_functions from "../lib/functions.js";
 import type * as lib_log from "../lib/log.js";
 import type * as lib_notify from "../lib/notify.js";
 import type * as lib_outbox from "../lib/outbox.js";
+import type * as lib_routeFields from "../lib/routeFields.js";
 import type * as lib_signing from "../lib/signing.js";
 import type * as lib_validation from "../lib/validation.js";
 import type * as loans from "../loans.js";
@@ -57,6 +58,7 @@ declare const fullApi: ApiFromModules<{
   "lib/log": typeof lib_log;
   "lib/notify": typeof lib_notify;
   "lib/outbox": typeof lib_outbox;
+  "lib/routeFields": typeof lib_routeFields;
   "lib/signing": typeof lib_signing;
   "lib/validation": typeof lib_validation;
   loans: typeof loans;

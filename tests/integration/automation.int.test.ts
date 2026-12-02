@@ -15,7 +15,6 @@ import {
   NOTIFY_URL,
   NOTIFY_WORKFLOW,
   OPS,
-  OVERDUE_WORKFLOW,
   SITE,
   addressesIn,
   apiUser,
@@ -56,7 +55,6 @@ import {
 
 const runId = Date.now().toString(36);
 const mark = (label: string) => `${label} ${runId}`; // the test's tool name: its Mailpit marker
-const started = Date.now();
 const UNAUTHORIZED = { status: 401, body: { error: "unauthorized" } };
 const BAD_REQUEST = { status: 400, body: { error: "bad_request" } };
 const NOT_CLAIMABLE = { status: 409, body: { error: "not_claimable" } };
@@ -161,12 +159,34 @@ describe("Convex → n8n webhook (C2N)", () => {
     expect(await mailTo(to, m)).toEqual([]);
   });
 
-  it("a correctly signed request for an event with no outbox row is answered 409 and sends nothing", async () => {
+  it("a correctly signed request for an event with no outbox row is answered 409, sends nothing, and its failed run is reported to Convex", async () => {
     const m = mark("C2N unknown");
     const to = `c2n-unknown-${runId}@lendloop.test`;
+    const before = lastExecutionId();
     const r = await signedPost(NOTIFY_URL, "LENDLOOP_C2N_KEY", C2N_ID, notifyPayload({ eventId: `c2n-${runId}:v1:none`, recipientEmail: to, toolName: m }));
     expect(reply(r)).toEqual(NOT_CLAIMABLE);
     await mailStays(to, m, 0, 10_000);
+    // Convex refused the claim (400: no such row), so the run went Respond 409 claim failed → Report claim failure and
+    // failed into the error workflow, which reported it to Convex (16.5.2). Convex is up, so the sweep may start other
+    // notification runs: this is the one that failed.
+    const failed = await until("the notification run to fail", 60_000, () => {
+      const runs = executionsAfter(before).filter((e) => e.workflowId === "lendloopNotify01" && e.status === "error");
+      return runs.length > 0 ? runs : undefined;
+    });
+    expect(failed).toHaveLength(1);
+    const execution = `execution=${failed[0].id}`;
+    const event = await until("the n8n_error event for that run", 60_000, () =>
+      convexData<AutomationEvent>("automationEvents").find((e) => e.kind === "n8n_error" && e.detail.endsWith(` ${execution}`)),
+    );
+    // The four short fields only: no error message, payload or address, and no loan (the report's eventId is err-<id>).
+    expect(event).toEqual({
+      _id: expect.any(String),
+      _creationTime: expect.any(Number),
+      kind: "n8n_error",
+      source: "n8n",
+      detail: `workflow=${NOTIFY_WORKFLOW} node=Report claim failure error=NodeOperationError ${execution}`,
+      at: expect.any(Number),
+    });
   });
 });
 
@@ -174,6 +194,7 @@ describe("n8n → Convex routes (N2C)", () => {
   it("a signed overdue list is answered 200 with only {forDate, loans}; its replay is refused 401", async () => {
     const r = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-replay` });
     expect(r.status).toBe(200);
+    expect(r.cache).toBe("no-store");
     const b = JSON.parse(r.text) as { forDate: string; loans: Record<string, unknown>[] };
     expect(Object.keys(b).sort()).toEqual(["forDate", "loans"]);
     expect(b.forDate).toBe(today);
@@ -181,7 +202,7 @@ describe("n8n → Convex routes (N2C)", () => {
     expect(reply(await post(route("overdue"), r.body, r.signature))).toEqual(UNAUTHORIZED);
   });
 
-  it("refuses unsigned, bad-signature, tampered, stale, wrong-key and wrong-keyId calls: 401, generic body", async () => {
+  it("refuses unsigned, bad-signature, tampered, stale, future, wrong-key and wrong-keyId calls: 401, generic body, no-store", async () => {
     const p = { eventId: `overdue-${runId}-refused` };
     const good = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-control` });
     expect(good.status).toBe(200); // the control: the same call, correctly signed
@@ -192,6 +213,7 @@ describe("n8n → Convex routes (N2C)", () => {
       "signature of another body": await post(route("overdue"), fresh, await sign("LENDLOOP_N2C_KEY", `${fresh} `)),
       "tampered after signing": await post(route("overdue"), fresh.replace(p.eventId, `${p.eventId}x`), sig),
       "stale issuedAt": await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, p, Date.now() - 360_000),
+      "future issuedAt": await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, p, Date.now() + 360_000),
       "C2N key": await signedPost(route("overdue"), "LENDLOOP_C2N_KEY", N2C_ID, p),
       "unknown keyId": await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", "n2c-2", p),
       "unsigned notifications": await post(route("notifications"), fresh),
@@ -201,14 +223,26 @@ describe("n8n → Convex routes (N2C)", () => {
     for (const [why, r] of Object.entries(refused)) {
       expect(reply(r), why).toEqual(UNAUTHORIZED);
       expect(r.type, why).toMatch(/^application\/json/);
+      expect(r.cache, why).toBe("no-store");
     }
   });
 
-  it("refuses a signed payload outside the route's allow-list: 400, generic body", async () => {
+  // 15.4.2 on the real backend: the nonce is consumed in the mutation's transaction, so of two identical requests in
+  // flight at once exactly one runs. The overdue list changes nothing, so it is the safe route to race.
+  it("the same signed request sent twice at once: one 200, and the other is refused as a replay (401)", async () => {
+    const body = buildBody(N2C_ID, `overdue-${runId}-parallel`, {}, Date.now());
+    const sig = await sign("LENDLOOP_N2C_KEY", body);
+    const replies = await Promise.all([post(route("overdue"), body, sig), post(route("overdue"), body, sig)]);
+    const [ok, refused] = replies.sort((a, b) => a.status - b.status);
+    expect([ok.status, reply(refused)]).toEqual([200, UNAUTHORIZED]);
+  });
+
+  it("refuses a signed payload outside the route's allow-list: 400, generic body, no-store", async () => {
     const extra = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-extra`, extra: 1 });
     const badStep = await signedPost(route("notifications"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `x-${runId}`, step: "send", attempt: 1 });
     expect(reply(extra)).toEqual(BAD_REQUEST);
     expect(reply(badStep)).toEqual(BAD_REQUEST);
+    expect([extra.cache, badStep.cache]).toEqual(["no-store", "no-store"]);
   });
 
   it("a lone surrogate in a signed field is a 400, never a 500, on the real backend", async () => {
@@ -306,12 +340,6 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
     expect(reply(await signedPost(route("reminders"), "LENDLOOP_N2C_KEY", N2C_ID, step("sent")))).toEqual({ status: 200, body: {} });
     expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: String(first.execution?.id) })]);
     await mailStays(s.borrowerEmail, s.toolName, 1, 10_000);
-
-    // No report of an overdue-run failure anywhere. (A CLI run's error workflow never gets this far, see runOverdue:
-    // errorRuns above is the load-bearing check; the failing-run control is in the Convex-down test.)
-    const events = convexData<AutomationEvent>("automationEvents").filter((e) => e.kind === "n8n_error" && e.at >= started);
-    expect(events.filter((e) => e.detail.includes(`workflow=${OVERDUE_WORKFLOW} `))).toEqual([]);
-    expect(await opsMail(OVERDUE_WORKFLOW)).toEqual([]);
   });
 });
 

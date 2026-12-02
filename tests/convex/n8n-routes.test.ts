@@ -579,6 +579,10 @@ describe("notificationStep", () => {
     await w.t.run((ctx) => ctx.db.patch(control, { status: "skipped" })); // parked until the end
     const fetches = vi.fn(async () => new Response(null, { status: 200 }));
     vi.stubGlobal("fetch", fetches);
+    // A full C2N config, so a deliver that got past the stale check would fetch instead of stopping at `config`.
+    vi.stubEnv("N8N_WEBHOOK_BASE_URL", "http://n8n:5678/webhook");
+    vi.stubEnv("LENDLOOP_C2N_KEY", "ab".repeat(32));
+    vi.stubEnv("LENDLOOP_C2N_KEY_ID", "c2n-1");
     // The sweep claims attempt 1 for Convex and schedules deliver; deliver hasn't run yet.
     at(T1);
     await w.t.mutation(internal.outbox.sweep, {});
@@ -674,6 +678,24 @@ describe("overdue", () => {
     await w.t.run((ctx) => ctx.db.delete(gone));
     await insertLoan(w, day(-2));
     expect((await list(w)).loans.map((l) => l.borrowerEmail)).toEqual([IDENTITIES.other.email]);
+  });
+
+  it("excludes a loan whose tool row is gone: the count is of listed loans, and it takes no slot of the 200", async () => {
+    const w = await world();
+    const goneTool = await w.t.run((ctx) =>
+      ctx.db.insert("tools", { ownerId: w.users.owner, name: "Gone", category: "power_tools", condition: "good", description: "Deleted", createdAt: T0, updatedAt: T0 }),
+    );
+    const orphan = await insertLoan({ ...w, toolId: goneTool }, day(-7)); // the oldest, so it is scanned first
+    await w.t.run((ctx) => ctx.db.delete(goneTool));
+    const kept = await insertLoan(w, day(-2));
+    expect((await list(w)).loans.map((l) => l.loanId)).toEqual([kept]);
+    // 199 more make 200 listable loans behind the orphan: every one is listed.
+    for (let i = 0; i < 199; i++) await insertLoan(w, day(-1));
+    const full = await list(w, T1 + 1_000);
+    expect(full.loans).toHaveLength(200);
+    expect(full.loans.map((l) => l.loanId)).not.toContain(orphan);
+    const counts = (await auditRows(w.t)).filter((a) => a.action === "n8n.list_overdue").map((a) => a.reason);
+    expect(counts).toEqual(["count=1", "count=200"]);
   });
 
   it("excludes a loan reminded today (sent, or sending under 600 s); includes failed, sending at 600 s or more, and yesterday's sent", async () => {

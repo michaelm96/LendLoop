@@ -53,7 +53,8 @@ export const payload = systemQuery({
     if (recipient.anonymizedAt !== undefined) return skip("recipient_anonymized");
     if (!recipient.email) return skip("no_email");
     const counterparty = await db.get(row.recipientId === loan.lenderId ? loan.borrowerId : loan.lenderId);
-    // Exactly these fields reach n8n (ASVS 14.2.6): the recipient's own email is the only email, and no internal id.
+    // Exactly these fields reach n8n (ASVS 14.2.6): the recipient's own email is the only email, and no internal id is
+    // among them. The envelope eventId (the eventKey) embeds the loan id and, but for an escalation, the recipient's user id.
     return {
       state: "send" as const,
       eventId: row.eventKey,

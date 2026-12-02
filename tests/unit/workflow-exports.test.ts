@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 import vectors from "../fixtures/signing-vectors.json";
 import { LOAN_STATUSES } from "../../convex/lib/domain";
 import { MAX_ATTEMPTS } from "../../convex/lib/outbox";
+import { ROUTE_FIELDS } from "../../convex/lib/routeFields";
 import { WINDOW_MS, buildBody, hmacHex, isoDate, oneOf, parseSigned, text, verifySignature, type FieldCheck } from "../../convex/lib/signing";
 import { vNotificationKind } from "../../convex/schema";
 
@@ -143,22 +144,11 @@ const runNode = (w: Workflow, name: string, r: Run) => {
   return runCode(String(n.parameters.jsCode), n.parameters.mode, r);
 };
 
-// ---- the protocol rules each route applies (convex/http.ts), used as an oracle ----
-const step = oneOf("claim", "sent", "failed");
+// ---- the field checks each route applies: convex/http.ts's own (convex/lib/routeFields.ts), used as an oracle ----
+const ROUTES: Record<string, Record<string, FieldCheck>> = ROUTE_FIELDS;
+// The C2N payload (convex/outbox.ts payload): Verify must accept what Convex sends and nothing else.
 const attemptCheck: FieldCheck = (v) => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= MAX_ATTEMPTS;
 const label = text(1, 100);
-const ROUTES: Record<string, Record<string, FieldCheck>> = {
-  notifications: { step, attempt: attemptCheck },
-  overdue: {},
-  reminders: {
-    loanId: (v) => typeof v === "string" && /^[a-z0-9]{1,64}$/.test(v),
-    forDate: isoDate,
-    step,
-    executionId: (v) => typeof v === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(v),
-  },
-  "automation-errors": { workflow: label, executionId: label, node: label, errorClass: label },
-};
-// The C2N payload (convex/outbox.ts payload): Verify must accept what Convex sends and nothing else.
 const SINGLE_ADDRESS = /^[^\s@<>()[\]\\,;:"\p{Cc}\p{Cf}]+@[^\s@<>()[\]\\,;:"\p{Cc}\p{Cf}]+$/u;
 const C2N_FIELDS: Record<string, FieldCheck> = {
   kind: oneOf(...KINDS),
