@@ -292,7 +292,7 @@ describe("wiring", () => {
   });
 });
 
-describe("wrapper order: getCaller, assertAdmin, humanTiming, adminAction, def.limit, check", () => {
+describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, adminAction, def.limit, check", () => {
   it("names and keys: humanTiming then the function's bucket, keyed by users._id", async () => {
     const t = makeProbeT();
     const users = await seedUsers(t);
@@ -344,28 +344,68 @@ describe("wrapper order: getCaller, assertAdmin, humanTiming, adminAction, def.l
     expect(denies().slice(-2).map((d) => d.reason)).toEqual(["humanTiming retryAfter=1000", "humanTiming retryAfter=1000"]);
   });
 
-  it("anonymous, unprovisioned and suspended callers are refused first and take nothing", async () => {
+  it("anonymous and unprovisioned callers are refused before any limit and take nothing", async () => {
     const t = makeT();
-    const users = await seedUsers(t);
-    await t.run((ctx) => ctx.db.patch(users.other, { suspendedAt: 1, suspendedBy: "operator", suspensionReason: "x" }));
+    await seedUsers(t);
     const spy = vi.spyOn(rateLimiter, "limit");
     for (let i = 0; i < 12; i++) {
       expect(await t.mutation(api.tools.create, toolInput)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
       const ghost = t.withIdentity({ subject: "user_ghost", sts: "active" });
       expect(await ghost.mutation(api.tools.create, toolInput)).toEqual({ ok: false, code: "NOT_PROVISIONED" });
-      expect(await as(t, "other").mutation(api.tools.create, toolInput)).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
     }
     expect(spy).not.toHaveBeenCalled();
   });
 
-  it("a non-admin on an admin mutation gets FORBIDDEN with its audit row every time, and takes nothing", async () => {
-    const t = makeProbeT();
+  // R50: humanTiming is taken as soon as the caller's users row is known, so the deny paths that write an audit row
+  // (suspended, not an admin) are bounded too. Past the burst they are log-only.
+  it("a suspended caller spends humanTiming only: 10 ACCOUNT_SUSPENDED with audit rows, then RATE_LIMITED with none", async () => {
+    const t = makeT();
     const users = await seedUsers(t);
+    await t.run((ctx) => ctx.db.patch(users.other, { suspendedAt: 1, suspendedBy: "operator", suspensionReason: "x" }));
+    const denyRows = async () => (await auditRows(t)).filter((r) => r.actorId === users.other && r.decision === "deny");
     const spy = vi.spyOn(rateLimiter, "limit");
-    for (let i = 0; i < 12; i++) expect(await as(t, "owner").mutation(api.admin.setTrustedLender, { userId: users.other, trusted: true })).toEqual({ ok: false, code: "FORBIDDEN" });
-    expect(spy).not.toHaveBeenCalled();
-    expect((await auditRows(t)).filter((r) => r.action === "admin.users.setTrusted" && r.decision === "deny")).toHaveLength(12);
-    for (let i = 0; i < 10; i++) expect(await as(t, "owner").mutation(probe.allow, { targetId: "x" })).toMatchObject({ ok: true });
+    const call = () => as(t, "other").mutation(api.tools.create, toolInput);
+    tick();
+    for (let i = 0; i < 10; i++) expect(await call()).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
+    expect(await denyRows()).toHaveLength(10);
+    for (let i = 0; i < 5; i++) expect(await call()).toEqual(RL);
+    expect(await denyRows()).toHaveLength(10); // log-only from here
+    expect(lastDeny()).toMatchObject({ fn: "tools.create", actorId: users.other, code: "RATE_LIMITED", reason: "humanTiming retryAfter=1000" });
+    // Only humanTiming: suspension is refused before toolCreate is taken from.
+    expect(spy.mock.calls.map(([, name, opts]) => [name, opts?.key])).toEqual(Array(15).fill(["humanTiming", users.other]));
+    tick(2000);
+    expect(await call()).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" }); // bounded to the refill rate, not locked out
+    expect(await denyRows()).toHaveLength(11);
+  });
+
+  it("a non-admin on an admin mutation spends humanTiming only: 10 FORBIDDEN with audit rows, then RATE_LIMITED with none", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const denyRows = async () => (await auditRows(t)).filter((r) => r.action === "admin.users.setTrusted" && r.decision === "deny");
+    const spy = vi.spyOn(rateLimiter, "limit");
+    const call = () => as(t, "owner").mutation(api.admin.setTrustedLender, { userId: users.other, trusted: true });
+    tick();
+    for (let i = 0; i < 10; i++) expect(await call()).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await denyRows()).toHaveLength(10);
+    for (let i = 0; i < 5; i++) expect(await call()).toEqual(RL);
+    expect(await denyRows()).toHaveLength(10);
+    expect(lastDeny()).toMatchObject({ fn: "admin.users.setTrusted", actorId: users.owner, code: "RATE_LIMITED", reason: "humanTiming retryAfter=1000" });
+    // Only humanTiming: assertAdmin refuses before adminAction is taken from.
+    expect(spy.mock.calls.map(([, name, opts]) => [name, opts?.key])).toEqual(Array(15).fill(["humanTiming", users.owner]));
+  });
+
+  it("a deny from check (FORBIDDEN: requesting one's own tool) spends one humanTiming token, not two", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const toolId = await tool(t, users.owner);
+    const dates = { startDate: addDays(todayUtc(T0), 3), endDate: addDays(todayUtc(T0), 5) };
+    const spy = vi.spyOn(rateLimiter, "limit");
+    tick();
+    for (let i = 0; i < 5; i++) expect(await as(t, "owner").mutation(api.loans.request, { toolId, ...dates })).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(spy.mock.calls.map(([, name]) => name)).toEqual(Array(5).fill(["humanTiming", "loanRequest"]).flat());
+    // 5 tokens left of 10, so exactly 5 more calls pass in the same burst.
+    for (let i = 0; i < 5; i++) expect(await as(t, "owner").mutation(api.tools.update, { toolId, ...toolInput })).toMatchObject({ ok: true });
+    expect(await as(t, "owner").mutation(api.tools.update, { toolId, ...toolInput })).toEqual(RL);
   });
 
   it("a call check refuses still spends its tokens: 10 invalid creates, then a valid one is RATE_LIMITED", async () => {

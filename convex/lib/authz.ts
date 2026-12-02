@@ -27,7 +27,9 @@ export class PendingSessionError extends AppError {
 // completed sign-in, so anything else (missing included) is denied: MFA is enforced here, not only in the UI.
 export const isActiveSession = (identity: UserIdentity) => identity.sts === "active";
 
-export async function getCaller(ctx: { auth: Auth; db: DatabaseReader }): Promise<Doc<"users">> {
+// getCaller without the suspension check: mutations charge humanTiming to the resolved row first, then check
+// suspension (assertNotSuspended), so a suspended caller's denies are rate-limited too (R50).
+export async function resolveCaller(ctx: { auth: Auth; db: DatabaseReader }): Promise<Doc<"users">> {
   const identity = await ctx.auth.getUserIdentity();
   if (identity === null) throw new AppError("UNAUTHENTICATED", "no identity");
   if (!isActiveSession(identity)) throw new PendingSessionError(identity.subject);
@@ -38,7 +40,16 @@ export async function getCaller(ctx: { auth: Auth; db: DatabaseReader }): Promis
   if (user === null) throw new AppError("NOT_PROVISIONED", "identity has no users row");
   // An anonymized row is no account until users.ensure reactivates it, which audits the return (spec §6.8).
   if (user.anonymizedAt !== undefined) throw new AppError("NOT_PROVISIONED", `users row ${user._id} is anonymized`);
-  if (user.suspendedAt !== undefined) throw new SuspendedCallerError(user._id);
+  return user;
+}
+
+export function assertNotSuspended(u: Doc<"users">): void {
+  if (u.suspendedAt !== undefined) throw new SuspendedCallerError(u._id);
+}
+
+export async function getCaller(ctx: { auth: Auth; db: DatabaseReader }): Promise<Doc<"users">> {
+  const user = await resolveCaller(ctx);
+  assertNotSuspended(user);
   return user;
 }
 

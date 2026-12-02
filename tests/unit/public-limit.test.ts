@@ -105,11 +105,22 @@ describe("proxy.ts", () => {
     expect(allow("local", Date.now()).ok).toBe(false);
   });
 
-  it("only GET / is limited: other methods and paths are not counted", async () => {
+  it("HEAD / is limited like GET /, in the same window", async () => {
+    for (let i = 0; i < 30; i++) {
+      expect(await proxy(req("/", { ip: "a" }))).toBeUndefined();
+      expect(await proxy(req("/?page=2", { method: "HEAD", ip: "a" }))).toBeUndefined();
+    }
+    const res = (await proxy(req("/", { method: "HEAD", ip: "a" })))!;
+    expect(res.status).toBe(429);
+    expect(Number(res.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
+    expect((await proxy(req("/", { ip: "a" })))!.status).toBe(429);
+  });
+
+  it("only GET and HEAD / are limited: other methods and paths are not counted", async () => {
     for (let i = 0; i < 70; i++) {
       expect(await proxy(req("/", { method: "POST", ip: "a" }))).toBeUndefined();
       expect(await proxy(req("/about", { ip: "a" }))).toBeUndefined();
-      expect(await proxy(req("/?page=2", { method: "HEAD", ip: "a" }))).toBeUndefined();
+      expect(await proxy(req("/about", { method: "HEAD", ip: "a" }))).toBeUndefined();
     }
     expect(allow("a", Date.now())).toEqual(OK); // none of those 210 requests counted
   });

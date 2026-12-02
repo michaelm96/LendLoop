@@ -11,8 +11,8 @@ const isProtected = createRouteMatcher([
 ]);
 
 export default clerkMiddleware(async (auth, req) => {
-  // The public page renders for anyone, so it is limited per client IP (lib/publicLimit.ts).
-  if (req.method === "GET" && req.nextUrl.pathname === "/") {
+  // The public page renders for anyone, so it is limited per client IP (lib/publicLimit.ts). HEAD renders like GET.
+  if ((req.method === "GET" || req.method === "HEAD") && req.nextUrl.pathname === "/") {
     const { ok, retryAfterSec } = allow(clientIp(req.headers.get("x-forwarded-for")), Date.now());
     if (!ok) {
       return new NextResponse("Too Many Requests", {

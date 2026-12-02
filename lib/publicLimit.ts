@@ -1,6 +1,7 @@
 // The public page's limit (ASVS 2.4.1): 60 requests a minute per client IP, as a fixed window from each IP's first request.
-// shortcut: in-memory, per process; production uses an edge or WAF rate limit. x-forwarded-for is client-supplied, so
-// its first hop is trusted only behind a proxy that sets it; exposed directly, a client can pick its own key.
+// shortcut: in-memory, per process; production uses an edge or WAF rate limit. x-forwarded-for is client-controlled
+// unless a proxy you control overwrites it (proxies that append, like nginx, ALB or Cloudflare, leave the client's
+// first hop in place), so this limit can be bypassed by spoofing the header.
 const WINDOW_MS = 60_000;
 const MAX_PER_WINDOW = 60;
 const MAX_KEYS = 10_000;

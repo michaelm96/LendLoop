@@ -25,7 +25,7 @@ import {
 } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
-import { PendingSessionError, SuspendedCallerError, assertAdmin, getCaller, isActiveSession } from "./authz";
+import { PendingSessionError, SuspendedCallerError, assertAdmin, assertNotSuspended, getCaller, isActiveSession, resolveCaller } from "./authz";
 import { todayUtc } from "./dates";
 import { AppError, type ErrorCode, type Result } from "./errors";
 import { rateLimiter, type LimitName } from "./limits";
@@ -152,8 +152,10 @@ async function limit(ctx: MutationCtx, name: LimitName, key: string): Promise<vo
 
 // check (reader-only) decides; run (writer) acts. A deny commits only its audit row, because check
 // had nothing it could write with. Non-AppError throws propagate (foreign ConvexErrors masked):
-// rollback, generic client error. Limits run once the caller is known and before check, so a limited call reads no
-// target; a call check denies has still spent its tokens, and a call that rolls back gets them back.
+// rollback, generic client error. humanTiming is taken as soon as the caller's users row is resolved, before the
+// suspension and admin checks, so every deny that writes an audit row is bounded too (R50). The other limits follow
+// the admin check. All limits run before check, so a limited call reads no target; a call any later step denies has
+// still spent its tokens, and a call that rolls back gets them back.
 function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
   kind: string,
   admin: boolean,
@@ -168,11 +170,12 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
       const db = readOnly(ctx.db);
       let user: Doc<"users"> | undefined;
       let plan: P;
-      // Only getCaller, assertAdmin and check may deny. An AppError from run is a bug and must roll back.
+      // Only the caller checks, the limits and check may deny. An AppError from run is a bug and must roll back.
       try {
-        user = await getCaller({ auth: ctx.auth, db });
-        if (admin) assertAdmin(user);
+        user = await resolveCaller({ auth: ctx.auth, db });
         await limit(ctx, "humanTiming", user._id);
+        assertNotSuspended(user);
+        if (admin) assertAdmin(user);
         if (admin) await limit(ctx, "adminAction", user._id);
         if (def.limit) await limit(ctx, def.limit, user._id);
         plan = await def.check({ db, user, now, today }, args);

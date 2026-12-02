@@ -4,6 +4,9 @@
 import { HOUR, MINUTE, RateLimiter, type RateLimitConfig } from "@convex-dev/rate-limiter";
 import { components } from "../_generated/api";
 
+// A fixed window starts at a random offset per key and refills fully at each boundary, so up to 2x `rate` can pass in
+// a short burst across a boundary; the guarantee is at most `rate` per window. The random start is kept on purpose:
+// a shared start would line every user's boundary up at the same instant.
 export const RATE_LIMITS = {
   humanTiming: { kind: "token bucket", rate: 60, period: MINUTE, capacity: 10 }, // every user and admin mutation
   toolCreate: { kind: "fixed window", rate: 10, period: HOUR },
