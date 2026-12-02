@@ -80,6 +80,18 @@ async function oneEmail(to: string, subject: string, timeoutMs = 120_000) {
   return m;
 }
 
+// F-12: the party's loan row shows `text` in its automation activity. A bounded poll that reloads the page each time, so
+// the text comes from a fresh query, not only from the live subscription. One probe takes at most 15 s (10 s load +
+// 5 s for the row); `until` may pass its deadline check just before 30 s, sleep 2 s, then probe once more: 47 s per call.
+const ACTIVITY_POLL_MS = 30_000;
+const rowShows = (page: Page, path: "/incoming" | "/requests", tool: Tool, text: string) =>
+  until(`${path} to show "${text}" on ${tool.name}`, ACTIVITY_POLL_MS, async () => {
+    await page.goto(path, { timeout: 10_000 });
+    const row = page.getByRole("main").getByRole("listitem").filter({ hasText: tool.name });
+    const shown = await row.textContent({ timeout: 5_000 }).catch(() => null);
+    return shown?.includes(text) ? true : undefined;
+  });
+
 const delivered = (loanId: string, kind: string) =>
   until(`the ${kind} row to be delivered`, 60_000, () => {
     const rows = outboxFor(loanId, kind);
@@ -87,7 +99,9 @@ const delivered = (loanId: string, kind: string) =>
   });
 
 test("request then approve: one email each, to the right person, naming the tool and the other party only", async ({ as }) => {
-  test.setTimeout(420_000); // poll bounds: 2 x (120 s email + 60 s delivered) + 2 x 10 s holds = 380 s, plus the UI
+  // poll bounds: 2 x (120 s email + 60 s delivered) + 2 x 10 s holds + 2 x 47 s activity rows (30 s poll + 2 s sleep +
+  // 15 s last probe) = 474 s, plus the UI = 510 s
+  test.setTimeout(510_000);
   const [lender, borrower] = [runUser(LENDER), runUser(BORROWER)];
   const lenderPage = await as(LENDER);
   const tool = await lenderTool(lenderPage, "Notify Happy Saw");
@@ -98,11 +112,13 @@ test("request then approve: one email each, to the right person, naming the tool
   expect(created.Text).toContain(`${borrower.firstName} would like to borrow your ${tool.name} from ${addDays(tool.today, 1)} to ${addDays(tool.today, 2)}.`);
   const [loan] = await myLoans(borrowerPage, tool);
   await delivered(loan.id, "request_created");
+  await rowShows(lenderPage, "/incoming", tool, "Lender notified"); // F-12, after the real n8n delivery
 
   await act(lenderPage, "/incoming", tool, /^Approve/, "Request approved.");
   const approved = await oneEmail(borrower.email, `Your request for ${tool.name} was approved`);
   expect(approved.Text).toContain(`${lender.firstName} approved your request to borrow ${tool.name}`);
   await delivered(loan.id, "request_approved");
+  await rowShows(borrowerPage, "/requests", tool, "Borrower notified");
   // Held, not counted once: a duplicate send would land after the row is delivered.
   await mailStays(borrower.email, tool.name, 1, 10_000);
   await mailStays(lender.email, tool.name, 1, 10_000); // nothing more to the lender

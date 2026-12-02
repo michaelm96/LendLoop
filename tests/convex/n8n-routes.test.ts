@@ -7,6 +7,7 @@ import type { Doc, Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
 import { BACKOFF_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS } from "../../convex/lib/outbox";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, WINDOW_MS, buildBody, hmacHex } from "../../convex/lib/signing";
+import { EDGE_ADDRESSES, REFUSED_ADDRESSES } from "../fixtures/addresses";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Users } from "./setup";
 
 const T0 = Date.UTC(2026, 11, 10, 12); // seeding happens here: today = 2026-12-10
@@ -543,6 +544,34 @@ describe("notificationStep", () => {
       const events = await all(w.t, "automationEvents");
       expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: reason })]);
       expect(await get(w.t, id)).toEqual({ ...row, status: "skipped", attempts: 2, lastError: reason, nextAttemptAt: events[0].at });
+    });
+
+    // R36: an address stored before users.ensure applied n8n's rule. The claim refuses it as no_email, as payload does, so
+    // n8n never sends to it and Verify never answers it with a 401 that reads as a key fault.
+    it.each(REFUSED_ADDRESSES)("a stored address n8n refuses (%s): the late claim → send:false skip=no_email; the next sweep skips it", async (_l, email) => {
+      const { w, loanId, id, eventKey, row } = await lateClaim("request_approved", "other");
+      await w.t.run((ctx) => ctx.db.patch(w.users.other, { email }));
+      const before = await snapshot(w.t, DOMAIN);
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(row);
+      expect(await snapshot(w.t, DOMAIN)).toEqual(before);
+      expect(await reasonsOf(w.t, "claim")).toEqual([["outbox", "attempt=1 granted=false skip=no_email", "allow"]]);
+      at(Math.ceil(row.nextAttemptAt));
+      await w.t.mutation(internal.outbox.sweep, {});
+      vi.runOnlyPendingTimers();
+      await w.t.finishInProgressScheduledFunctions();
+      const events = await all(w.t, "automationEvents");
+      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: "no_email" })]);
+      expect(await get(w.t, id)).toEqual({ ...row, status: "skipped", attempts: 2, lastError: "no_email", nextAttemptAt: events[0].at });
+    });
+
+    it.each(EDGE_ADDRESSES)("control: a stored address at the edge of n8n's rule (%s): the late claim → send:true", async (_l, email) => {
+      const { w, id, eventKey, row } = await lateClaim("request_approved", "other");
+      await w.t.run((ctx) => ctx.db.patch(w.users.other, { email }));
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      expect(await get(w.t, id)).toEqual({ ...row, status: "sending", nextAttemptAt: T1 + 1_000 + SEND_LEASE_MS, claimedAttempt: 1 });
     });
 
     it.each([

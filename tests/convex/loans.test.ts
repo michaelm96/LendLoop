@@ -4,6 +4,7 @@ import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import type { NotificationKind } from "../../convex/schema";
 import { TERMINAL_STATUSES } from "../../convex/lib/domain";
+import { ACTIVITY_SCAN } from "../../convex/lib/dto";
 import { enqueueNotification } from "../../convex/lib/notify";
 import { IDENTITIES, auditRows, makeT, seedUsers, type T } from "./setup";
 
@@ -937,6 +938,7 @@ describe("views: myRequests and incoming", () => {
       endDate: e,
       status,
       phase,
+      activity: [], // no automation events seeded; the "activity (F-12)" block covers it
     });
     const mine = await act(t, "borrower").query(api.loans.myRequests, page(10));
     expect(mine.isDone).toBe(true);
@@ -1043,6 +1045,114 @@ describe("views: myRequests and incoming", () => {
     await setSuspended(t, ids.borrower, 5);
     expect(await denyCode(act(t, "borrower").query(api.loans.myRequests, page(5)))).toEqual({ code: "ACCOUNT_SUSPENDED" });
     expect(await denyCode(act(t, "borrower").query(api.loans.incoming, page(5)))).toEqual({ code: "ACCOUNT_SUSPENDED" });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// F-12: each loan row's automation activity. Parties see only the party-safe kinds, newest first, at most 5, kind and
+// time only (ASVS 8.2.3 projection; 14.2.6: never a detail, never an email).
+describe("views: activity (F-12)", () => {
+  const FAILURE_KINDS = ["notification_dead", "notification_skipped", "reminder_failed", "escalation_skipped", "n8n_error", "overdue_capped"];
+  // Inserted in order, so _creationTime (the by_loan order) and `at` rise together, as they do in production.
+  const addEvents = (t: T, loanId: Id<"loans"> | undefined, events: [kind: string, at: number][], detail = "seeded") =>
+    t.run(async (ctx) => {
+      for (const [kind, at] of events) await ctx.db.insert("automationEvents", { ...(loanId ? { loanId } : {}), kind, source: "convex", detail, at });
+    });
+  const activityOf = async (t: T, p: P, loanId: Id<"loans">) => {
+    const view = p === "lender" ? api.loans.incoming : api.loans.myRequests;
+    return (await act(t, p).query(view, page(50))).page.find((l) => l.id === loanId)?.activity;
+  };
+  // Both parties see the same activity: it is the loan's, not the caller's.
+  const bothSee = async (t: T, loanId: Id<"loans">) => {
+    const [lender, borrower] = [await activityOf(t, "lender", loanId), await activityOf(t, "borrower", loanId)];
+    expect(lender).toEqual(borrower);
+    return lender;
+  };
+
+  it("is empty when the loan has no events, even with events on another loan and loan-less events", async () => {
+    const { t, seed } = await setup();
+    const quiet = await seed("approved", "2026-12-12", "2026-12-14");
+    const busy = await seed("requested", "2026-12-20", "2026-12-22");
+    await addEvents(t, busy, [["lender_notified", 1_000]]);
+    await addEvents(t, undefined, [["overdue_capped", 2_000], ["n8n_error", 3_000]]);
+    expect(await bothSee(t, quiet)).toEqual([]);
+    expect(await bothSee(t, busy)).toEqual([{ kind: "lender_notified", at: 1_000 }]);
+  });
+
+  it("lists the party-safe kinds newest first, with kind and at only", async () => {
+    const { t, seed } = await setup();
+    const id = await seed("approved", "2026-12-01", "2026-12-09");
+    await addEvents(t, id, [["lender_notified", 1_000], ["borrower_notified", 2_000], ["reminder_sent", 3_000]]);
+    const activity = await bothSee(t, id);
+    expect(activity).toEqual([
+      { kind: "reminder_sent", at: 3_000 },
+      { kind: "borrower_notified", at: 2_000 },
+      { kind: "lender_notified", at: 1_000 },
+    ]);
+    for (const a of activity!) expect(Object.keys(a).sort()).toEqual(["at", "kind"]);
+  });
+
+  it("holds at most 5: exactly 5 are all shown; a 6th drops the oldest", async () => {
+    const { t, seed } = await setup();
+    const id = await seed("approved", "2026-12-01", "2026-12-09");
+    await addEvents(t, id, [1, 2, 3, 4, 5].map((n): [string, number] => ["reminder_sent", n * 1_000]));
+    expect((await bothSee(t, id))!.map((a) => a.at)).toEqual([5_000, 4_000, 3_000, 2_000, 1_000]);
+    await addEvents(t, id, [["borrower_notified", 6_000]]);
+    expect((await bothSee(t, id))!.map((a) => a.at)).toEqual([6_000, 5_000, 4_000, 3_000, 2_000]);
+  });
+
+  it("never shows a failure, ops or unknown kind (an allow-list), whatever its detail", async () => {
+    const { t, seed } = await setup();
+    const id = await seed("approved", "2026-12-01", "2026-12-09");
+    await addEvents(t, id, [["lender_notified", 1_000]]);
+    // kind is v.string(): a kind written later, or a step name like reminder_claim, must not reach a party by default.
+    const others = [...FAILURE_KINDS, "reminder_claim", "notified", "LENDER_NOTIFIED", "lender_notified ", ""];
+    await addEvents(t, id, others.map((k, i): [string, number] => [k, 2_000 + i]), `attempts=6 lastError=http_401 ${IDENTITIES.owner.email}`);
+    expect(await bothSee(t, id)).toEqual([{ kind: "lender_notified", at: 1_000 }]);
+  });
+
+  it("the kind filter runs before the 5-entry limit: 10 newer failure events can't crowd out 5 activity events", async () => {
+    const { t, seed } = await setup();
+    const id = await seed("approved", "2026-12-01", "2026-12-09");
+    await addEvents(t, id, [1, 2, 3, 4, 5].map((n): [string, number] => ["lender_notified", n]));
+    await addEvents(t, id, Array.from({ length: 10 }, (_, i): [string, number] => [FAILURE_KINDS[i % FAILURE_KINDS.length], 100 + i]));
+    expect((await bothSee(t, id))!.map((a) => a.at)).toEqual([5, 4, 3, 2, 1]);
+  });
+
+  // The documented shortcut (convex/lib/dto.ts): the read is bounded to the loan's ACTIVITY_SCAN newest events.
+  it(`the read is bounded: an activity event behind ${ACTIVITY_SCAN - 1} newer failure events is shown, behind ${ACTIVITY_SCAN} it is not`, async () => {
+    const { t, seed } = await setup();
+    const id = await seed("approved", "2026-12-01", "2026-12-09");
+    await addEvents(t, id, [["reminder_sent", 1]]);
+    await addEvents(t, id, Array.from({ length: ACTIVITY_SCAN - 1 }, (_, i): [string, number] => ["n8n_error", 100 + i]));
+    expect(await bothSee(t, id)).toEqual([{ kind: "reminder_sent", at: 1 }]);
+    await addEvents(t, id, [["n8n_error", 1_000]]);
+    expect(await bothSee(t, id)).toEqual([]);
+  });
+
+  it("a non-party sees no activity: the loan is in none of their views, and the existing paths still answer NOT_FOUND", async () => {
+    const { t, seed } = await setup();
+    const id = await seed("requested", "2026-12-12", "2026-12-14");
+    await addEvents(t, id, [["lender_notified", 1_000]]);
+    for (const p of ["stranger", "admin"] as const) {
+      for (const view of [api.loans.myRequests, api.loans.incoming]) expect((await act(t, p).query(view, page(50))).page).toEqual([]);
+      expect(await run(t, p, "cancel", id)).toEqual({ ok: false, code: "NOT_FOUND" });
+      expect(await run(t, p, "approve", id)).toEqual({ ok: false, code: "NOT_FOUND" });
+    }
+    expect(await bothSee(t, id)).toEqual([{ kind: "lender_notified", at: 1_000 }]); // control: the parties do see it
+  });
+
+  it("no event detail or email reaches either party's view", async () => {
+    const { t, seed } = await setup();
+    const id = await seed("approved", "2026-12-01", "2026-12-09");
+    await addEvents(t, id, [["lender_notified", 1_000], ["borrower_notified", 2_000], ["reminder_sent", 3_000]], `DETAIL-SENTINEL ${IDENTITIES.other.email}`);
+    const views = [await act(t, "borrower").query(api.loans.myRequests, page(10)), await act(t, "lender").query(api.loans.incoming, page(10))];
+    expect(views.map((v) => v.page[0].activity.length)).toEqual([3, 3]);
+    const json = JSON.stringify(views);
+    expect(json).not.toContain("DETAIL-SENTINEL");
+    expect(json).not.toContain("@");
+    expect(json).not.toContain('"detail"');
+    expect(json).not.toContain('"source"');
   });
 });
 

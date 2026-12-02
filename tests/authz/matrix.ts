@@ -210,7 +210,7 @@ export const MATRIX: Row[] = [
   {
     fn: "loans.myRequests",
     kind: "query",
-    rule: "Provisioned, non-suspended caller. Only loans where the caller is the borrower, newest first, with the lender as counterparty (display name and trustedLender, never email); page size clamped to 1-50.",
+    rule: "Provisioned, non-suspended caller. Only loans where the caller is the borrower, newest first, with the lender as counterparty (display name and trustedLender, never email); page size clamped to 1-50. Each loan carries its automation activity: up to 5 of its newest lender_notified, borrower_notified and reminder_sent events (an allow-list), kind and time only, never a failure kind or an event's detail.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "allow",
@@ -220,7 +220,7 @@ export const MATRIX: Row[] = [
   {
     fn: "loans.incoming",
     kind: "query",
-    rule: "Provisioned, non-suspended caller. Only loans where the caller is the lender, newest first, with the borrower as counterparty (display name and trustedLender, never email); page size clamped to 1-50.",
+    rule: "Provisioned, non-suspended caller. Only loans where the caller is the lender, newest first, with the borrower as counterparty (display name and trustedLender, never email); page size clamped to 1-50. Each loan carries the same automation activity as in loans.myRequests.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "allow",
@@ -296,6 +296,16 @@ export const MATRIX: Row[] = [
     other: "deny:FORBIDDEN",
     admin: "allow",
     invoke: (t, who, fx) => caller(t, who).query(api.admin.confirmSuspended, { userId: fx.users.owner }),
+  },
+  {
+    fn: "admin.automationHealth",
+    kind: "query",
+    rule: `${ADMIN_ONLY} No arguments. Counts outbox rows pending and dead, each reading at most 1001 rows (the UI shows 1000+), and lists the 20 newest automation events of the failure and ops kinds (notification_dead, notification_skipped, reminder_failed, escalation_skipped, n8n_error, overdue_capped): kind, time, loan id if any, and the event's non-PII detail. Outbox rows are counted, never listed, so no row's lastError is shown. Never email or a name.`,
+    anonymous: "deny:UNAUTHENTICATED",
+    owner: "deny:FORBIDDEN",
+    other: "deny:FORBIDDEN",
+    admin: "allow",
+    invoke: (t, who) => caller(t, who).query(api.admin.automationHealth, {}),
   },
 ];
 

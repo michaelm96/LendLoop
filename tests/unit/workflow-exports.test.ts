@@ -6,7 +6,9 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import vectors from "../fixtures/signing-vectors.json";
+import { EDGE_ADDRESSES, REFUSED_ADDRESSES } from "../fixtures/addresses";
 import { LOAN_STATUSES } from "../../convex/lib/domain";
+import { SINGLE_ADDRESS, isRecipientAddress } from "../../convex/lib/email";
 import { MAX_ATTEMPTS } from "../../convex/lib/outbox";
 import { ROUTE_FIELDS } from "../../convex/lib/routeFields";
 import { WINDOW_MS, buildBody, hmacHex, isoDate, oneOf, parseSigned, text, verifySignature, type FieldCheck } from "../../convex/lib/signing";
@@ -149,7 +151,7 @@ const ROUTES: Record<string, Record<string, FieldCheck>> = ROUTE_FIELDS;
 // The C2N payload (convex/outbox.ts payload): Verify must accept what Convex sends and nothing else.
 const attemptCheck: FieldCheck = (v) => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= MAX_ATTEMPTS;
 const label = text(1, 100);
-const SINGLE_ADDRESS = /^[^\s@<>()[\]\\,;:"\p{Cc}\p{Cf}]+@[^\s@<>()[\]\\,;:"\p{Cc}\p{Cf}]+$/u;
+// Verify's own check, modelled exactly (code points); SINGLE_ADDRESS is Convex's, pinned equal to Verify's below (R36).
 const C2N_FIELDS: Record<string, FieldCheck> = {
   kind: oneOf(...KINDS),
   recipientEmail: (v) => text(3, 254)(v) && SINGLE_ADDRESS.test(v as string),
@@ -913,5 +915,48 @@ describe("Split loans (overdue)", () => {
     const p = node(wf(OVERDUE), "Split loans").parameters;
     expect(p).toMatchObject({ fieldToSplitOut: "loans", include: "selectedOtherFields", fieldsToInclude: "forDate", options: { destinationFieldName: "loan" } });
     expect(outputs(wf(OVERDUE), "List overdue")[0].map((e) => e.node)).toEqual(["Split loans"]);
+  });
+});
+
+// R36: one recipient rule. Convex (users.ensure, then deliverability before every send) applies the rule both n8n
+// nodes apply, so an address Convex stores is one n8n sends to, never a 401 from Verify that reads as a key fault.
+describe("one recipient rule, shared with convex/lib/email.ts (R36)", () => {
+  const declared = (w: Workflow, name: string) => {
+    const m = /^const SINGLE_ADDRESS = \/(.+)\/([a-z]*);$/m.exec(String(node(w, name).parameters.jsCode));
+    return m && { source: m[1], flags: m[2] };
+  };
+  const NODES = [
+    [NOTIFY, "Verify"],
+    [OVERDUE, "Compose"],
+  ] as const;
+
+  it.each(NODES)("%s's %s declares Convex's SINGLE_ADDRESS, source and flags", (id, name) => {
+    expect(declared(wf(id), name)).toEqual({ source: SINGLE_ADDRESS.source, flags: SINGLE_ADDRESS.flags });
+  });
+  it("the length bounds: Verify 3-254 code points, Compose at most 254 UTF-16 units", () => {
+    expect(String(node(wf(NOTIFY), "Verify").parameters.jsCode)).toContain("recipientEmail: (v) => text(3, 254)(v) && SINGLE_ADDRESS.test(v),");
+    expect(String(node(wf(OVERDUE), "Compose").parameters.jsCode)).toContain("loan.borrowerEmail.length > 254 || !SINGLE_ADDRESS.test(loan.borrowerEmail)");
+  });
+
+  // Run against the nodes themselves: Convex accepts an address exactly when Verify and Compose both would.
+  const composeAccepts = async (borrowerEmail: string) => {
+    const item = { json: { ...SPLIT_ITEM, loan: { ...LOAN, borrowerEmail } } };
+    return runNode(wf(OVERDUE), "Compose", { input: [{ json: { send: true } }], nodes: { "Split loans": [item] } }).then(
+      () => true,
+      () => false,
+    );
+  };
+  const SAMPLES: [label: string, accepted: boolean, address: string][] = [
+    ...REFUSED_ADDRESSES.map(([l, a]): [string, boolean, string] => [l, false, a]),
+    ...EDGE_ADDRESSES.map(([l, a]): [string, boolean, string] => [l, true, a]),
+    ["2 characters", false, "a@"],
+    ["a lone surrogate", false, `pat${String.fromCharCode(0xd800)}@example.test`],
+    ["254 ASCII characters", true, `${"a".repeat(241)}@example.test`],
+    ["255 ASCII characters", false, `${"a".repeat(242)}@example.test`],
+    ["the E2E fixtures' shape (a plus tag)", true, "e2e-lender-run1+clerk_test@example.com"],
+  ];
+  it.each(SAMPLES)("%s: accepted=%s by Convex, Verify and Compose alike", async (_l, ok, address) => {
+    const verify = (await signed(c2nBody({ recipientEmail: address }))).valid === true;
+    expect([isRecipientAddress(address), verify && (await composeAccepts(address))]).toEqual([ok, ok]);
   });
 });

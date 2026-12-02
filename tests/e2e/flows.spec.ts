@@ -122,9 +122,11 @@ test("non-admin cannot open admin data", async ({ as }) => {
   const page1 = { paginationOpts: { numItems: 10, cursor: null } };
   expect(await deniedCode(borrower.query(api.admin.listLoans, page1))).toBe("FORBIDDEN");
   expect(await deniedCode(borrower.query(api.admin.listUsers, page1))).toBe("FORBIDDEN");
+  expect(await deniedCode(borrower.query(api.admin.automationHealth, {}))).toBe("FORBIDDEN");
   // Control: the same query as the admin returns data.
   const admin = convexAs(await tokenOf(await as("admin")));
   expect(Array.isArray((await admin.query(api.admin.listLoans, page1)).page)).toBe(true);
+  expect(await admin.query(api.admin.automationHealth, {})).toEqual({ pending: expect.any(Number), dead: expect.any(Number), recent: expect.any(Array) });
 });
 
 test("concurrent approvals: exactly one wins", async ({ as }) => {
@@ -334,6 +336,8 @@ test("no serious accessibility violations", async ({ as }) => {
     const page = await as(role, path);
     // Scan real content, not the loading state.
     await expect(page.getByRole("heading", { level: 1 })).toBeVisible();
+    // F-13: the admin page's Automation health section is on the page, so the scan covers it.
+    if (path === "/admin") await expect(page.getByRole("heading", { level: 2, name: "Automation health" })).toBeVisible();
     await expect(page.getByText("Loading…")).toHaveCount(0);
     const { violations } = await new AxeBuilder({ page }).analyze();
     const serious = violations

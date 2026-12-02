@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConvexError } from "convex/values";
 import { api } from "../../convex/_generated/api";
+import { EDGE_ADDRESSES, REFUSED_ADDRESSES } from "../fixtures/addresses";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 
 // Freeze only Date so exact timestamps are deterministic; convex-test still needs real setTimeout.
@@ -158,11 +159,24 @@ describe("display name and email cleaning", () => {
     ["two ats", "a@b@c", undefined],
     ["bidi", "pat\u202e@example.test", undefined],
     ["non-string", 7, undefined],
+    // R36: the one rule n8n applies, so a stored address is one n8n sends to.
+    ["2 characters (one under the minimum)", "a@", undefined],
+    ["a lone surrogate", `pat${String.fromCharCode(0xd800)}@example.test`, undefined],
+    ...REFUSED_ADDRESSES.map(([label, a]): [string, unknown, undefined] => [`refused by n8n: ${label}`, a, undefined]),
+    ...EDGE_ADDRESSES.map(([label, a]): [string, unknown, string] => [`kept: ${label}`, a, a]),
   ];
   it.each(emails)("email: %s", async (_label, email, expected) => {
     const t = makeT();
     await ensureAs(t, { subject: "user_e", name: "E", email });
     expect((await userBySubject(t, "user_e"))!.email).toBe(expected);
+  });
+
+  it("R36: re-syncing with an address n8n refuses clears the stored one (it is stored as no email)", async () => {
+    const t = makeT();
+    await ensureAs(t, { subject: "user_e", name: "E", email: "pat@example.test" });
+    expect((await userBySubject(t, "user_e"))!.email).toBe("pat@example.test");
+    await ensureAs(t, { subject: "user_e", name: "E", email: '"pat"@example.test' });
+    expect(await userBySubject(t, "user_e")).not.toHaveProperty("email");
   });
 });
 

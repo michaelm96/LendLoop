@@ -20,6 +20,7 @@ import type * as lib_cascade from "../lib/cascade.js";
 import type * as lib_dates from "../lib/dates.js";
 import type * as lib_domain from "../lib/domain.js";
 import type * as lib_dto from "../lib/dto.js";
+import type * as lib_email from "../lib/email.js";
 import type * as lib_errors from "../lib/errors.js";
 import type * as lib_functions from "../lib/functions.js";
 import type * as lib_log from "../lib/log.js";
@@ -53,6 +54,7 @@ declare const fullApi: ApiFromModules<{
   "lib/dates": typeof lib_dates;
   "lib/domain": typeof lib_domain;
   "lib/dto": typeof lib_dto;
+  "lib/email": typeof lib_email;
   "lib/errors": typeof lib_errors;
   "lib/functions": typeof lib_functions;
   "lib/log": typeof lib_log;

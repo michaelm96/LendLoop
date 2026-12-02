@@ -1,6 +1,7 @@
 import { writeAudit } from "./lib/audit";
 import { LIMITS } from "./lib/domain";
 import { toMe } from "./lib/dto";
+import { isRecipientAddress } from "./lib/email";
 import { AppError } from "./lib/errors";
 import { identityMutation, userQuery } from "./lib/functions";
 import { cleanText } from "./lib/validation";
@@ -17,10 +18,10 @@ function displayNameFrom(raw: unknown): string {
   }
 }
 
-// The email later becomes an n8n recipient, so even a signed claim is shape-checked (no CR/LF, controls, bidi).
-const EMAIL = /^[^\s@\p{Cc}\p{Cf}]+@[^\s@\p{Cc}\p{Cf}]+$/u;
+// The email later becomes an n8n recipient, so even a signed claim must pass n8n's own rule (R36); anything else is
+// stored as no email.
 function emailFrom(raw: unknown): string | undefined {
-  return typeof raw === "string" && raw.length <= 254 && EMAIL.test(raw) ? raw : undefined;
+  return isRecipientAddress(raw) ? raw : undefined;
 }
 
 export const ensure = identityMutation({

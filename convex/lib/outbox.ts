@@ -3,6 +3,7 @@
 // mutation (ASVS 2.3.3).
 import type { DatabaseReader, DatabaseWriter } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
+import { isRecipientAddress } from "./email";
 import { log } from "./log";
 
 export const BACKOFF_MS = [60_000, 300_000, 1_800_000, 7_200_000, 21_600_000];
@@ -69,7 +70,8 @@ export async function deliverability(
   const recipient = await db.get(row.recipientId);
   if (recipient === null) return "recipient_missing";
   if (recipient.anonymizedAt !== undefined) return "recipient_anonymized";
-  if (!recipient.email) return "no_email";
+  // An address stored before users.ensure applied n8n's rule is no address either (R36): Verify would refuse it.
+  if (!isRecipientAddress(recipient.email)) return "no_email";
   // An escalation waits in the outbox (backoff, sweep) after the daily job enqueued it, so it is re-checked here: the
   // loan may have closed, or the lender been suspended, since (Decision 4; ASVS 2.3.1). Other kinds still go (R24).
   if (row.kind === "overdue_escalation") {

@@ -3,6 +3,7 @@ import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import { BACKOFF_MS, FETCH_TIMEOUT_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS, SWEEP_BATCH, markFailed, retryDelay, type LastError } from "../../convex/lib/outbox";
 import { SIGNATURE_HEADER, hmacHex } from "../../convex/lib/signing";
+import { EDGE_ADDRESSES, REFUSED_ADDRESSES } from "../fixtures/addresses";
 import { IDENTITIES, as, makeT, seedUsers, type T, type Users } from "./setup";
 
 const T0 = Date.UTC(2026, 11, 10, 12); // today = 2026-12-10
@@ -257,6 +258,19 @@ describe("payload", () => {
     await userPatch(t, users.owner, { email: "" });
     expect(await payload(t, id, 1)).toEqual({ state: "skip", reason: "no_email" });
   });
+
+  // R36: an address stored before users.ensure applied n8n's rule would come back from n8n's Verify as a 401, which
+  // reads as a key fault. It is no address at all, so the row skips with the existing reason.
+  it.each(REFUSED_ADDRESSES)("a stored address n8n refuses is no_email: %s", async (_l, email) => {
+    const { t, users, id } = await claimed();
+    await userPatch(t, users.owner, { email });
+    expect(await payload(t, id, 1)).toEqual({ state: "skip", reason: "no_email" });
+  });
+  it.each(EDGE_ADDRESSES)("a stored address at the edge of n8n's rule still sends: %s", async (_l, email) => {
+    const { t, users, id } = await claimed();
+    await userPatch(t, users.owner, { email });
+    expect(await payload(t, id, 1)).toMatchObject({ state: "send", fields: { recipientEmail: email } });
+  });
 });
 
 describe("skips", () => {
@@ -290,6 +304,17 @@ describe("skips", () => {
     expect(calls).toEqual([]);
     expect(await rowOf(t, id)).toEqual(before);
     expect(await events(t)).toHaveLength(1);
+  });
+
+  it("R36: a stored address n8n refuses is skipped as no_email through the sweep, without fetching", async () => {
+    const { t, users, id, loanId } = await setup();
+    await t.run((ctx) => ctx.db.patch(users.owner, { email: '"pat"@example.test' }));
+    const calls = stubFetch(status(200));
+    await sweepAndDeliver(t);
+    expect(calls).toEqual([]);
+    const [ev] = await events(t);
+    expect(await events(t)).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: "no_email" })]);
+    expect(await rowOf(t, id)).toMatchObject({ status: "skipped", attempts: 1, lastError: "no_email", nextAttemptAt: ev.at });
   });
 
   it("a skipped settle applies only to a pending row on the same attempt", async () => {

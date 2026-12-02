@@ -257,6 +257,7 @@ const ADMIN_FNS: { fn: string; action: string; kind: "query" | "mutation"; invok
   { fn: "suspendUser", action: "admin.users.suspend", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.suspendUser, { userId: fx.ids.owner, reason: "spam" }) },
   { fn: "unsuspendUser", action: "admin.users.unsuspend", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.unsuspendUser, { userId: fx.ids.b2 }) },
   { fn: "confirmSuspended", action: "admin.users.confirmSuspended", kind: "query", invoke: (c, fx) => c.query(api.admin.confirmSuspended, { userId: fx.ids.b2 }) },
+  { fn: "automationHealth", action: "admin.automation_health", kind: "query", invoke: (c) => c.query(api.admin.automationHealth, {}) },
 ];
 
 describe.each(ADMIN_FNS)("admin.$fn by caller", (f) => {
@@ -543,6 +544,160 @@ describe("admin.listLoans", () => {
     for (let i = 0; i < 51; i++) await seedLoan(t, drill, ids.other, "declined", 3, 4);
     expect((await act(t, "admin").query(api.admin.listLoans, page(500))).page).toHaveLength(50);
     expect((await act(t, "admin").query(api.admin.listLoans, page(0))).page).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// F-13: automation health. Outbox rows are counted, never listed (a delivered row keeps a stale lastError); recent lists
+// the failure and ops events only, to admins only (ASVS 8.2.1; 14.2.6: names no one, carries no email).
+describe("admin.automationHealth (F-13)", () => {
+  const FAILURE_KINDS = ["notification_dead", "notification_skipped", "reminder_failed", "escalation_skipped", "n8n_error", "overdue_capped"] as const;
+  const health = (t: T) => act(t, "admin").query(api.admin.automationHealth, {});
+  type Ev = [kind: string, at: number, loanId?: Id<"loans">, detail?: string];
+  // Inserted in order, so _creationTime rises with the array, as `at` does in production.
+  const addEvents = (t: T, events: Ev[]) =>
+    t.run(async (ctx) => {
+      for (const [kind, at, loanId, detail] of events)
+        await ctx.db.insert("automationEvents", { ...(loanId ? { loanId } : {}), kind, source: "convex", detail: detail ?? `seeded ${kind}`, at });
+    });
+  async function outboxRows(t: T, loanId: Id<"loans">, recipientId: Id<"users">, rows: [status: Doc<"outbox">["status"], n: number, lastError?: string][]) {
+    await t.run(async (ctx) => {
+      for (const [status, n, lastError] of rows)
+        for (let i = 0; i < n; i++)
+          await ctx.db.insert("outbox", {
+            eventKey: `${loanId}:${status}:${i}:${Math.random()}`,
+            kind: "request_created",
+            loanId,
+            recipientId,
+            status,
+            attempts: status === "pending" ? 0 : 6,
+            nextAttemptAt: i,
+            ...(lastError ? { lastError } : {}),
+          });
+    });
+  }
+  async function loanFixture(t: T, ids: Ids) {
+    return seedLoan(t, await seedTool(t, ids.owner, { name: "Drill" }), ids.other, "approved", -3, 3);
+  }
+
+  it("an empty system: zero counts and no recent events", async () => {
+    const { t } = await setup();
+    expect(await health(t)).toEqual({ pending: 0, dead: 0, recent: [] });
+  });
+
+  it("counts pending and dead outbox rows only: sending, delivered and skipped rows are not counted", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    await outboxRows(t, loanId, ids.owner, [["pending", 2], ["dead", 3, "http_401"], ["sending", 1], ["delivered", 4], ["skipped", 1, "no_email"]]);
+    expect(await health(t)).toEqual({ pending: 2, dead: 3, recent: [] });
+  });
+
+  it("each count stops at 1001 (the UI shows 1000+): dead 1000 → 1000, 1001 → 1001, 1002 → 1001; pending the same", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    await outboxRows(t, loanId, ids.owner, [["dead", 1000]]);
+    expect((await health(t)).dead).toBe(1000);
+    await outboxRows(t, loanId, ids.owner, [["dead", 1]]);
+    expect((await health(t)).dead).toBe(1001);
+    await outboxRows(t, loanId, ids.owner, [["dead", 1], ["pending", 1002]]);
+    expect(await health(t)).toMatchObject({ dead: 1001, pending: 1001 });
+  });
+
+  it("recent lists only the failure and ops kinds, newest first; activity and unknown kinds never", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    const failures: Ev[] = FAILURE_KINDS.map((k, i) => [k, 1_000 + i, k === "overdue_capped" ? undefined : loanId]);
+    await addEvents(t, [...failures, ["lender_notified", 2_000, loanId], ["borrower_notified", 2_001, loanId], ["reminder_sent", 2_002, loanId], ["foo", 2_003, loanId]]);
+    expect((await health(t)).recent.map((e) => [e.kind, e.at])).toEqual([...failures].reverse().map(([k, at]) => [k, at]));
+  });
+
+  it("recent holds the newest 20: 20 are all listed, a 21st drops the oldest", async () => {
+    const { t } = await setup();
+    await addEvents(t, Array.from({ length: 20 }, (_, i): Ev => [FAILURE_KINDS[i % FAILURE_KINDS.length], 1_000 + i]));
+    expect((await health(t)).recent.map((e) => e.at)).toEqual(Array.from({ length: 20 }, (_, i) => 1_019 - i));
+    await addEvents(t, [["n8n_error", 1_020]]);
+    expect((await health(t)).recent.map((e) => e.at)).toEqual(Array.from({ length: 20 }, (_, i) => 1_020 - i));
+  });
+
+  it("one kind can fill all 20, and an older event of another kind is merged in only below them", async () => {
+    const { t } = await setup();
+    await addEvents(t, [["notification_dead", 500], ...Array.from({ length: 21 }, (_, i): Ev => ["n8n_error", 1_000 + i])]);
+    const recent = (await health(t)).recent;
+    expect(recent.map((e) => [e.kind, e.at])).toEqual(Array.from({ length: 20 }, (_, i) => ["n8n_error", 1_020 - i]));
+    await addEvents(t, [["notification_dead", 1_010]]);
+    const merged = (await health(t)).recent.map((e) => e.at);
+    expect(merged).toEqual([1_020, 1_019, 1_018, 1_017, 1_016, 1_015, 1_014, 1_013, 1_012, 1_011, 1_010, 1_010, 1_009, 1_008, 1_007, 1_006, 1_005, 1_004, 1_003, 1_002]);
+  });
+
+  it("activity events can't crowd failures out: 100 newer notified events, and every failure is still listed", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    await addEvents(t, [["notification_dead", 1, loanId], ["reminder_failed", 2, loanId]]);
+    await addEvents(t, Array.from({ length: 100 }, (_, i): Ev => [i % 2 ? "lender_notified" : "borrower_notified", 10 + i, loanId]));
+    expect((await health(t)).recent.map((e) => e.kind)).toEqual(["reminder_failed", "notification_dead"]);
+  });
+
+  it("events at the same instant: the later-written comes first", async () => {
+    const { t } = await setup();
+    await addEvents(t, [["notification_dead", 1_000], ["n8n_error", 1_000]]);
+    expect((await health(t)).recent.map((e) => e.kind)).toEqual(["n8n_error", "notification_dead"]);
+  });
+
+  it("each event is kind, at, detail and loanId only; loanId is on the wire only when the event has one", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    await addEvents(t, [
+      ["notification_dead", 1_000, loanId, "attempts=6 lastError=http_401"],
+      ["overdue_capped", 2_000, undefined, "count=200 forDate=2026-12-10"],
+    ]);
+    const { recent } = await health(t);
+    expect(recent).toEqual([
+      { kind: "overdue_capped", at: 2_000, detail: "count=200 forDate=2026-12-10" },
+      { kind: "notification_dead", at: 1_000, loanId, detail: "attempts=6 lastError=http_401" },
+    ]);
+    expect(Object.keys(recent[0]).sort()).toEqual(["at", "detail", "kind"]);
+    expect(Object.keys(recent[1]).sort()).toEqual(["at", "detail", "kind", "loanId"]);
+  });
+
+  it("never an email, a name or an outbox row's lastError: outbox rows are counted, not listed (R37)", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    // A delivered row keeps the stale lastError of an earlier failed attempt; no event carries that value.
+    await outboxRows(t, loanId, ids.owner, [["delivered", 1, "http_418"], ["dead", 1, "http_401"], ["pending", 1, "timeout"], ["skipped", 1, "no_email"]]);
+    // Every detail shape the writers produce (convex/lib/outbox.ts, convex/outbox.ts, convex/n8n.ts, convex/lib/notify.ts).
+    await addEvents(t, [
+      ["lender_notified", 1, loanId, "kind=request_created"],
+      ["notification_dead", 2, loanId, "attempts=6 lastError=http_401"],
+      ["notification_skipped", 3, loanId, "no_email"],
+      ["reminder_failed", 4, loanId, "forDate=2026-12-09"],
+      ["escalation_skipped", 5, loanId, "lender_inactive"],
+      ["n8n_error", 6, loanId, "workflow=LendLoop - request notification node=Send email error=NodeApiError execution=123"],
+      ["overdue_capped", 7, undefined, "count=200 forDate=2026-12-10"],
+    ]);
+    const res = await health(t);
+    expect(Object.keys(res).sort()).toEqual(["dead", "pending", "recent"]);
+    expect(res).toMatchObject({ pending: 1, dead: 1 });
+    expect(res.recent).toHaveLength(6);
+    expectNoEmail(res);
+    const json = JSON.stringify(res);
+    for (const p of Object.values(PEOPLE)) expect(json).not.toContain(p.name);
+    for (const leak of ["http_418", "lastError\"", "recipientId", "eventKey", "source", "_id", "_creationTime", ids.owner]) expect(json).not.toContain(leak);
+  });
+
+  it("logs one allow line per call under its action name; a user's call logs a deny and gets FORBIDDEN", async () => {
+    const { t, ids } = await setup();
+    const logs = captureLogs();
+    await health(t);
+    expect(await convexCode(act(t, "other").query(api.admin.automationHealth, {}))).toEqual({ code: "FORBIDDEN" });
+    expect(logs.filter((l) => l.fn === "admin.automation_health").map((l) => [l.event, l.decision, l.actorId, l.code])).toEqual([
+      ["authz.allow", "allow", ids.admin, undefined],
+      ["authz.deny", "deny", ids.other, "FORBIDDEN"],
+    ]);
+  });
+
+  it("takes no arguments: an extra one is rejected", async () => {
+    const { t } = await setup();
+    await expect(act(t, "admin").query(api.admin.automationHealth, { limit: 5000 } as never)).rejects.toThrow();
   });
 });
 

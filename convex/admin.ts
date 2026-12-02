@@ -6,7 +6,17 @@ import type { DatabaseReader } from "./_generated/server";
 import type { Doc, Id } from "./_generated/dataModel";
 import { closeToolLoans, suspendAccount, unsuspendAccount } from "./lib/cascade";
 import { clampPage, vLoanStatus } from "./lib/domain";
-import { toAdminLoan, toAdminUser, type AdminLoanDto, type AdminUserDto } from "./lib/dto";
+import {
+  HEALTH_COUNT_CAP,
+  HEALTH_KINDS,
+  HEALTH_RECENT,
+  toAdminLoan,
+  toAdminUser,
+  toHealthEvent,
+  type AdminLoanDto,
+  type AdminUserDto,
+  type AutomationHealthDto,
+} from "./lib/dto";
 import { AppError } from "./lib/errors";
 import { adminMutation, adminQuery } from "./lib/functions";
 import { cleanReason } from "./lib/validation";
@@ -106,6 +116,30 @@ export const unsuspendUser = adminMutation({
   run: async ({ db }, { userId }, { clerkUserId }) => {
     await unsuspendAccount(db, userId);
     return { clerkUserId };
+  },
+});
+
+// F-13: outbox backlog and the newest failure and ops events. Every read is bounded: each count reads at most
+// HEALTH_COUNT_CAP + 1 rows, and recent reads the newest HEALTH_RECENT of each kind on by_kind_at before merging, so party
+// activity can't crowd failures out. Outbox rows are counted, never listed (R37).
+export const automationHealth = adminQuery({
+  action: "admin.automation_health",
+  args: {},
+  handler: async ({ db }): Promise<AutomationHealthDto> => {
+    const count = async (status: "pending" | "dead") =>
+      (await db.query("outbox").withIndex("by_status_next", (q) => q.eq("status", status)).take(HEALTH_COUNT_CAP + 1)).length;
+    const perKind = await Promise.all(
+      HEALTH_KINDS.map(async (kind) =>
+        (await db.query("automationEvents").withIndex("by_kind_at", (q) => q.eq("kind", kind)).order("desc").take(HEALTH_RECENT)).map((e) => ({ kind, e })),
+      ),
+    );
+    const recent = perKind
+      .flat()
+      .sort((a, b) => b.e.at - a.e.at || b.e._creationTime - a.e._creationTime) // same instant: the later-written first
+      .slice(0, HEALTH_RECENT)
+      .map(({ kind, e }) => toHealthEvent(kind, e));
+    const [pending, dead] = await Promise.all([count("pending"), count("dead")]);
+    return { pending, dead, recent };
   },
 });
 
