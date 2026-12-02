@@ -11,6 +11,7 @@ import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
 import { SIGNATURE_HEADER, buildBody, hmacHex } from "../../convex/lib/signing";
 import { clerkApi, convexAs, newPassword, newSecret } from "../e2e/harness";
+import { addressesInRaw } from "./raw-mail";
 
 export const NOTIFY_URL = "http://127.0.0.1:5678/webhook/lendloop-notify";
 export const SITE = "http://127.0.0.1:3211"; // Convex HTTP actions
@@ -122,15 +123,10 @@ export async function mailStays(to: string, marker: string, count: number, ms: n
   } while (Date.now() < end);
 }
 
-// Every address anywhere in the raw message (headers and body; quoted-printable soft breaks joined). Message-ID is
-// left out: it is an id in address form (<uuid@lendloop.test>), not anyone's address.
+// Every address anywhere in the raw message, parsed as a mail client reads it (raw-mail.ts; unit-tested in
+// tests/unit/raw-mail.test.ts). Message-ID is left out: it is an id in address form, not anyone's address.
 export async function addressesIn(id: string): Promise<string[]> {
-  const raw = (await (await mailpit(`/message/${id}/raw`)).text()).replace(/=\r?\n/g, "");
-  const kept = raw
-    .split(/\r?\n/)
-    .filter((l) => !/^message-id:/i.test(l))
-    .join("\n");
-  return [...new Set((kept.match(/[^\s<>()[\]\\,;:"@]+@[^\s<>()[\]\\,;:"@]+/g) ?? []).map((a) => a.toLowerCase()))].sort();
+  return addressesInRaw(await (await mailpit(`/message/${id}/raw`)).text());
 }
 
 // ---- docker compose ----
