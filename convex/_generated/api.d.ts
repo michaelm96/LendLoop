@@ -9,6 +9,7 @@
  */
 
 import type * as admin from "../admin.js";
+import type * as crons from "../crons.js";
 import type * as internal_admin from "../internal/admin.js";
 import type * as lib_audit from "../lib/audit.js";
 import type * as lib_authz from "../lib/authz.js";
@@ -21,8 +22,11 @@ import type * as lib_errors from "../lib/errors.js";
 import type * as lib_functions from "../lib/functions.js";
 import type * as lib_log from "../lib/log.js";
 import type * as lib_notify from "../lib/notify.js";
+import type * as lib_outbox from "../lib/outbox.js";
+import type * as lib_signing from "../lib/signing.js";
 import type * as lib_validation from "../lib/validation.js";
 import type * as loans from "../loans.js";
+import type * as outbox from "../outbox.js";
 import type * as tools from "../tools.js";
 import type * as users from "../users.js";
 
@@ -34,6 +38,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   admin: typeof admin;
+  crons: typeof crons;
   "internal/admin": typeof internal_admin;
   "lib/audit": typeof lib_audit;
   "lib/authz": typeof lib_authz;
@@ -46,8 +51,11 @@ declare const fullApi: ApiFromModules<{
   "lib/functions": typeof lib_functions;
   "lib/log": typeof lib_log;
   "lib/notify": typeof lib_notify;
+  "lib/outbox": typeof lib_outbox;
+  "lib/signing": typeof lib_signing;
   "lib/validation": typeof lib_validation;
   loans: typeof loans;
+  outbox: typeof outbox;
   tools: typeof tools;
   users: typeof users;
 }>;

@@ -329,7 +329,32 @@ export const OPERATOR_FUNCTIONS: OperatorFn[] = [
 // Layer 2 internal functions with no caller: crons, the outbox and n8n's service mutations. authz-matrix.test.ts pins
 // that OPERATOR_FUNCTIONS and this list together are exactly the internal functions, each with its wrapper kind.
 export type SystemFn = { fn: string; kind: "systemMutation" | "systemQuery" | "systemAction" | "serviceMutation"; trigger: string; rule: string };
-export const SYSTEM_FUNCTIONS: SystemFn[] = [];
+export const SYSTEM_FUNCTIONS: SystemFn[] = [
+  {
+    fn: "outbox.sweep",
+    kind: "systemMutation",
+    trigger: "Cron outbox-sweep, every minute.",
+    rule: "At most 25 outbox rows per run, in index order. First `sending` rows whose 600 s n8n send lease has expired: back to `pending` with lastError send_unconfirmed and backoff, or `dead` on attempt 6. Then due `pending` rows: attempts already 6 (attempt 6's lease expired unsettled) → `dead` with lastError timeout; otherwise attempts + 1, a 120 s lease, and outbox.deliver scheduled for that attempt. A dead row writes a notification_dead automation event.",
+  },
+  {
+    fn: "outbox.payload",
+    kind: "systemQuery",
+    trigger: "Called by outbox.deliver.",
+    rule: "Stale unless the row exists, is `pending` and is on that attempt. Skip reasons, checked in order: loan_missing, tool_missing, recipient_missing, recipient_anonymized, no_email. Otherwise the eventId (the row's eventKey) and exactly kind, recipientEmail, recipientDisplayName, counterpartyDisplayName, toolName, startDate, endDate, status and attempt (ASVS 14.2.6): the recipient's email is the only email and no internal id is sent; an anonymized or missing counterparty is \"deleted user\", a missing display name \"Neighbor\".",
+  },
+  {
+    fn: "outbox.settle",
+    kind: "systemMutation",
+    trigger: "Called by outbox.deliver.",
+    rule: "delivered applies to a `pending` or `sending` row whatever its attempt and writes lender_notified or borrower_notified (none if the loan is gone); a row already final is a no-op. skipped and failed apply only to a `pending` row on the same attempt: skipped writes notification_skipped; failed backs off 1 m, 5 m, 30 m, 2 h, 6 h (±10 %), and attempt 6 goes `dead` with notification_dead. Anything else (an older or newer attempt, or n8n holding the claim) is ignored and logged.",
+  },
+  {
+    fn: "outbox.deliver",
+    kind: "systemAction",
+    trigger: "Scheduled by outbox.sweep, once per claimed attempt.",
+    rule: "Runs outbox.payload: stale stops, skip settles skipped. Fetches only N8N_WEBHOOK_BASE_URL + /lendloop-notify, validated on every delivery (http, host n8n, no credentials, query or fragment; ASVS 13.2.4, 13.2.5); an invalid URL or a missing or empty key or key ID settles failed with config before signing. Signs the body with key C2N and a fresh nonce, POSTs with redirect manual, and gives up after 60 s (abort and timer). 2xx → delivered; 502 → no settle (n8n already reported send_failed; a lost report is recovered by the send lease); any other status → http_<status>; abort or timer → timeout; any other throw → network. The response body is never read or logged.",
+  },
+];
 
 // n8n -> Convex routes in convex/http.ts. authz-matrix.test.ts pins this list to http.getRoutes(), each handler built by n8nRoute.
 export type HttpRoute = { method: "POST"; path: string; rule: string };

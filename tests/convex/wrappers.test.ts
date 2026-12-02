@@ -6,6 +6,7 @@ import { todayUtc } from "../../convex/lib/dates";
 import { encodeLogValue, log } from "../../convex/lib/log";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, buildBody, hmacHex } from "../../convex/lib/signing";
 import { FORBIDDEN } from "../../convex/lib/validation";
+import { metaSwitch } from "./probe";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 
 const probe = anyApi.testProbe;
@@ -840,6 +841,32 @@ describe("system wrappers", () => {
     for (const [, fail] of FAILS) await expectMasked(t.query(probe.systemRead, { fail }), "S3CRET");
     expect(wrapperLines(logs).map((l) => [l.event, l.errorName, l.fn])).toEqual(FAILS.map(([, , event, errorName]) => [event, errorName, "testProbe:systemRead"]));
     expect(JSON.stringify(logs)).not.toMatch(/probe bug|no caller|S3CRET/);
+  });
+
+  // Task 3 deferred minor #4: the function name is resolved before the handler runs, so a metadata syscall that fails
+  // after the handler threw can't replace the original error or swallow its wrapper.* line.
+  it("systemQuery: a throwing handler logs exactly one wrapper.* line with its fn even if function metadata then fails", async () => {
+    const t = makeProbeT();
+    const convex = (globalThis as unknown as { Convex: object }).Convex;
+    const realGet = Object.getOwnPropertyDescriptor(convex, "asyncSyscall")!.get!;
+    vi.spyOn(convex as { asyncSyscall: unknown }, "asyncSyscall", "get").mockImplementation(() => {
+      const real = realGet.call(convex) as (op: string, json: string) => Promise<string>;
+      return (op: string, json: string) =>
+        op === "1.0/getFunctionMetadata" && metaSwitch.down ? Promise.reject(new Error("metadata unavailable")) : real(op, json);
+    });
+    const logs = captureLogs();
+    try {
+      const e = await t.query(probe.systemRead, { fail: "metaDown" }).then(
+        () => new Error("expected rejection"),
+        (err: unknown) => err,
+      );
+      expect(String(e)).toContain("probe bug in systemRead"); // the original error, not the metadata failure
+    } finally {
+      metaSwitch.down = false;
+    }
+    const lines = wrapperLines(logs);
+    expect(lines).toEqual([expect.objectContaining({ event: "wrapper.unexpected_error", errorName: "Error", fn: "testProbe:systemRead", level: "error" })]);
+    expect(lines[0].requestId).toMatch(UUID);
   });
 
   it("systemAction: ctx carries runQuery, runMutation, now and its own requestId", async () => {

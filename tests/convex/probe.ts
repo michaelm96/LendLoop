@@ -231,9 +231,17 @@ export const systemWrite = systemMutation({
   },
 });
 
+// Flipped by systemRead's "metaDown" mode once its handler runs; wrappers.test.ts then fails the function-metadata
+// syscall, so a wrapper that only asks for its name inside the catch loses the original error.
+export const metaSwitch = { down: false };
+
 export const systemRead = systemQuery({
   args: { fail: v.optional(v.string()) },
   handler: async (ctx, args) => {
+    if (args.fail === "metaDown") {
+      metaSwitch.down = true;
+      throw new Error("probe bug in systemRead");
+    }
     failWith(args.fail, "systemRead");
     return { now: ctx.now, today: ctx.today, events: (await ctx.db.query("automationEvents").collect()).length };
   },

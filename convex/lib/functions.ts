@@ -318,10 +318,12 @@ export function systemQuery<A extends PropertyValidators, R>(def: {
     args: def.args,
     handler: async (ctx, args: ObjectType<A>): Promise<R> => {
       const now = Date.now();
+      // Resolved before the handler runs (as decidedQuery does), so a failing metadata call can't replace the handler's error.
+      const fn = (await ctx.meta.getFunctionMetadata()).name;
       try {
         return await def.handler({ db: ctx.db, now, today: todayUtc(now) }, args);
       } catch (e) {
-        throw masked(e, crypto.randomUUID(), (await ctx.meta.getFunctionMetadata()).name);
+        throw masked(e, crypto.randomUUID(), fn);
       }
     },
   });

@@ -74,7 +74,8 @@ export default defineSchema({
     kind: vNotificationKind,
     loanId: v.id("loans"),
     recipientId: v.id("users"),
-    status: v.union(v.literal("pending"), v.literal("delivered"), v.literal("dead"), v.literal("skipped")),
+    // pending (Convex attempting or waiting) → sending (n8n holds the claim) → delivered; failures back to pending or dead.
+    status: v.union(v.literal("pending"), v.literal("sending"), v.literal("delivered"), v.literal("dead"), v.literal("skipped")),
     attempts: v.number(),
     nextAttemptAt: v.number(),
     lastError: v.optional(v.string()),

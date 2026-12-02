@@ -5,6 +5,7 @@ import { ConvexError } from "convex/values";
 import { HTTP_ROUTES, MATRIX, OPERATOR_FUNCTIONS, SYSTEM_FUNCTIONS, type Role } from "../authz/matrix";
 import { renderAuthzDoc } from "../authz/render";
 import { api } from "../../convex/_generated/api";
+import crons from "../../convex/crons";
 import http from "../../convex/http";
 import { WRAPPER } from "../../convex/lib/functions";
 import * as probeModule from "./probe";
@@ -95,6 +96,12 @@ describe("matrix completeness", () => {
   });
   it("every system-kind function is in SYSTEM_FUNCTIONS with its kind, and every entry exists with that kind", () => {
     expect(systemKinds(tagged)).toEqual(SYSTEM_FUNCTIONS.map((s) => `${s.fn} ${s.kind}`).sort());
+  });
+  it("every cron job targets a SYSTEM_FUNCTIONS entry whose trigger names the job", () => {
+    // Convex records each job's target as "module/path:export"; SYSTEM_FUNCTIONS ids use dots.
+    const jobs = Object.entries(crons.crons).map(([job, c]) => ({ job, fn: c.name.replace(/[:/]/g, ".") }));
+    expect(jobs.map((j) => j.job)).toContain("outbox-sweep"); // not vacuous
+    for (const { job, fn } of jobs) expect(SYSTEM_FUNCTIONS.find((s) => s.fn === fn)?.trigger, `${job} → ${fn}`).toContain(job);
   });
   it("the HTTP routes are exactly HTTP_ROUTES, and every route handler is built by n8nRoute", () => {
     expect(routesOf(http)).toEqual(HTTP_ROUTES.map((r) => `${r.method} ${r.path}`).sort());

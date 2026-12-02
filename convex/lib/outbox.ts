@@ -1,0 +1,65 @@
+// Outbox delivery (spec §6.6, §6.7): constants, pure helpers, and the row transitions shared by outbox.settle and the
+// n8n notifications route, so the two can't drift. Every transition runs inside the caller's mutation (ASVS 2.3.3).
+import type { DatabaseWriter } from "../_generated/server";
+import type { Doc } from "../_generated/dataModel";
+import { log } from "./log";
+
+export const BACKOFF_MS = [60_000, 300_000, 1_800_000, 7_200_000, 21_600_000];
+export const MAX_ATTEMPTS = 6;
+export const LEASE_MS = 120_000; // a Convex attempt (outbox.deliver) holds a pending row this long
+export const SEND_LEASE_MS = 600_000; // n8n holds a `sending` row this long
+export const SWEEP_BATCH = 25;
+export const FETCH_TIMEOUT_MS = 60_000;
+
+// Backoff after failed attempt 1-5, with ±10 % jitter (rand in [0, 1)) so rows that failed together don't retry together.
+export function retryDelay(attempt: number, rand: number): number {
+  if (!Number.isInteger(attempt) || attempt < 1 || attempt > BACKOFF_MS.length) throw new Error(`no backoff for attempt ${attempt}`);
+  return BACKOFF_MS[attempt - 1] * (0.9 + 0.2 * rand);
+}
+
+// The outbound allow-list (ASVS 13.2.4, 13.2.5), checked on every delivery: plain http to the host `n8n` only. The URL
+// that will be fetched is the one validated, so a base ending in `#` or `?` can't turn the path into a fragment or query.
+export function webhookUrl(base: string | undefined): string | null {
+  if (!base) return null;
+  const url = `${base}/lendloop-notify`;
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return null;
+  }
+  const ok = u.protocol === "http:" && u.hostname === "n8n" && !u.username && !u.password && !u.search && !u.hash;
+  return ok ? url : null;
+}
+
+type Row = Doc<"outbox">;
+
+export async function markDelivered(db: DatabaseWriter, row: Row, now: number): Promise<void> {
+  await db.patch(row._id, { status: "delivered", nextAttemptAt: now });
+  const loan = await db.get(row.loanId);
+  // The loan is gone (retention): the email still went out, but there is no loan to record it on, so no event.
+  if (loan === null) return;
+  const kind = row.recipientId === loan.lenderId ? "lender_notified" : "borrower_notified";
+  await db.insert("automationEvents", { loanId: row.loanId, kind, source: "convex", detail: `kind=${row.kind}`, at: now });
+}
+
+// `error` is a category (config, timeout, network, http_<status>, send_failed, send_unconfirmed), never a response body
+// (ASVS 16.3.4). requestId correlates the log line with the caller's (spec §6.12).
+export async function markFailed(db: DatabaseWriter, row: Row, now: number, error: string, requestId: string): Promise<void> {
+  const attempt = row.attempts;
+  if (attempt >= MAX_ATTEMPTS) {
+    await db.patch(row._id, { status: "dead", nextAttemptAt: now, lastError: error });
+    await db.insert("automationEvents", {
+      loanId: row.loanId,
+      kind: "notification_dead",
+      source: "convex",
+      detail: `attempts=${attempt} lastError=${error}`,
+      at: now,
+    });
+    log("error", "outbox.attempt_failed", { requestId, outboxId: row._id, attempt, error, status: "dead" });
+    return;
+  }
+  const nextAttemptAt = now + retryDelay(attempt, Math.random());
+  await db.patch(row._id, { status: "pending", nextAttemptAt, lastError: error });
+  log("warn", "outbox.attempt_failed", { requestId, outboxId: row._id, attempt, error, status: "pending", nextAttemptAt });
+}
