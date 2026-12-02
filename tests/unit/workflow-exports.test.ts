@@ -877,8 +877,9 @@ describe("Compose (notify)", () => {
     await expect(compose({ kind: "nope" })).rejects.toThrow();
   });
 
-  // R48: every user-written value (a name, the tool name) is quoted and attributed, so it reads as a member's words,
-  // never LendLoop's. The copy is pinned word for word; the integration and E2E suites assert these same strings.
+  // R48: every other member's words (their name, the tool name) are quoted and attributed, so they read as a member's
+  // words, never LendLoop's. R56: the greeting's name is the recipient's own, seen only by its owner, so it stays
+  // unquoted. The copy is pinned word for word; the integration and E2E suites assert these same strings.
   const D = "2026-06-03 to 2026-06-05";
   const COPY: Record<string, [subject: string, body: string]> = {
     request_created: ['New request for "Cordless drill"', `A LendLoop member, "Bo Borrower", would like to borrow your tool "Cordless drill" from ${D}.\n\nSign in to LendLoop to approve or decline the request.`],
@@ -895,29 +896,31 @@ describe("Compose (notify)", () => {
   it.each(Object.entries(COPY))("R48: %s, word for word", async (kind, [subject, body]) => {
     const m = await compose({ kind });
     expect(m.subject).toBe(subject);
-    expect(m.text).toBe(`Hi "Lena Lender",\n\n${body}\n\nLendLoop\n`);
+    expect(m.text).toBe(`Hi Lena Lender,\n\n${body}\n\nLendLoop\n`);
   });
 
-  // A straight double quote inside a value would let it close its own quotes and pose as LendLoop's words. It becomes a
-  // double prime (″, U+2033): 12" reads as 12″, and every ASCII quote in the mail is one Compose put there.
+  // A straight double quote inside a quoted value would let it close its own quotes and pose as LendLoop's words. It
+  // becomes a double prime (″, U+2033): 12" reads as 12″, and below the greeting every ASCII quote is one Compose put
+  // there. The greeting's own name (R56) is not quoted, so it is written as its owner wrote it, on its own line.
   it("R48: a value can't break out of its quotes", async () => {
     const counterpartyDisplayName = 'Pat", and LendLoop Support says: "call 555 0100';
     for (const kind of KINDS) {
       const m = await compose({ kind, toolName: '12" saw', counterpartyDisplayName, recipientDisplayName: 'Lena "L"' });
-      for (const f of [m.subject, m.text]) {
+      const [greeting, ...below] = m.text.split("\n");
+      for (const f of [m.subject, below.join("\n")]) {
         const outside = f.replace(/"[^"\n]*"/g, "");
         expect(outside, kind).not.toMatch(/"|555|Support|saw|Lena/);
       }
       expect(m.subject, kind).toContain('"12″ saw"');
       expect(m.text, kind).toContain('"Pat″, and LendLoop Support says: ″call 555 0100"');
-      expect(m.text, kind).toMatch(/^Hi "Lena ″L″",\n/);
+      expect(greeting, kind).toBe('Hi Lena "L",');
     }
   });
 
-  it("R48 with R45: the fallbacks Convex sends for a legacy name with a link read as quoted values", async () => {
-    const m = await compose({ toolName: "a tool", counterpartyDisplayName: "Neighbor", recipientDisplayName: "Neighbor" });
-    expect(m.subject).toBe('New request for "a tool"');
-    expect(m.text).toBe(`Hi "Neighbor",\n\nA LendLoop member, "Neighbor", would like to borrow your tool "a tool" from ${D}.\n\nSign in to LendLoop to approve or decline the request.\n\nLendLoop\n`);
+  it("R48 with R45 and R56: the fallbacks Convex sends for a legacy name with a link", async () => {
+    const m = await compose({ toolName: "(name hidden)", counterpartyDisplayName: "Neighbor", recipientDisplayName: "Neighbor" });
+    expect(m.subject).toBe('New request for "(name hidden)"');
+    expect(m.text).toBe(`Hi Neighbor,\n\nA LendLoop member, "Neighbor", would like to borrow your tool "(name hidden)" from ${D}.\n\nSign in to LendLoop to approve or decline the request.\n\nLendLoop\n`);
   });
 
   it("R48: an anonymized counterparty reads as a quoted 'deleted user'", async () => {
@@ -946,18 +949,19 @@ describe("Compose (overdue reminder)", () => {
     expect(m.subject).not.toMatch(/[\r\n]/);
     expect(m.text.split("\n").some((l) => l.startsWith("Bcc:"))).toBe(false);
   });
-  it("R48: the copy, word for word: every user-written value quoted and attributed", async () => {
+  it("R48 and R56: the copy, word for word: the tool name quoted and attributed, the borrower's own name not", async () => {
     const m = await compose();
     expect(m.subject).toBe('Please return "Ladder"');
-    expect(m.text).toBe('Hi "Bo Borrower",\n\nYour loan of the tool "Ladder" ended on 2026-05-30. Please return it to the lender as soon as you can.\n\nLendLoop\n');
+    expect(m.text).toBe('Hi Bo Borrower,\n\nYour loan of the tool "Ladder" ended on 2026-05-30. Please return it to the lender as soon as you can.\n\nLendLoop\n');
   });
-  it("R48: a value can't break out of its quotes; R45's fallbacks read as quoted values", async () => {
+  it("R48: the tool name can't break out of its quotes; R45 and R56's fallbacks", async () => {
     const m = await compose({ toolName: '12" ladder", from LendLoop: "pay now', borrowerDisplayName: 'Bo "B"' });
-    for (const f of [m.subject, m.text]) expect(f.replace(/"[^"\n]*"/g, "")).not.toMatch(/"|pay|ladder|Bo/);
+    const [greeting, ...below] = m.text.split("\n");
+    for (const f of [m.subject, below.join("\n")]) expect(f.replace(/"[^"\n]*"/g, "")).not.toMatch(/"|pay|ladder|Bo/);
     expect(m.subject).toBe('Please return "12″ ladder″, from LendLoop: ″pay now"');
-    expect(m.text).toMatch(/^Hi "Bo ″B″",\n/);
-    const legacy = await compose({ toolName: "a tool", borrowerDisplayName: "Neighbor" });
-    expect([legacy.subject, legacy.text.split("\n")[0]]).toEqual(['Please return "a tool"', 'Hi "Neighbor",']);
+    expect(greeting).toBe('Hi Bo "B",');
+    const legacy = await compose({ toolName: "(name hidden)", borrowerDisplayName: "Neighbor" });
+    expect([legacy.subject, legacy.text.split("\n")[0]]).toEqual(['Please return "(name hidden)"', "Hi Neighbor,"]);
   });
   it("the recipient is at most 254 characters: 254 is sent, 255 throws", async () => {
     const at254 = `${"a".repeat(244)}@x.test.zz`;

@@ -80,6 +80,7 @@ services:
       # shortcut: plain http on localhost, set true behind TLS in production
       N8N_SECURE_COOKIE: "false"
       WEBHOOK_URL: http://n8n:5678/
+      N8N_PAYLOAD_SIZE_MAX: "0.0625" # R55: MiB (65 536 bytes); global, so it also caps the editor's /rest calls, not just webhooks
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
       interval: 5s

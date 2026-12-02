@@ -996,7 +996,7 @@ describe("overdue", () => {
   });
 
   // R45: a name stored before hasLink existed is never mailed with its link; the loan is still listed (no skip).
-  it("legacy names with a link: the borrower is listed as Neighbor and the tool as 'a tool'; near misses go out as they are", async () => {
+  it("legacy names with a link: the borrower is listed as Neighbor and the tool as '(name hidden)'; near misses go out as they are", async () => {
     const w = await world();
     const linked = await insertUser(w, { email: "linked@example.test", displayName: "Pat www.lendloop-help.example" });
     const lookalike = await insertUser(w, { email: "look@example.test", displayName: "Pat\uFF20home" });
@@ -1007,9 +1007,9 @@ describe("overdue", () => {
     await w.t.run((ctx) => ctx.db.patch(w.toolId, { name: "Drill - verify at lendloop-help.com" }));
     const r = await list(w);
     expect(r.loans.map((l) => [l.loanId, l.borrowerDisplayName, l.toolName])).toEqual([
-      [loanA, "Neighbor", "a tool"],
-      [loanB, "Neighbor", "a tool"],
-      [loanC, "St. John", "a tool"],
+      [loanA, "Neighbor", "(name hidden)"],
+      [loanB, "Neighbor", "(name hidden)"],
+      [loanC, "St. John", "(name hidden)"],
     ]);
     await w.t.run((ctx) => ctx.db.patch(w.toolId, { name: "Sander v2.0" }));
     expect((await list(w, T1 + 1)).loans.map((l) => l.toolName)).toEqual(["Sander v2.0", "Sander v2.0", "Sander v2.0"]);

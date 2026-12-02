@@ -353,7 +353,7 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
     expect(more).toHaveLength(0);
     expect(got.Subject).toBe(`Please return "${s.toolName}"`);
     const msg = await expectOnlyRecipient(got.ID, s.borrowerEmail);
-    expect(msg.Text).toContain(`Hi "${s.borrowerName}",`);
+    expect(msg.Text).toContain(`Hi ${s.borrowerName},`);
     expect(msg.Text).toContain(`Your loan of the tool "${s.toolName}" ended on ${s.endDate}.`);
     const reminders = () => convexData<Reminder>("reminders").filter((r) => r.loanId === s.loanId);
     expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: String(first.execution?.id) })]);

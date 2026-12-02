@@ -64,7 +64,7 @@ export const notificationStep = serviceMutation({
 
 // POST /n8n/overdue. Oldest endDate first; the cap counts listed loans, so loans already reminded never hide later ones.
 // Each item carries exactly these 5 fields: the borrower's own email is the only email, and no lender data (ASVS 14.2.6).
-// A stored name with a link is mailed as "Neighbor" or "a tool" (R45).
+// A stored name with a link is mailed as "Neighbor" or "(name hidden)" (R45, R56).
 export const overdue = serviceMutation({
   action: "n8n.list_overdue",
   args: {},
