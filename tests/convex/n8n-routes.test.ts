@@ -1448,6 +1448,8 @@ describe("reminderStep", () => {
     type Change = (w: World) => Promise<unknown>;
     const CASES: [label: string, change: Change, skip: string | null][] = [
       ["a borrower unchanged", async () => {}, null],
+      // m-2: neither side checks suspension, so a suspended borrower is listed and granted alike.
+      ["a suspended borrower (the rule never checks suspension)", (w) => patchOther(w, { suspendedAt: T1, suspensionReason: "r" }), null],
       ...EDGE_ADDRESSES.map(([label, email]): [string, Change, null] => [`an address at the edge of the rule (${label})`, (w) => patchOther(w, { email }), null]),
       ["a borrower anonymized through the operator's anonymizeUser", anonymize, "borrower_anonymized"],
       ["a borrower whose row is gone", (w) => w.t.run((ctx) => ctx.db.delete(w.users.other)), "borrower_missing"],

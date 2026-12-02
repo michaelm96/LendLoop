@@ -30,7 +30,7 @@ async function drop(db: DatabaseWriter, rows: { _id: Id<TableNames> }[]): Promis
 // cutoff is checked per row rather than in the range, because a cursor is valid only for the query that produced it
 // (the backend's InvalidCursor): rename the cursor if a scan's range ever changes. Reaching the cutoff or the end of the
 // range wraps to the start. When the cap stops a page early (`full`), the cursor stays where it was: the rows handled
-// have left the range, and the rest are read again by the next pass (R75; for users, the next run).
+// have left the range, and the rest are read again next run (only users' cap can stop a page early).
 async function scan<D>(
   db: DatabaseWriter,
   name: Doc<"retentionCursors">["name"],
@@ -100,6 +100,9 @@ async function noOpenActivity(db: DatabaseWriter, u: Doc<"users">): Promise<bool
 //   reminders, automationEvents, auditEvents: 1 scan + 500 deletes each                           =   501
 //   users             cursor 2 + 1 page + 100 anonymized × (3 checks + patch) + 200 blocked × 3   = 1,003 (1,004 after a reset)
 //                     + one per listing soft-removed: stops once 100 are, so at most 99 + one user's own count (R65)
+// Tools run again only after a pass deleted a whole page (n === perTable, R75): one blocked tool on a page ends tools for
+// that run, and the pages behind it wait for the next run, as before R75. Accepted: toolCreate lets an account add at
+// most 240 tools a day (10 an hour), under one 500-row page, so a page a run keeps pace with that inflow.
 // Loans go before tools, so a removed tool whose last loan this run deletes goes in the same run. Users go last: the
 // only step that rewrites rather than deletes, with the most reads, so a fault there can't hold back the deletions.
 const STEPS = {
@@ -240,9 +243,10 @@ export const run = systemMutation({
 
 export const step = systemMutation({
   action: "retention.step",
-  // pass is optional so a step scheduled before R75 still validates; missing means the first.
+  // pass is optional so a step scheduled before R75 still validates; missing means the first. So does a hand-run pass
+  // below 1, fractional or NaN, so a run still stops at maxPasses (m-5).
   args: { step: vStep, counts: vCounts, runId: v.string(), at: v.number(), pass: v.optional(v.number()) },
-  handler: (c, a): Promise<null> => advance(c, a.step, a.counts, a.runId, a.at, a.pass ?? 1),
+  handler: (c, a): Promise<null> => advance(c, a.step, a.counts, a.runId, a.at, Math.max(1, Math.trunc(a.pass ?? 1) || 1)),
 });
 
 // A nonce lives exactly the freshness span (lib/functions.ts NONCE_TTL_MS = 2 × WINDOW_MS, with no margin), so an

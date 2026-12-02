@@ -509,6 +509,29 @@ describe("passes (R75): a full delete step runs again in the same run, up to RET
     expect(chain().slice(0, 3)).toEqual([["reminders", 500], ["reminders", 1], ["automationEvents", 0]]);
   });
 
+  // I-1: the pass number reaches the cap through the scheduler, not only through a hand-run.
+  it("two full passes from M−1 reach the cap through the scheduler: pass M logs the backlog", async () => {
+    const w = await world();
+    await bulk(w.t, 1001, (db) => row.reminder(db, w, old));
+    await handRun(w.t, M - 1);
+    expect(await count(w.t, "reminders")).toBe(1);
+    expect(backlog()).toEqual([expect.objectContaining({ requestId: "run-p", step: "reminders", passes: M })]);
+    expect(chain().slice(0, 3)).toEqual([["reminders", 500], ["reminders", 500], ["automationEvents", 0]]);
+  });
+
+  // m-5: a hand-run pass below 1, fractional or NaN counts as pass 1, so a run still stops at maxPasses.
+  it.each([[-5], [NaN], [1.5]])("a hand-run pass of %s counts as pass 1: the next pass is scheduled as pass 2", async (pass) => {
+    const w = await world();
+    await bulk(w.t, 501, (db) => row.reminder(db, w, old));
+    vi.setSystemTime(RUN);
+    await w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at: RUN, pass });
+    const scheduled = await w.t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+    expect(scheduled.map((f) => f.args[0]).filter((a) => a?.runId === "run-p")).toEqual([expect.objectContaining({ step: "reminders", pass: 2 })]);
+    await w.t.finishAllScheduledFunctions(() => {});
+    expect(await count(w.t, "reminders")).toBe(0);
+    expect(backlog()).toEqual([]);
+  });
+
   it("a step scheduled before passes existed (no pass) validates and counts as pass 1", async () => {
     const w = await world();
     await bulk(w.t, 501, (db) => row.reminder(db, w, old));

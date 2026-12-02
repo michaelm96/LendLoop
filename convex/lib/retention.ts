@@ -21,7 +21,7 @@ export const RETENTION = {
   // anonymizations have removed this many, the users step stops and the rest wait for the next run.
   listingRemovals: 100,
   nonces: 1000, // per purgeNonces run
-  // Rows read per run by the two cursor scans (R61). Sized to each step's ~1,000 index-range budget (convex/retention.ts).
+  // Rows read per pass (tools) or per run (users) by the two cursor scans (R61). Sized to each step's ~1,000 index-range budget (convex/retention.ts).
   toolPage: 500,
   userPage: 300,
 } as const;
