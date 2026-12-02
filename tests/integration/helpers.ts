@@ -206,6 +206,9 @@ export const executionsAfter = (id: number): Execution[] =>
   rows(`select id, "workflowId", mode, status from execution_entity where id > ${Math.trunc(id)} and "deletedAt" is null order by id`).map(
     ([i, workflowId, mode, status]) => ({ id: Number(i), workflowId, mode, status }),
   );
+// The runs above `id` that n8n did not keep but has not hard-deleted yet: soft-deleted, their data still in Postgres.
+export const softDeletedAfter = (id: number): number[] =>
+  rows(`select id from execution_entity where id > ${Math.trunc(id)} and "deletedAt" is not null order by id`).map(([i]) => Number(i));
 // Every stored run whose data holds `text` (R16, 14.2.7). It reads execution_data itself, whose rows go only with their
 // execution (ON DELETE CASCADE), so a soft-deleted run still counts: its data is in Postgres until the hard delete.
 export function executionsHolding(text: string): { id: number; kept: boolean }[] {

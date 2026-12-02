@@ -43,6 +43,7 @@ import {
   seedOverdueLoan,
   sign,
   signedPost,
+  softDeletedAfter,
   unpause,
   until,
   waitForMail,
@@ -315,6 +316,7 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
   // Poll bounds: waitForMail 120 s + delivered 60 s + mailStays 30 s + n8n's hard delete 1 020 s = 1 230 s.
   it("emails the lender exactly once with only their own data, the row is delivered, a re-sent delivered event sends nothing, and n8n keeps neither run", { timeout: 1_320_000 }, async () => {
     const toolName = mark("Notify Drill");
+    const before = lastExecutionId();
     const { loanId, startDate, endDate } = await request(toolName);
 
     const [got, ...more] = await waitForMail(lender.email, toolName, 120_000);
@@ -346,11 +348,14 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
     await mailStays(lender.email, toolName, 1, 30_000);
     expect(rowOf(loanId)?.status).toBe("delivered");
 
-    // R16 (14.2.7): both runs (the send and the refused re-send) succeeded, so n8n keeps neither. Their data, which holds
-    // the lender's address, is soft-deleted as each run ends and stays in Postgres only until n8n's next hard-delete
-    // tick (EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL, 15 min by default), then no row holds the address at all.
+    // R16 (14.2.7): both runs (the send and the refused re-send) succeeded, so n8n keeps neither: no kept run holds the
+    // lender's address. Each run is soft-deleted as it ends and its row, with whatever data it holds in any encoding
+    // (execution_data goes with it, ON DELETE CASCADE), stays only until n8n's next hard-delete tick
+    // (EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL, 15 min by default). So wait for those rows by id, not by content.
     expect(executionsHolding(lender.email).filter((e) => e.kept)).toEqual([]);
-    await until("n8n to hard-delete every run that held the lender's address", 1_020_000, () => (executionsHolding(lender.email).length === 0 ? true : undefined), 30_000);
+    const unkept = softDeletedAfter(before);
+    await until("n8n to hard-delete this test's unkept runs", 1_020_000, () => (softDeletedAfter(before).some((id) => unkept.includes(id)) ? undefined : true), 30_000);
+    expect(executionsHolding(lender.email)).toEqual([]);
   });
 });
 
