@@ -13,6 +13,9 @@ export const RETENTION = {
   inactiveUserMs: 365 * DAY, // by lastSeenAt
   perTable: 500, // deletions per table per run
   anonymizations: 100, // per run
+  // A suspended owner's hidden listings are soft-removed by the anonymization (R65), one index range each: once a run's
+  // anonymizations have removed this many, the users step stops and the rest wait for the next run.
+  listingRemovals: 100,
   nonces: 1000, // per purgeNonces run
   // Rows read per run by the two cursor scans (R61). Sized to each step's ~1,000 index-range budget (convex/retention.ts).
   toolPage: 500,

@@ -179,12 +179,14 @@ describe("escalation", () => {
   });
 
   it("the scan ceiling boundary: exactly the limit scanned is silent, one more is logged", async () => {
-    const w = await world();
-    await seedBacklog(w, ESCALATION_SCAN_LIMIT);
-    await run(w.t);
+    // Two worlds: since R64 a run stamps the marker on every loan it reads, so a second run would not read them again.
+    const exact = await world();
+    await seedBacklog(exact, ESCALATION_SCAN_LIMIT);
+    await run(exact.t);
     expect(capWarnings()).toHaveLength(0);
-    await seedBacklog(w, 1);
-    await run(w.t);
+    const over = await world();
+    await seedBacklog(over, ESCALATION_SCAN_LIMIT + 1);
+    await run(over.t);
     expect(capWarnings()).toHaveLength(1);
   });
 
@@ -222,6 +224,96 @@ describe("UTC midnight", () => {
     expect(keys).toEqual(escalated.map((d) => `${loans[d]}:escalation`).sort());
     for (const [d, id] of Object.entries(requests))
       expect((await w.t.run((ctx) => ctx.db.get(id)))!.status, d).toBe(declined.includes(d) ? "declined" : "requested");
+  });
+});
+
+// Retention deletes a final escalation row after 30 days (delivered, skipped) or 90 (dead) while the loan may still be
+// approved. The loan's escalatedAt keeps it to one escalation (spec §6.6, R64).
+describe("the escalation marker outlives the outbox row (R64)", () => {
+  const DAY = 86_400_000;
+  const escRows = (w: W, id: Id<"loans">) =>
+    w.t.run((ctx) => ctx.db.query("outbox").withIndex("by_eventKey", (q) => q.eq("eventKey", `${id}:escalation`)).collect());
+  const loanOf = async (w: W, id: Id<"loans">) => (await w.t.run((ctx) => ctx.db.get(id)))!;
+  const at = async (ms: number, f: () => Promise<unknown>) => {
+    vi.setSystemTime(ms);
+    await f();
+  };
+  const retain = (w: W) => w.t.mutation(internal.retention.run, {}).then(() => w.t.finishAllScheduledFunctions(() => {}));
+  const overdue = (w: W) => addLoan(w, "approved", addDays(TODAY, -12), addDays(TODAY, -8));
+
+  it.each([
+    ["delivered", 31],
+    ["dead", 91],
+  ] as const)("an escalation that went %s, deleted by retention %i days on: later runs enqueue nothing", async (status, days) => {
+    const w = await world();
+    const id = await overdue(w);
+    await run(w.t);
+    const [row] = await escRows(w, id);
+    expect((await loanOf(w, id)).escalatedAt).toBe(row.nextAttemptAt); // stamped with the enqueue, at now
+    nearNow((await loanOf(w, id)).escalatedAt);
+    await w.t.run((ctx) => ctx.db.patch(row._id, { status, nextAttemptAt: NOW })); // settled, as markDelivered/markFailed leave it
+    await at(NOW + days * DAY, () => retain(w));
+    expect(await escRows(w, id)).toEqual([]);
+    await at(NOW + days * DAY + 3_600_000, () => run(w.t));
+    await at(NOW + (days + 1) * DAY, () => run(w.t));
+    expect(await escRows(w, id)).toEqual([]);
+    expect(await loanOf(w, id)).toMatchObject({ status: "approved", escalatedAt: row.nextAttemptAt });
+    expect((await runRows(w.t)).slice(1).map((r) => r.reason)).toEqual(["escalated=0 skipped=0 expired=0", "escalated=0 skipped=0 expired=0"]);
+  });
+
+  it("a skipped escalation (inactive lender), deleted 31 days on: no second row and no second escalation_skipped, even once the lender is back", async () => {
+    const w = await world();
+    const id = await overdue(w);
+    await w.t.run((ctx) => ctx.db.patch(w.users.owner, { suspendedAt: 5 }));
+    await run(w.t);
+    const [row] = await escRows(w, id);
+    expect(row).toMatchObject({ status: "skipped", lastError: "lender_inactive" });
+    expect((await loanOf(w, id)).escalatedAt).toBe(row.nextAttemptAt);
+    await at(NOW + 31 * DAY, () => retain(w));
+    expect(await escRows(w, id)).toEqual([]);
+    await w.t.run((ctx) => ctx.db.patch(w.users.owner, { suspendedAt: undefined }));
+    await at(NOW + 31 * DAY + 3_600_000, () => run(w.t));
+    expect(await escRows(w, id)).toEqual([]);
+    expect((await events(w.t)).filter((e) => e.kind === "escalation_skipped")).toHaveLength(1);
+  });
+
+  it("a loan escalated before the marker (a row, no escalatedAt) is backfilled with the row's creation time, which outlives the row", async () => {
+    const w = await world();
+    const id = await overdue(w);
+    const rowId = await w.t.run((ctx) =>
+      ctx.db.insert("outbox", { eventKey: `${id}:escalation`, kind: "overdue_escalation", loanId: id, recipientId: w.users.owner, status: "delivered", attempts: 1, nextAttemptAt: 1 }),
+    );
+    const created = (await w.t.run((ctx) => ctx.db.get(rowId)))!._creationTime;
+    await at(NOW + 3_600_000, () => run(w.t)); // an hour later, so the row's time and the run's differ
+    expect((await loanOf(w, id)).escalatedAt).toBe(created);
+    expect(await escRows(w, id)).toHaveLength(1);
+    expect((await runRows(w.t)).map((r) => r.reason)).toEqual(["escalated=0 skipped=0 expired=0"]);
+    await w.t.run((ctx) => ctx.db.delete(rowId)); // as retention will
+    await at(NOW + 2 * 3_600_000, () => run(w.t));
+    expect(await escRows(w, id)).toEqual([]);
+    expect((await loanOf(w, id)).escalatedAt).toBe(created);
+  });
+
+  it("an escalated loan is no longer read: 1001 marked loans hide neither an older eligible loan nor trip the ceiling", async () => {
+    const w = await world();
+    await w.t.run(async (ctx) => {
+      for (let i = 0; i < ESCALATION_SCAN_LIMIT + 1; i++)
+        await ctx.db.insert("loans", {
+          toolId: w.toolId,
+          lenderId: w.users.owner,
+          borrowerId: w.users.other,
+          startDate: addDays(TODAY, -20),
+          endDate: addDays(TODAY, -10),
+          status: "approved",
+          version: 1,
+          escalatedAt: 1,
+        });
+    });
+    const older = await addLoan(w, "approved", addDays(TODAY, -30), addDays(TODAY, -20)); // behind them, newest first
+    await run(w.t);
+    expect(await escRows(w, older)).toHaveLength(1);
+    expect(warns.filter((l) => l.event === "jobs.escalation_scan_capped")).toEqual([]);
+    expect((await runRows(w.t))[0].reason).toBe("escalated=1 skipped=0 expired=0");
   });
 });
 

@@ -27,19 +27,32 @@ async function drop(db: DatabaseWriter, rows: { _id: Id<TableNames> }[]): Promis
 // removed tool a loan still references, or an inactive user with a live listing, can't starve the rows behind it. The
 // cutoff is checked per row rather than in the range, because a cursor is valid only for the query that produced it
 // (the backend's InvalidCursor): rename the cursor if a scan's range ever changes. Reaching the cutoff or the end of the
-// range wraps to the start. When the cap stops a page early, the cursor stays where it was: the rows handled have left
-// the range, and the rest are read again next run.
+// range wraps to the start. When the cap stops a page early (`full`), the cursor stays where it was: the rows handled
+// have left the range, and the rest are read again next run.
 async function scan<D>(
   db: DatabaseWriter,
   name: Doc<"retentionCursors">["name"],
+  requestId: string,
   read: (cursor: string | null) => Promise<PaginationResult<D>>,
   past: (d: D) => boolean,
   handle: (d: D) => Promise<boolean>,
-  cap: number,
+  full: (handled: number) => boolean,
 ): Promise<number> {
   const saved = await db.query("retentionCursors").withIndex("by_name", (q) => q.eq("name", name)).unique();
-  const from = saved?.cursor ?? null;
-  const page = await read(from);
+  let from = saved?.cursor ?? null;
+  let page: PaginationResult<D>;
+  try {
+    page = await read(from);
+  } catch (e) {
+    // A stored cursor the backend refuses (InvalidCursor: the scan's query changed, or the instance key that encrypts
+    // cursors did) would stop the chain every day. The backend turns it into a catchable error before reading anything
+    // (a BadRequest is a "deterministic user error"), so this scan starts over from the beginning (M1). The line names
+    // the cursor only: never its value or the error text.
+    if (from === null) throw e;
+    log("warn", "retention.cursor_reset", { requestId, name });
+    from = null;
+    page = await read(null);
+  }
   let next = page.isDone ? null : page.continueCursor;
   let n = 0;
   for (const d of page.page) {
@@ -47,7 +60,7 @@ async function scan<D>(
       next = null;
       break;
     }
-    if (n === cap) {
+    if (full(n)) {
       next = from;
       break;
     }
@@ -58,28 +71,32 @@ async function scan<D>(
   return n;
 }
 
-// Spec §6.8: no live listing, and no requested or approved loan on either side. The listing goes first: it is the usual
-// blocker of a long-inactive user and the cheapest read. anonymizeAccount re-reads the same three ranges, so they cost
-// no further index range.
-async function noOpenActivity(db: DatabaseWriter, userId: Id<"users">): Promise<boolean> {
-  const live = await db
-    .query("tools")
-    .withIndex("by_owner", (q) => q.eq("ownerId", userId))
-    .filter((q) => q.eq(q.field("removedAt"), undefined))
-    .first();
-  if (live !== null) return false;
+// Spec §6.8: no live listing, and no requested or approved loan on either side. A suspended owner's listings are hidden,
+// not live (R65), so they don't block: the anonymization soft-removes them. The listing goes first: it is the usual
+// blocker of a long-inactive user and the cheapest read. anonymizeAccount re-reads the same ranges, so they cost no
+// further index range.
+async function noOpenActivity(db: DatabaseWriter, u: Doc<"users">): Promise<boolean> {
+  if (u.suspendedAt === undefined) {
+    const live = await db
+      .query("tools")
+      .withIndex("by_owner", (q) => q.eq("ownerId", u._id))
+      .filter((q) => q.eq(q.field("removedAt"), undefined))
+      .first();
+    if (live !== null) return false;
+  }
   const open = (l: Doc<"loans">) => l.status === "requested" || l.status === "approved";
-  if ((await db.query("loans").withIndex("by_borrower", (q) => q.eq("borrowerId", userId)).collect()).some(open)) return false;
-  return !(await db.query("loans").withIndex("by_lender", (q) => q.eq("lenderId", userId)).collect()).some(open);
+  if ((await db.query("loans").withIndex("by_borrower", (q) => q.eq("borrowerId", u._id)).collect()).some(open)) return false;
+  return !(await db.query("loans").withIndex("by_lender", (q) => q.eq("lenderId", u._id)).collect()).some(open);
 }
 
 // The chain, in order. Worst case per step in index ranges, as the backend counts them (one per db.query or paginate,
 // one per db.get, db.patch or db.delete); each stays near 1,000 of the 4,096 limit, for headroom (R61):
 //   loans             4 scans + 500 deletes                                                       =   504
-//   tools             cursor read and write 2 + 1 page + 500 × (loan check + delete)              = 1,003
+//   tools             cursor read and write 2 + 1 page + 500 × (loan check + delete)              = 1,003 (1,004 after a reset)
 //   outbox            3 scans + 500 deletes                                                       =   503
 //   reminders, automationEvents, auditEvents: 1 scan + 500 deletes each                           =   501
-//   users             cursor 2 + 1 page + 100 anonymized × (3 checks + patch) + 200 blocked × 3   = 1,003
+//   users             cursor 2 + 1 page + 100 anonymized × (3 checks + patch) + 200 blocked × 3   = 1,003 (1,004 after a reset)
+//                     + one per listing soft-removed: stops once 100 are, so at most 99 + one user's own count (R65)
 // Loans go before tools, so a removed tool whose last loan this run deletes goes in the same run. Users go last: the
 // only step that rewrites rather than deletes, with the most reads, so a fault there can't hold back the deletions.
 const STEPS = {
@@ -96,10 +113,11 @@ const STEPS = {
     return n;
   },
   // Only once no loan references the tool, so loan history never points at a deleted tool (Decision 6).
-  tools: ({ db, at }: Ctx) =>
+  tools: ({ db, at, requestId }: Ctx) =>
     scan(
       db,
       "tools",
+      requestId,
       (cursor) => db.query("tools").withIndex("by_removed", (q) => q.gte("removedAt", 0)).paginate({ cursor, numItems: R.toolPage }),
       (t) => t.removedAt! >= at - R.removedToolMs,
       async (t) => {
@@ -107,7 +125,7 @@ const STEPS = {
         await db.delete(t._id);
         return true;
       },
-      R.perTable,
+      (n) => n === R.perTable,
     ),
   // nextAttemptAt is the settle time on every final row (lib/outbox.ts, lib/notify.ts), so an orphan written after its
   // loan was deleted (a loan_missing skip, a dead row) ages out on its own clock (R62).
@@ -128,19 +146,22 @@ const STEPS = {
   auditEvents: async ({ db, at }: Ctx) =>
     drop(db, await db.query("auditEvents").withIndex("by_at", (q) => q.lt("at", at - R.auditMs)).take(R.perTable)),
   // Inactive users. The range holds no anonymized row (by_anon_last_seen), so none is touched again.
-  users: ({ db, at, now, today, requestId }: Ctx) =>
-    scan(
+  users: ({ db, at, now, today, requestId }: Ctx) => {
+    let listings = 0;
+    return scan(
       db,
       "users",
+      requestId,
       (cursor) => db.query("users").withIndex("by_anon_last_seen", (q) => q.eq("anonymizedAt", undefined)).paginate({ cursor, numItems: R.userPage }),
       (u) => u.lastSeenAt >= at - R.inactiveUserMs,
       async (u) => {
-        if (!(await noOpenActivity(db, u._id))) return false;
-        await anonymizeAccount(db, u._id, { now, today, requestId, actor: "system" });
+        if (!(await noOpenActivity(db, u))) return false;
+        listings += (await anonymizeAccount(db, u._id, { now, today, requestId, actor: "system" })).removedTools;
         return true;
       },
-      R.anonymizations,
-    ),
+      (n) => n === R.anonymizations || listings >= R.listingRemovals,
+    );
+  },
 };
 const ORDER = ["loans", "tools", "outbox", "reminders", "automationEvents", "auditEvents", "users"] as const;
 const vStep = v.union(
@@ -162,12 +183,19 @@ const vCounts = v.object({
   users: v.number(),
 });
 type Counts = Infer<typeof vCounts>;
-type SysCtx = { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string };
+type SysCtx = { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string };
 
 async function advance(c: SysCtx, step: (typeof ORDER)[number], counts: Counts, runId: string, at: number): Promise<null> {
   const i = ORDER.indexOf(step);
   // Never later than this step's own clock, so a hand-run step can't move a cutoff forward.
-  const n = await STEPS[step]({ db: c.db, at: Math.min(at, c.now), now: c.now, today: c.today, requestId: runId });
+  let n: number;
+  try {
+    n = await STEPS[step]({ db: c.db, at: Math.min(at, c.now), now: c.now, today: c.today, requestId: runId });
+  } catch (e) {
+    // The wrapper logs the failure under this call's own requestId; this line also names the run (M4, ASVS 16.2.1).
+    log("error", "retention.step_failed", { requestId: c.requestId, runId, step, errorName: e instanceof Error ? e.name : typeof e });
+    throw e;
+  }
   const done = { ...counts, [step]: n };
   log("info", "retention.step", { requestId: runId, step, count: n });
   const next = ORDER[i + 1];

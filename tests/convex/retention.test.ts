@@ -4,14 +4,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { convexTest } from "convex-test";
 import rateLimiterTest from "@convex-dev/rate-limiter/test";
-import { internal } from "../../convex/_generated/api";
+import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id, TableNames } from "../../convex/_generated/dataModel";
 import type { DatabaseWriter } from "../../convex/_generated/server";
 import schema from "../../convex/schema";
 import { anonymizeAccount } from "../../convex/lib/cascade";
 import { TERMINAL_STATUSES } from "../../convex/lib/domain";
 import { RETENTION } from "../../convex/lib/retention";
-import { auditRows, makeT, modules, seedUsers, type T, type Users } from "./setup";
+import { as, auditRows, makeT, modules, seedUsers, type T, type Users } from "./setup";
 
 const DAY = 86_400_000;
 const NOW = Date.UTC(2026, 11, 10, 12); // seeding time
@@ -139,6 +139,7 @@ describe("cutoffs: a row exactly at the cutoff is kept, one 1 ms older is delete
       perTable: 500,
       anonymizations: 100,
       nonces: 1000,
+      listingRemovals: 100,
       toolPage: 500, // the page sizes carry each step's ~1,000-range budget (convex/retention.ts)
       userPage: 300,
     });
@@ -266,6 +267,66 @@ describe("inactive users (spec §6.8)", () => {
     const before = await get(w.t, u);
     await retain(w.t);
     expect(await get(w.t, u)).toEqual(before);
+  });
+
+  it("a suspended owner's hidden listings don't block (R65): anonymized, and the listings are soft-removed by the system", async () => {
+    const t = makeT();
+    const u = await seedUsers(t);
+    const toolId = await addTool(t, u.other);
+    // The real admin path: suspension hides the listing but leaves removedAt unset (spec §4.8).
+    expect(await as(t, "admin").mutation(api.admin.suspendUser, { userId: u.other, reason: "fraud" })).toMatchObject({ ok: true });
+    expect(await get(t, toolId)).not.toHaveProperty("removedAt");
+    await t.run((ctx) => ctx.db.patch(u.other, { lastSeenAt: OLD })); // the Clerk ban froze lastSeenAt
+    await retain(t);
+    const after = (await get(t, u.other))!;
+    expect(after).toMatchObject({ anonymizedAt: expect.any(Number), role: "user", trustedLender: false, suspendedBy: u.admin });
+    for (const k of ["email", "displayName", "suspensionReason"]) expect(after).not.toHaveProperty(k);
+    const tool = (await get(t, toolId))!;
+    expect(tool).toMatchObject({ removedAt: after.anonymizedAt, removalReason: "account_anonymized" });
+    expect(tool).not.toHaveProperty("removedBy");
+    const run = (await runRows(t))[0];
+    expect((await auditRows(t)).filter((r) => r.action === "tools.cascade_anonymize")).toEqual([
+      expect.objectContaining({ actor: "system", targetId: toolId, requestId: run.requestId, reason: `user ${u.other} anonymized` }),
+    ]);
+    expect((await auditRows(t)).find((r) => r.action === "tools.cascade_anonymize")).not.toHaveProperty("actorId");
+    expect(parse(run.reason)).toEqual({ ...ZERO, anonymized: 1 });
+  });
+
+  it("a suspended owner with hidden listings and an open loan → kept (the loan check stays)", async () => {
+    const w = await world();
+    const u = await addUser(w.t, { lastSeenAt: OLD, suspendedAt: 5, suspendedBy: "operator", suspensionReason: "x" });
+    const toolId = await addTool(w.t, u);
+    await w.t.run((ctx) => ctx.db.insert("loans", { ...LOAN(w.toolId, w.users), borrowerId: u, status: "requested" }));
+    const before = { user: await get(w.t, u), tool: await get(w.t, toolId) };
+    await retain(w.t);
+    expect({ user: await get(w.t, u), tool: await get(w.t, toolId) }).toEqual(before);
+  });
+
+  it("an unsuspended (or never suspended) owner's listing still blocks", async () => {
+    const w = await world();
+    const u = await addUser(w.t, { lastSeenAt: OLD, suspendedAt: undefined, suspendedBy: undefined });
+    const toolId = await addTool(w.t, u);
+    const before = { user: await get(w.t, u), tool: await get(w.t, toolId) };
+    await retain(w.t);
+    expect({ user: await get(w.t, u), tool: await get(w.t, toolId) }).toEqual(before);
+  });
+
+  it.each([
+    ["exactly 100 (50 + 50): the third waits for the next run", 50, [true, true, false]],
+    ["99 (50 + 49): the third goes in the same run", 49, [true, true, true]],
+  ] as const)("the listing budget: two suspended users remove %s", async (_label, second, firstRun) => {
+    const w = await world();
+    const ids: Id<"users">[] = [];
+    for (const [k, n] of [50, second, 10].entries()) {
+      const u = await addUser(w.t, { lastSeenAt: OLD - 10 + k, suspendedAt: 5, suspendedBy: "operator" });
+      await bulk(w.t, n, (db) => db.insert("tools", { ...TOOL, ownerId: u }));
+      ids.push(u);
+    }
+    await retain(w.t);
+    expect([await isAnonymized(w.t, ids[0]), await isAnonymized(w.t, ids[1]), await isAnonymized(w.t, ids[2])]).toEqual(firstRun);
+    expect(await lastCounts(w.t)).toEqual({ ...ZERO, anonymized: firstRun.filter(Boolean).length });
+    await retain(w.t, RUN + DAY);
+    expect(await isAnonymized(w.t, ids[2])).toBe(true);
   });
 
   it("364 days → kept", async () => {
@@ -493,7 +554,14 @@ describe("the chain (R61)", () => {
     expect([await exists(w.t, event), await exists(w.t, audit), await isAnonymized(w.t, user)]).toEqual([true, true, false]);
     expect(await runRows(w.t)).toEqual([]);
     expect(logs.filter((l) => l.event === "retention.step").map((l) => l.step)).toEqual(["loans", "tools", "outbox"]);
+    const [wrapper] = logs.filter((l) => l.event === "wrapper.unexpected_error");
     expect(logs.filter((l) => l.event === "wrapper.unexpected_error")).toEqual([expect.objectContaining({ level: "error", fn: "retention.step" })]);
+    // The failed step's line carries both its own requestId (the wrapper's) and the run's (M4).
+    const runId = logs.find((l) => l.event === "retention.step")!.requestId;
+    expect(logs.filter((l) => l.event === "retention.step_failed")).toEqual([
+      { at: expect.any(String), level: "error", event: "retention.step_failed", requestId: wrapper.requestId, runId, step: "reminders", errorName: "Error" },
+    ]);
+    expect(wrapper.requestId).not.toBe(runId);
   });
 });
 
@@ -551,6 +619,50 @@ describe("cursors: blocked rows can't starve the rows behind them (R61)", () => 
     expect(await cursorOf(w.t, "users")).toBeNull();
     await retain(w.t, RUN + DAY);
     expect(await isAnonymized(w.t, ids[100])).toBe(true);
+  });
+
+  it("the cap stopping a page resumes from the saved cursor, not from the start", async () => {
+    const w = await world();
+    // 301 blocked, then 101 eligible, then 198 blocked: run 1 saves a cursor after blocked #300; run 2 reads from it,
+    // anonymizes 100 and stops; run 3 must pick up eligible #101 from that same cursor, not from blocked #1.
+    const ids = await w.t.run(async (ctx) => {
+      const blocked = async (ms: number) => ctx.db.insert("tools", { ...TOOL, ownerId: await ctx.db.insert("users", { ...USER(), lastSeenAt: ms }) });
+      for (let i = 0; i < 301; i++) await blocked(old + i);
+      const out: Id<"users">[] = [];
+      for (let i = 0; i < 101; i++) out.push(await ctx.db.insert("users", { ...USER(), lastSeenAt: old + 400 + i }));
+      for (let i = 0; i < 198; i++) await blocked(old + 600 + i);
+      return out;
+    });
+    await retain(w.t);
+    const saved = await cursorOf(w.t, "users");
+    expect(saved).toEqual(expect.any(String));
+    expect(await isAnonymized(w.t, ids[0])).toBe(false);
+    await retain(w.t, RUN + DAY);
+    expect(await isAnonymized(w.t, ids[99])).toBe(true);
+    expect(await isAnonymized(w.t, ids[100])).toBe(false);
+    expect(await cursorOf(w.t, "users")).toBe(saved);
+    await retain(w.t, RUN + 2 * DAY);
+    expect(await isAnonymized(w.t, ids[100])).toBe(true);
+  });
+
+  it("a stored cursor the backend refuses is reset: logged by name only, and the scan starts over in the same run", async () => {
+    const w = await world();
+    const tool = await addTool(w.t, w.users.owner, { removedAt: old });
+    const user = await addUser(w.t, { lastSeenAt: old });
+    await w.t.run(async (ctx) => {
+      await ctx.db.insert("retentionCursors", { name: "tools", cursor: "not a cursor" });
+      await ctx.db.insert("retentionCursors", { name: "users", cursor: "not a cursor" });
+    });
+    await retain(w.t);
+    expect(await exists(w.t, tool)).toBe(false);
+    expect(await isAnonymized(w.t, user)).toBe(true);
+    expect([await cursorOf(w.t, "tools"), await cursorOf(w.t, "users")]).toEqual([null, null]);
+    const runId = (await runRows(w.t))[0].requestId;
+    expect(logs.filter((l) => l.event === "retention.cursor_reset")).toEqual([
+      { at: expect.any(String), level: "warn", event: "retention.cursor_reset", requestId: runId, name: "tools" },
+      { at: expect.any(String), level: "warn", event: "retention.cursor_reset", requestId: runId, name: "users" },
+    ]);
+    expect(await lastCounts(w.t)).toMatchObject({ tools: 1, anonymized: 1 });
   });
 
   it("wraps at the end of the range: a row behind the cursor that unblocks is deleted after the wrap", async () => {

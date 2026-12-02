@@ -3,7 +3,7 @@
 // bump + outbox) and gets its own audit row, like loans.auto_decline (ASVS 16.2.1, 16.3.3). Loans in progress are
 // never touched. A suspended lender's in-progress loans stay open until they are unsuspended or an operator closeLoan
 // runs; anonymizeUser refuses a user who still lends one (internal/admin.ts). Retention anonymizes only users with no
-// open activity, so its cascade closes nothing (convex/retention.ts).
+// open loan, so its cascade closes no loan; it does soft-remove a suspended owner's hidden listings (convex/retention.ts).
 import type { DatabaseWriter } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
