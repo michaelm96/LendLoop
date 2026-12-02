@@ -1063,7 +1063,7 @@ describe("operator: closeLoan (spec 6.8)", () => {
     }
     expect(await p).toEqual({ loanId, status: outcome });
     // Same patch as the lender's own command: a version bump, returnedAt only for returned, never decidedAt.
-    expect(await getLoan(t, loanId)).toEqual({ ...loan, status: outcome, version: 2, ...(outcome === "returned" ? { returnedAt: NOWISH } : {}) });
+    expect(await getLoan(t, loanId)).toEqual({ ...loan, status: outcome, version: 2, closedAt: NOWISH, ...(outcome === "returned" ? { returnedAt: NOWISH } : {}) });
     expect(await outbox(t)).toEqual([]); // returned and notReturned notify nobody (spec §4.1 item 6)
     expect(await rowsFor(t, "loans.operator_close")).toEqual([operatorLoanRow(loanId, `approved -> ${outcome}`)]);
   });

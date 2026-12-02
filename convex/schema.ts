@@ -58,12 +58,15 @@ export default defineSchema({
     status: vLoanStatus,
     decidedAt: v.optional(v.number()),
     returnedAt: v.optional(v.number()),
+    closedAt: v.optional(v.number()), // set on every terminal transition (retention reads it; absent on pre-Layer-2 rows)
     version: v.number(), // increments on every transition; part of the outbox eventKey
   })
-    .index("by_tool_status", ["toolId", "status"])
+    .index("by_tool_status_end", ["toolId", "status", "endDate"])
     .index("by_borrower", ["borrowerId"])
     .index("by_lender", ["lenderId"])
-    .index("by_status_end", ["status", "endDate"]),
+    .index("by_status_end", ["status", "endDate"])
+    .index("by_status_start", ["status", "startDate"])
+    .index("by_status_closed", ["status", "closedAt"]),
 
   // References only: the PII payload is built at delivery time (Layer 2).
   outbox: defineTable({

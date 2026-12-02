@@ -3,6 +3,7 @@ import { ConvexError } from "convex/values";
 import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import type { NotificationKind } from "../../convex/schema";
+import { TERMINAL_STATUSES } from "../../convex/lib/domain";
 import { enqueueNotification } from "../../convex/lib/notify";
 import { IDENTITIES, auditRows, makeT, seedUsers, type T } from "./setup";
 
@@ -56,6 +57,8 @@ async function setup() {
   return { t, ids, toolId, seed };
 }
 
+// Every terminal transition stamps closedAt (Layer 2 retention); approve does not.
+const closedStamp = (to: Status) => ((TERMINAL_STATUSES as readonly string[]).includes(to) ? { closedAt: NOWISH } : {});
 const getLoan = (t: T, id: Id<"loans">) => t.run((ctx) => ctx.db.get(id));
 const allLoans = (t: T) => t.run((ctx) => ctx.db.query("loans").collect());
 const outbox = (t: T) => t.run((ctx) => ctx.db.query("outbox").collect());
@@ -132,7 +135,7 @@ const ACTION: Record<Action, string> = {
   approve: "loans.approve",
   decline: "loans.decline",
   markReturned: "loans.returned",
-  markNotReturned: "loans.notReturned",
+  markNotReturned: "loans.not_returned",
 };
 const run = (t: T, p: P, action: Action, loanId: Id<"loans">) => act(t, p).mutation(FN[action], { loanId });
 
@@ -226,7 +229,7 @@ describe("transition grid (action × status × role)", () => {
       expect(rows).toEqual([denyRow(ids[role], ACTION[action])]);
     } else {
       expect(res).toEqual({ ok: true, data: action === "approve" ? { autoDeclined: 0 } : null });
-      expect(await getLoan(t, id)).toEqual({ ...before, status: cell.to, version: 2, ...(cell.stamp ? { [cell.stamp]: NOWISH } : {}) });
+      expect(await getLoan(t, id)).toEqual({ ...before, status: cell.to, version: 2, ...closedStamp(cell.to), ...(cell.stamp ? { [cell.stamp]: NOWISH } : {}) });
       expect(await outbox(t)).toEqual(cell.notify ? [outRow(id, 2, cell.notify[0], ids[cell.notify[1]])] : []);
       expect(rows).toEqual([allowRow(ids[role], ACTION[action], id)]);
     }
@@ -813,9 +816,9 @@ describe("loans.markReturned / markNotReturned", () => {
     expect(closed).toMatchObject({ status: "notReturned", version: 2 });
     expect(closed.returnedAt).toBeUndefined();
     expect(await outbox(t)).toEqual([]);
-    expect(await rowsFor(t, "loans.notReturned")).toEqual([
-      denyRow(ids.lender, "loans.notReturned"),
-      allowRow(ids.lender, "loans.notReturned", endedYesterday),
+    expect(await rowsFor(t, "loans.not_returned")).toEqual([
+      denyRow(ids.lender, "loans.not_returned"),
+      allowRow(ids.lender, "loans.not_returned", endedYesterday),
     ]);
   });
 });
@@ -832,7 +835,7 @@ const CLOSE: { action: Action; from: Status; dates: [string, string]; to: Status
 
 async function expectClosed(t: T, ids: Record<P, Id<"users">>, id: Id<"loans">, before: Doc<"loans">, c: (typeof CLOSE)[number]) {
   expect(await run(t, "lender", c.action, id)).toEqual({ ok: true, data: null });
-  expect(await getLoan(t, id)).toEqual({ ...before, status: c.to, version: 2, ...(c.stamp ? { [c.stamp]: NOWISH } : {}) });
+  expect(await getLoan(t, id)).toEqual({ ...before, status: c.to, version: 2, ...closedStamp(c.to), ...(c.stamp ? { [c.stamp]: NOWISH } : {}) });
   // The outbox row is still enqueued for an inactive borrower; Layer 2 delivery marks it skipped (spec §6.2).
   expect(await outbox(t)).toEqual(c.notify ? [outRow(id, 2, c.notify, ids.borrower)] : []);
   expect(await rowsFor(t, ACTION[c.action])).toEqual([allowRow(ids.lender, ACTION[c.action], id)]);
@@ -1040,5 +1043,115 @@ describe("views: myRequests and incoming", () => {
     await setSuspended(t, ids.borrower, 5);
     expect(await denyCode(act(t, "borrower").query(api.loans.myRequests, page(5)))).toEqual({ code: "ACCOUNT_SUSPENDED" });
     expect(await denyCode(act(t, "borrower").query(api.loans.incoming, page(5)))).toEqual({ code: "ACCOUNT_SUSPENDED" });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Layer 2 groundwork: closedAt (retention), the by_tool_status_end range index, stale-request duplicates.
+describe("closedAt (Layer 2 retention groundwork)", () => {
+  it("is set by every terminal transition and never by approve", async () => {
+    const { t, ids, seed } = await setup();
+    const tool2 = await seedTool(t, ids.lender);
+    const closedAt = async (id: Id<"loans">) => (await getLoan(t, id))!.closedAt;
+
+    // approve: the approved loan stays open (no closedAt); the auto-declined sibling closes (has it).
+    const requested = await seed("requested", "2026-12-12", "2026-12-14");
+    const sibling = await seed("requested", "2026-12-13", "2026-12-15", { borrowerId: ids.b2 });
+    expect(await closedAt(requested)).toBeUndefined();
+    expect(await run(t, "lender", "approve", requested)).toEqual({ ok: true, data: { autoDeclined: 1 } });
+    expect(await closedAt(requested)).toBeUndefined();
+    expect(await closedAt(sibling)).toEqual(NOWISH);
+
+    // decline / cancel / returned / notReturned, each through its real mutation.
+    const toDecline = await seed("requested", "2026-12-20", "2026-12-21");
+    const toCancel = await seed("requested", "2026-12-22", "2026-12-23");
+    const toReturn = await seed("approved", "2026-12-07", "2026-12-13");
+    const toLose = await seed("approved", "2026-12-01", "2026-12-07");
+    expect(await run(t, "lender", "decline", toDecline)).toEqual({ ok: true, data: null });
+    expect(await run(t, "borrower", "cancel", toCancel)).toEqual({ ok: true, data: null });
+    expect(await run(t, "lender", "markReturned", toReturn)).toEqual({ ok: true, data: null });
+    expect(await run(t, "lender", "markNotReturned", toLose)).toEqual({ ok: true, data: null });
+    for (const id of [toDecline, toCancel, toReturn, toLose]) expect(await closedAt(id)).toEqual(NOWISH);
+
+    // A cascade (admin.removeListing) goes through transition too: declines requested, cancels future approved.
+    const cReq = await seed("requested", "2026-12-12", "2026-12-14", { toolId: tool2 });
+    const cApp = await seed("approved", "2026-12-20", "2026-12-22", { toolId: tool2 });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId: tool2, reason: "spam" })).toMatchObject({ ok: true });
+    expect(await getLoan(t, cReq)).toMatchObject({ status: "declined", closedAt: NOWISH });
+    expect(await getLoan(t, cApp)).toMatchObject({ status: "cancelled", closedAt: NOWISH });
+    // The approved loan from the top is still open.
+    expect(await closedAt(requested)).toBeUndefined();
+  });
+});
+
+describe("request duplicate check and stale requests", () => {
+  it("request ignores the borrower's own stale request when checking duplicates", async () => {
+    const { t, toolId, seed } = await setup();
+    await seed("requested", "2026-12-08", "2026-12-13"); // today-2 .. today+3, same borrower
+    const res = await act(t, "borrower").mutation(api.loans.request, REQ(toolId, "2026-12-11", "2026-12-12"));
+    expect(res).toEqual({ ok: true, data: { id: expect.any(String) } });
+  });
+
+  it("a live (startDate == today) overlapping request of the borrower is still a duplicate", async () => {
+    const { t, toolId, seed } = await setup();
+    await seed("requested", "2026-12-10", "2026-12-13");
+    expect(await act(t, "borrower").mutation(api.loans.request, REQ(toolId, "2026-12-11", "2026-12-12"))).toEqual({ ok: false, code: "CONFLICT" });
+    expect(await allLoans(t)).toHaveLength(1);
+  });
+
+  it("once the stale request is skipped, the fresh one is itself a duplicate for the next try", async () => {
+    const { t, ids, toolId, seed } = await setup();
+    await seed("requested", "2026-12-09", "2026-12-13", { borrowerId: ids.b2 });
+    await seed("requested", "2026-12-09", "2026-12-13");
+    await requestOk(t, "borrower", toolId, "2026-12-11", "2026-12-12");
+    expect(await act(t, "borrower").mutation(api.loans.request, REQ(toolId, "2026-12-11", "2026-12-12"))).toEqual({ ok: false, code: "CONFLICT" });
+  });
+
+  it("approve still auto-declines an overlapping stale requested loan", async () => {
+    const { t, ids, seed } = await setup();
+    const target = await seed("requested", "2026-12-11", "2026-12-12");
+    const stale = await seed("requested", "2026-12-08", "2026-12-13", { borrowerId: ids.b2 });
+    expect(await run(t, "lender", "approve", target)).toEqual({ ok: true, data: { autoDeclined: 1 } });
+    expect(await getLoan(t, stale)).toMatchObject({ status: "declined" });
+  });
+});
+
+describe("approved-loan overlap is inclusive at the index bound", () => {
+  it("request: an approved loan with endDate === start conflicts; endDate === start-1 does not", async () => {
+    const { t, ids, toolId, seed } = await setup();
+    await seed("approved", "2026-12-12", "2026-12-14", { borrowerId: ids.b2 });
+    expect(await act(t, "borrower").mutation(api.loans.request, REQ(toolId, "2026-12-14", "2026-12-16"))).toEqual({ ok: false, code: "CONFLICT" });
+    expect(await allLoans(t)).toHaveLength(1);
+    await requestOk(t, "borrower", toolId, "2026-12-15", "2026-12-16");
+  });
+
+  it("approve: an approved loan with endDate === start conflicts; endDate === start-1 approves", async () => {
+    const { t, ids, seed } = await setup();
+    await seed("approved", "2026-12-12", "2026-12-14", { borrowerId: ids.b2 });
+    const touching = await seed("requested", "2026-12-14", "2026-12-16");
+    const clear = await seed("requested", "2026-12-15", "2026-12-16");
+    const before = await getLoan(t, touching);
+    expect(await run(t, "lender", "approve", touching)).toEqual({ ok: false, code: "CONFLICT" });
+    expect(await getLoan(t, touching)).toEqual(before);
+    expect(await run(t, "lender", "approve", clear)).toEqual({ ok: true, data: { autoDeclined: 1 } });
+    expect(await getLoan(t, touching)).toMatchObject({ status: "declined" }); // the touching one was refused, then swept as an overlapping request
+  });
+
+  it("an approved loan wholly before the candidate never blocks, and a later one still does", async () => {
+    const { t, ids, toolId, seed } = await setup();
+    await seed("approved", "2026-11-01", "2026-11-05", { borrowerId: ids.b2 });
+    await seed("approved", "2026-12-20", "2026-12-22", { borrowerId: ids.b2 });
+    await requestOk(t, "borrower", toolId, "2026-12-12", "2026-12-14");
+    expect(await act(t, "borrower").mutation(api.loans.request, REQ(toolId, "2026-12-19", "2026-12-21"))).toEqual({ ok: false, code: "CONFLICT" });
+  });
+});
+
+describe("audit action naming", () => {
+  it("markNotReturned audits as loans.not_returned, and the old name is never written", async () => {
+    const { t, ids, seed } = await setup();
+    const id = await seed("approved", "2026-12-01", "2026-12-07");
+    expect(await run(t, "lender", "markNotReturned", id)).toEqual({ ok: true, data: null });
+    expect(await rowsFor(t, "loans.not_returned")).toEqual([allowRow(ids.lender, "loans.not_returned", id)]);
+    expect(await rowsFor(t, "loans.notReturned")).toEqual([]);
   });
 });

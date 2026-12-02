@@ -3,6 +3,7 @@ import { v } from "convex/values";
 
 export const CATEGORIES = ["power_tools", "hand_tools", "garden", "kitchen", "camping", "cleaning", "other"] as const;
 export const CONDITIONS = ["new", "good", "fair", "worn"] as const;
+export const TERMINAL_STATUSES = ["declined", "cancelled", "returned", "notReturned"] as const;
 export const LOAN_STATUSES = ["requested", "approved", "declined", "cancelled", "returned", "notReturned"] as const;
 export type Category = (typeof CATEGORIES)[number];
 export type Condition = (typeof CONDITIONS)[number];

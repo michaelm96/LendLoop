@@ -1,6 +1,7 @@
 import type { DatabaseWriter } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import type { NotificationKind } from "../schema";
+import { TERMINAL_STATUSES } from "./domain";
 
 // Transactional outbox (spec §6.6): written in the same mutation as the loan transition. References only; the PII
 // payload is built at delivery time (§6.7). Layer 1 only enqueues; Layer 2 delivers.
@@ -32,6 +33,7 @@ export type Notify = { kind: NotificationKind; recipientId: Id<"users"> };
 // Several recipients share one version; their eventKeys differ by recipient.
 export async function transition(db: DatabaseWriter, loan: Doc<"loans">, patch: Partial<Doc<"loans">>, now: number, ...notify: Notify[]) {
   const version = loan.version + 1;
-  await db.patch(loan._id, { ...patch, version });
+  const closed = patch.status !== undefined && (TERMINAL_STATUSES as readonly string[]).includes(patch.status);
+  await db.patch(loan._id, { ...patch, ...(closed ? { closedAt: now } : {}), version });
   for (const n of notify) await enqueueNotification(db, { loanId: loan._id, version, now, ...n });
 }

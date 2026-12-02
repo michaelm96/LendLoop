@@ -8,7 +8,7 @@ export type Availability = { state: "available" } | { state: "on_loan"; until: s
 export async function getAvailability(db: DatabaseReader, toolId: Id<"tools">, today: string): Promise<Availability> {
   const approved = await db
     .query("loans")
-    .withIndex("by_tool_status", (q) => q.eq("toolId", toolId).eq("status", "approved"))
+    .withIndex("by_tool_status_end", (q) => q.eq("toolId", toolId).eq("status", "approved"))
     .collect();
   if (approved.some((l) => l.endDate < today)) return { state: "overdue" };
   const covering = approved.filter((l) => l.startDate <= today && today <= l.endDate);

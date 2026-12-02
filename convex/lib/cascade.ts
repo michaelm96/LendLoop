@@ -31,7 +31,7 @@ export async function closeToolLoans(db: DatabaseWriter, toolId: Id<"tools">, c:
   const on = (status: "requested" | "approved") =>
     db
       .query("loans")
-      .withIndex("by_tool_status", (q) => q.eq("toolId", toolId).eq("status", status))
+      .withIndex("by_tool_status_end", (q) => q.eq("toolId", toolId).eq("status", status))
       .collect();
   const requested = await on("requested");
   for (const l of requested) await close(db, c, l, "declined", action, reason, { kind: "request_auto_declined", recipientId: l.borrowerId });

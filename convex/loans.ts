@@ -25,10 +25,12 @@ function conflict(loan: Doc<"loans">, why: string): never {
 
 const overlaps = (a: Doc<"loans">, b: { startDate: string; endDate: string }) => rangesOverlap(a.startDate, a.endDate, b.startDate, b.endDate);
 
-function loansOn(db: DatabaseReader, toolId: Id<"tools">, status: "requested" | "approved") {
+// Loans that can overlap a range starting at fromDate: endDate >= fromDate (inclusive, so a loan ending on the
+// candidate's start day still overlaps). The caller's overlaps() does the exact check against the candidate's end.
+function loansOn(db: DatabaseReader, toolId: Id<"tools">, status: "requested" | "approved", fromDate: string) {
   return db
     .query("loans")
-    .withIndex("by_tool_status", (q) => q.eq("toolId", toolId).eq("status", status))
+    .withIndex("by_tool_status_end", (q) => q.eq("toolId", toolId).eq("status", status).gte("endDate", fromDate))
     .collect();
 }
 
@@ -50,10 +52,13 @@ export const request = userMutation({
     }
     if (tool.ownerId === user._id) throw new AppError("FORBIDDEN", `caller owns tool ${tool._id}`);
     validateLoanDates(args.startDate, args.endDate, today);
-    const dup = (await loansOn(db, tool._id, "requested")).find((l) => l.borrowerId === user._id && overlaps(l, args));
+    // A stale request (start already passed, never decided) must not lock the borrower out; the expiry job declines it.
+    const dup = (await loansOn(db, tool._id, "requested", args.startDate)).find(
+      (l) => l.borrowerId === user._id && l.startDate >= today && overlaps(l, args),
+    );
     if (dup) throw new AppError("CONFLICT", `caller already has overlapping request ${dup._id}`);
     // Booked dates (spec §4.2): approve would refuse this request anyway, so refuse it while the borrower can re-pick.
-    const booked = (await loansOn(db, tool._id, "approved")).find((l) => overlaps(l, args));
+    const booked = (await loansOn(db, tool._id, "approved", args.startDate)).find((l) => overlaps(l, args));
     if (booked) throw new AppError("CONFLICT", `dates overlap approved loan ${booked._id}`);
     return { audit: { targetType: "loans" }, lenderId: tool.ownerId };
   },
@@ -107,9 +112,9 @@ export const approve = userMutation({
     }
     // Spec §4.2, read in this same transaction (ASVS 2.3.4): concurrent approvals conflict and retry, then see these.
     if ((await getAvailability(db, loan.toolId, today)).state === "overdue") conflict(loan, "tool has an overdue loan");
-    const clash = (await loansOn(db, loan.toolId, "approved")).find((l) => overlaps(l, loan));
+    const clash = (await loansOn(db, loan.toolId, "approved", loan.startDate)).find((l) => overlaps(l, loan));
     if (clash) conflict(loan, `overlaps approved loan ${clash._id}`);
-    const autoDecline = (await loansOn(db, loan.toolId, "requested")).filter((l) => l._id !== loan._id && overlaps(l, loan));
+    const autoDecline = (await loansOn(db, loan.toolId, "requested", loan.startDate)).filter((l) => l._id !== loan._id && overlaps(l, loan));
     return { audit: audit(loanId), loan, autoDecline };
   },
   run: async ({ db, user, now, requestId }, _args, { loan, autoDecline }) => {
@@ -163,7 +168,7 @@ export const markReturned = userMutation({
 });
 
 export const markNotReturned = userMutation({
-  action: "loans.notReturned",
+  action: "loans.not_returned",
   args: byId,
   check: async ({ db, user, today }, { loanId }) => {
     const loan = await lenderLoan(db, user, loanId);
