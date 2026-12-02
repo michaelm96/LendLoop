@@ -496,6 +496,12 @@ describe("workflow settings", () => {
     expect(wf(OVERDUE).settings).toEqual({ ...base, errorWorkflow: ERRORS });
     expect(wf(ERRORS).settings).toEqual(base);
   });
+  // R70: deliberately none. A 3.4.1 timeout cancels the run but lets the in-flight Send Email finish (workflow-execute.js
+  // :625-628, :1318-1320; send.operation.js :180-279 never checks the signal), so the email goes out unconfirmed and the
+  // expired lease sends it again: it widens the duplicate window instead of closing it.
+  it("no workflow sets an executionTimeout (R70)", () => {
+    for (const w of workflows) expect(w.settings, w.id).not.toHaveProperty("executionTimeout");
+  });
   it("the Schedule Trigger is 1.4, daily at 08:00, misfirePolicy coalesce_owner", () => {
     const [t] = ofType(wf(OVERDUE), "scheduleTrigger");
     expect(t.typeVersion).toBe(1.4);
