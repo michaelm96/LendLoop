@@ -47,7 +47,9 @@ export async function markDelivered(db: DatabaseWriter, row: Row, now: number): 
 // (ASVS 16.3.4). requestId correlates the log line with the caller's (spec §6.12).
 export async function markFailed(db: DatabaseWriter, row: Row, now: number, error: string, requestId: string): Promise<void> {
   const attempt = row.attempts;
-  if (attempt >= MAX_ATTEMPTS) {
+  // Attempt 6, and any malformed value (not an integer 1-5: only a buggy caller or a data edit makes one), goes dead.
+  // Never a throw: the sweep handles expired send leases first, so one bad row would stall every delivery (ASVS 16.5.2).
+  if (!(Number.isInteger(attempt) && attempt >= 1 && attempt < MAX_ATTEMPTS)) {
     await db.patch(row._id, { status: "dead", nextAttemptAt: now, lastError: error });
     await db.insert("automationEvents", {
       loanId: row.loanId,

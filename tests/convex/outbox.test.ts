@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
-import { BACKOFF_MS, FETCH_TIMEOUT_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS, SWEEP_BATCH, retryDelay } from "../../convex/lib/outbox";
+import { BACKOFF_MS, FETCH_TIMEOUT_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS, SWEEP_BATCH, markFailed, retryDelay } from "../../convex/lib/outbox";
 import { SIGNATURE_HEADER, hmacHex } from "../../convex/lib/signing";
 import { IDENTITIES, as, makeT, seedUsers, type T, type Users } from "./setup";
 
@@ -573,6 +573,37 @@ describe("sending rows (n8n holds the claim)", () => {
     const [ev] = await events(t);
     expect(ev).toMatchObject({ loanId, kind: "notification_dead", detail: "attempts=6 lastError=send_unconfirmed" });
     expect(await rowOf(t, id)).toMatchObject({ status: "dead", attempts: 6, lastError: "send_unconfirmed", nextAttemptAt: ev.at });
+  });
+});
+
+// A malformed attempts value (only a buggy caller or a manual data edit makes one) can't be backed off. It must go
+// dead, never throw: the sweep handles expired send leases first, so a throw would roll back every sweep (ASVS 16.5.2).
+describe("malformed attempts never stall the sweep", () => {
+  const BAD: [string, number][] = [["0", 0], ["-1", -1], ["2.5", 2.5], ["NaN", Number.NaN], ["7.5", 7.5]];
+
+  it.each(BAD)("an expired sending row with attempts %s goes dead, and a due pending row is still claimed", async (_l, attempts) => {
+    const { t, users, loanId, id } = await setup();
+    await patchRow(t, id, { status: "sending", attempts, nextAttemptAt: T0 - 1 });
+    const other = await t.run((ctx) =>
+      ctx.db.insert("outbox", { eventKey: `${loanId}:other`, kind: "request_created", loanId, recipientId: users.owner, status: "pending", attempts: 0, nextAttemptAt: T0 - 1 }),
+    );
+    await sweep(t);
+    const [ev] = await events(t);
+    expect(await events(t)).toHaveLength(1);
+    expect(ev).toMatchObject({ loanId, kind: "notification_dead", source: "convex", detail: `attempts=${attempts} lastError=send_unconfirmed` });
+    expect(await rowOf(t, id)).toMatchObject({ status: "dead", lastError: "send_unconfirmed", nextAttemptAt: ev.at });
+    expect(await rowOf(t, other)).toMatchObject({ status: "pending", attempts: 1 });
+    expect((await scheduled(t)).map((j) => j.args[0])).toEqual([{ id: other, attempt: 1 }]);
+    expect(logs.lines.filter((l) => String(l.event).startsWith("wrapper."))).toEqual([]);
+  });
+
+  it.each(BAD)("markFailed never throws for attempts %s, and the dead row keeps the error category passed in", async (_l, attempts) => {
+    const { t, id } = await setup();
+    await patchRow(t, id, { attempts });
+    await t.run(async (ctx) => markFailed(ctx.db, (await ctx.db.get(id))!, Date.now(), "http_500", "req-malformed"));
+    const [ev] = await events(t);
+    expect(ev).toMatchObject({ kind: "notification_dead", detail: `attempts=${attempts} lastError=http_500` });
+    expect(await rowOf(t, id)).toMatchObject({ status: "dead", lastError: "http_500", nextAttemptAt: ev.at });
   });
 });
 
