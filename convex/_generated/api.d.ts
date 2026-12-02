@@ -10,6 +10,7 @@
 
 import type * as admin from "../admin.js";
 import type * as crons from "../crons.js";
+import type * as http from "../http.js";
 import type * as internal_admin from "../internal/admin.js";
 import type * as lib_audit from "../lib/audit.js";
 import type * as lib_authz from "../lib/authz.js";
@@ -39,6 +40,7 @@ import type {
 declare const fullApi: ApiFromModules<{
   admin: typeof admin;
   crons: typeof crons;
+  http: typeof http;
   "internal/admin": typeof internal_admin;
   "lib/audit": typeof lib_audit;
   "lib/authz": typeof lib_authz;
