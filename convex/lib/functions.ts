@@ -21,12 +21,14 @@ import {
   type ActionCtx,
   type DatabaseReader,
   type DatabaseWriter,
+  type MutationCtx,
 } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
 import { PendingSessionError, SuspendedCallerError, assertAdmin, getCaller, isActiveSession } from "./authz";
 import { todayUtc } from "./dates";
 import { AppError, type ErrorCode, type Result } from "./errors";
+import { rateLimiter, type LimitName } from "./limits";
 import { log } from "./log";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, WINDOW_MS, parseSigned, verifySignature, type FieldCheck } from "./signing";
 
@@ -42,6 +44,8 @@ export type Plan = { audit: { targetType: string; targetId?: string; reason?: st
 type MutationDef<A extends PropertyValidators, P extends Plan, O> = {
   action: string;
   args: A;
+  // The function's own bucket (lib/limits.ts). humanTiming and, for admins, adminAction always apply on top.
+  limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure">;
   check: (ctx: CheckCtx, args: ObjectType<A>) => Promise<P>; // read-only; throw AppError to deny
   run: (ctx: RunCtx, args: ObjectType<A>, plan: P) => Promise<O>; // writes only; must not throw AppError
   // For creates: the new id only exists after run. Any throw here rolls the whole mutation back.
@@ -139,9 +143,17 @@ export function adminQuery<A extends PropertyValidators, R>(def: QueryDef<A, R> 
   return decidedQuery("adminQuery", "admin", def.action, def.args, (ctx, user, a) => def.handler({ ...ctx, user: user! }, a));
 }
 
+// Takes one token from a bucket (ASVS 2.4.1, 2.4.2). Over the limit it denies with RATE_LIMITED; the reason holds
+// only the bucket name and the retry delay in ms.
+async function limit(ctx: MutationCtx, name: LimitName, key: string): Promise<void> {
+  const { ok, retryAfter } = await rateLimiter.limit(ctx, name, { key });
+  if (!ok) throw new AppError("RATE_LIMITED", `${name} retryAfter=${Math.ceil(retryAfter)}`);
+}
+
 // check (reader-only) decides; run (writer) acts. A deny commits only its audit row, because check
 // had nothing it could write with. Non-AppError throws propagate (foreign ConvexErrors masked):
-// rollback, generic client error.
+// rollback, generic client error. Limits run once the caller is known and before check, so a limited call reads no
+// target; a call check denies has still spent its tokens, and a call that rolls back gets them back.
 function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
   kind: string,
   admin: boolean,
@@ -160,14 +172,17 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
       try {
         user = await getCaller({ auth: ctx.auth, db });
         if (admin) assertAdmin(user);
+        await limit(ctx, "humanTiming", user._id);
+        if (admin) await limit(ctx, "adminAction", user._id);
+        if (def.limit) await limit(ctx, def.limit, user._id);
         plan = await def.check({ db, user, now, today }, args);
       } catch (e) {
         if (!(e instanceof AppError)) throw masked(e, requestId, def.action);
         const actorId = actorOf(e, user);
         log("warn", "authz.deny", { requestId, fn: def.action, actorId, subject: subjectOf(e), decision: "deny", code: e.code, reason: e.reason });
-        // Audit rows only for callers with a users row. UNAUTHENTICATED and NOT_PROVISIONED are log-only,
-        // which bounds audit-table growth until rate limits exist (spec §6.3).
-        if (actorId !== undefined) {
+        // Audit rows only for callers with a users row. UNAUTHENTICATED and NOT_PROVISIONED are log-only (spec §6.3),
+        // and so is RATE_LIMITED: an audit row per refused call would let a flood grow the audit table.
+        if (actorId !== undefined && e.code !== "RATE_LIMITED") {
           await writeAudit(ctx.db, {
             requestId,
             actorId,
@@ -212,7 +227,8 @@ export function adminMutation<A extends PropertyValidators, P extends Plan, O>(d
   return auditedMutation("adminMutation", true, def);
 }
 
-// Only users.ensure uses this: identity required, users row not required.
+// Only users.ensure uses this: identity required, users row not required. Limited by `ensure`, keyed by
+// identity.subject (there may be no users row yet); no humanTiming. A limited call is log-only.
 export function identityMutation<A extends PropertyValidators, R>(def: {
   action: string;
   args: A;
@@ -236,6 +252,12 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
       }
       let data: R;
       try {
+        const { ok, retryAfter } = await rateLimiter.limit(ctx, "ensure", { key: identity.subject });
+        if (!ok) {
+          const reason = `ensure retryAfter=${Math.ceil(retryAfter)}`;
+          log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "RATE_LIMITED", reason });
+          return { ok: false, code: "RATE_LIMITED" };
+        }
         data = await def.handler({ db: ctx.db, identity, now: Date.now(), requestId }, args);
       } catch (e) {
         throw masked(e, requestId, def.action);

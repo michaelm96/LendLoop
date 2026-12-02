@@ -23,6 +23,7 @@ import type * as lib_dto from "../lib/dto.js";
 import type * as lib_email from "../lib/email.js";
 import type * as lib_errors from "../lib/errors.js";
 import type * as lib_functions from "../lib/functions.js";
+import type * as lib_limits from "../lib/limits.js";
 import type * as lib_log from "../lib/log.js";
 import type * as lib_notify from "../lib/notify.js";
 import type * as lib_outbox from "../lib/outbox.js";
@@ -57,6 +58,7 @@ declare const fullApi: ApiFromModules<{
   "lib/email": typeof lib_email;
   "lib/errors": typeof lib_errors;
   "lib/functions": typeof lib_functions;
+  "lib/limits": typeof lib_limits;
   "lib/log": typeof lib_log;
   "lib/notify": typeof lib_notify;
   "lib/outbox": typeof lib_outbox;
@@ -96,4 +98,6 @@ export declare const internal: FilterApi<
   FunctionReference<any, "internal">
 >;
 
-export declare const components: {};
+export declare const components: {
+  rateLimiter: import("@convex-dev/rate-limiter/_generated/component.js").ComponentApi<"rateLimiter">;
+};

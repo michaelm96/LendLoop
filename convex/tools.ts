@@ -58,6 +58,7 @@ export const mine = userQuery({
 
 export const create = userMutation({
   action: "tools.create",
+  limit: "toolCreate",
   args: toolFields,
   check: async (_ctx, args) => ({ audit: { targetType: "tools" }, input: validateToolInput(args) }),
   run: async ({ db, user, now }, _args, { input }) => ({
@@ -68,6 +69,7 @@ export const create = userMutation({
 
 export const update = userMutation({
   action: "tools.update",
+  limit: "toolWrite",
   args: { toolId: v.id("tools"), ...toolFields },
   check: async ({ db, user }, args) => {
     assertToolOwner(user, await db.get(args.toolId));
@@ -81,6 +83,7 @@ export const update = userMutation({
 
 export const remove = userMutation({
   action: "tools.delete",
+  limit: "toolWrite",
   args: { toolId: v.id("tools") },
   check: async ({ db, user }, args) => {
     assertToolOwner(user, await db.get(args.toolId));

@@ -47,7 +47,8 @@ it("docs/security/authorization.md is generated from the matrix", () => {
 // Matrix completeness (both directions) and kind restrictions, using the same wrapper tag as no-raw-exports.
 // Visibility comes from Convex's own registration flags, never from the file path: a public function placed under
 // internal/ still lands in the public set and fails the MATRIX comparison.
-const loaded = import.meta.glob(["../../convex/**/*.ts", "!../../convex/_generated/**"], { eager: true }) as Record<
+// convex.config.ts (the component config) defines no functions and only loads in the Convex runtime.
+const loaded = import.meta.glob(["../../convex/**/*.ts", "!../../convex/_generated/**", "!../../convex/convex.config.ts"], { eager: true }) as Record<
   string,
   Record<string, unknown>
 >;
