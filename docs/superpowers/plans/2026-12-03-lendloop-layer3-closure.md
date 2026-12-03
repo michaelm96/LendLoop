@@ -310,7 +310,9 @@ Then C3, C4b, C5a, C6, C8a, C8b, C10 and C12.
 
 ### C8a: Docs: sessions, authentication, authorization
 
-**Rows:** 6.1.2, 6.4.4, 7.1.2, 7.1.1 (after C5b), 8.1.3, 8.1.4, 16.1.1, 3.6.1.
+**Rows:** 6.1.2, 6.4.4, 6.8.4, 7.1.2, 7.1.1 (after C5b), 8.1.3, 8.1.4, 16.1.1, 3.6.1.
+
+6.8.4 was added by the C1 ruling. It needs the documented minimum-strength fallback: when Convex receives no second-factor claim, LendLoop assumes the weakest factor, a password alone.
 
 **Files:** `docs/security/sessions.md`, `docs/security/authorization.md` (generated from `tests/authz/matrix.ts`; put the new prose in its header template), `docs/security/logging-inventory.md`, `docs/security/risky-components.md`, `app/layout.tsx` (pin clerk-js and the UI to exact versions, if the props exist in @clerk/nextjs 7.10.11; check `node_modules` first).
 
