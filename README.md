@@ -23,15 +23,16 @@ bash scripts/smoke-infra.sh        # checks every service is up, and the C6 hard
 All ports bind to 127.0.0.1 only. `scripts/gen-secrets.sh` needs Docker running: it hashes Mailpit's password with the Caddy image the compose file pins.
 
 The compose layout, from closure task C6:
-- n8n logs in to Postgres as its own role, which is not a superuser and owns only its database (`infra/postgres/init.sql`). Postgres makes every password verifier with 100,000 SCRAM iterations, the most n8n's database client accepts.
+- n8n logs in to Postgres as its own role, which is not a superuser and owns only its database (`infra/postgres/init.sql`). Its password verifier takes 100,000 SCRAM iterations, the most n8n's database client accepts; the superuser's takes 600,000.
 - Postgres, the n8n task runners and Mailpit sit on internal networks, with no route out of the host.
-- n8n's public REST API, and with it its API docs, is off.
+- n8n's API keys and Swagger UI are off. Its public API (`/api/v1`) still answers the editor's signed-in session, and n8n serves its OpenAPI file, /api/v1/openapi.yml, without sign-in until closure task C6b puts n8n behind a proxy.
 - Mailpit asks for a login, and a Caddy proxy in front of it marks every answer `Cache-Control: no-store`.
 
 **A stack set up before C6** needs a one-time migration, which recreates n8n's database:
-- Run `bash scripts/migrate-c6.sh --yes` from the repo, with the stack still up as it was, before any other `docker compose` command.
+- Run `bash scripts/migrate-c6.sh --yes` from the repo, with the stack still up as it was. Until it finishes, compose refuses the new file on that stack (`LENDLOOP_C6_LAYOUT` is not in `.env`), so nothing starts n8n on a new, empty database first.
 - It backs up n8n's database to `backups/` first, and leaves the old volume in place.
-- Its comment lists the steps, and the way back.
+- If a check fails, it stops n8n and prints the way back, which removes containers and never volumes, and how to try again. Its comment lists every step.
+- Once `npm run test:integration` passes on the moved stack, delete the backup and the old volume, as it says. Never run `docker compose down -v` on it: that removes the new volume, n8n's data from then on.
 
 ## 2. Configure Convex
 

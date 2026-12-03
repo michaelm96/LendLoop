@@ -37,11 +37,11 @@ check mailpit-api signed_in -fsS "$mailpit/api/v1/info"
 [ "$(status "$mailpit/api/v1/messages")" = 401 ] && pass mailpit-needs-login || fail mailpit-needs-login
 [ "$(signed_in -s -o /dev/null -w '%header{cache-control}' "$mailpit/api/v1/messages")" = no-store ] && pass mailpit-no-store || fail mailpit-no-store
 
-# 13.2.2, 11.4.2: n8n's role is not a superuser, and both stored verifiers take 100,000 iterations. Prints only the
-# verifiers' algorithm and iteration count, never a salt or key.
+# 13.2.2, 11.4.2: n8n's role is not a superuser and its verifier takes 100,000 iterations (the most n8n's client accepts),
+# the superuser's 600,000. Prints only a SCRAM verifier's algorithm and iteration count, never a salt, key or other hash.
 roles=$(docker compose exec -T n8n-postgres psql -U postgres -tAc \
-  "select string_agg(rolname || ' ' || rolsuper || ' ' || split_part(rolpassword, ':', 1), ', ' order by rolname) from pg_authid where rolpassword is not null" || true)
-[ "$roles" = 'n8n false SCRAM-SHA-256$100000, postgres true SCRAM-SHA-256$100000' ] && pass postgres-roles || { echo "$roles"; fail postgres-roles; }
+  "select string_agg(rolname || ' ' || rolsuper || ' ' || case when rolpassword like 'SCRAM-SHA-256\$%' then split_part(rolpassword, ':', 1) else 'not SCRAM' end, ', ' order by rolname) from pg_authid where rolpassword is not null" || true)
+[ "$roles" = 'n8n false SCRAM-SHA-256$100000, postgres true SCRAM-SHA-256$600000' ] && pass postgres-roles || { echo "$roles"; fail postgres-roles; }
 
 cfg=$(docker compose config) || fail compose-config
 ! grep -q ':latest' <<<"$cfg" || fail no-latest-tags

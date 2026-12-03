@@ -44,6 +44,9 @@ services:
     # Appendix C's 600,000: n8n 3.4.1's pg client (pg 8.21.0, lib/crypto/sasl.js) refuses a count over 100,000, and n8n
     # can't pass it scramMaxIterations, so at 600,000 n8n can't log in (seen on a throwaway stack, 2026-12-03)
     command: ["postgres", "-c", "scram_iterations=100000"]
+    # Not a secret: gen-secrets.sh writes it, and migrate-c6.sh only once a stack set up before C6 is moved. Compose
+    # refuses every command without it, so an older stack never starts n8n on a new, empty database by accident.
+    labels: ["lendloop.layout=${LENDLOOP_C6_LAYOUT:?run scripts/migrate-c6.sh on a stack set up before C6}"]
     environment:
       # 13.2.2: the image makes POSTGRES_USER a superuser, so that is `postgres`, which only init.sql and the operator use;
       # init.sql gives n8n a role of its own that is not one
@@ -61,6 +64,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 30s # init.sql's first start
 
   n8n:
     image: docker.n8n.io/n8nio/n8n@sha256:95f4fabd308669b35761ccf5b0d0a63526da06135e7e44d19d14694dbfd340be # 3.4.1
@@ -103,7 +107,8 @@ services:
       # 3.4.1 has no inline mode (v3 removed "default"); notify's Verify gets the raw body inline because no workflow sets binaryMode "combined" (workflow-exports.test.ts)
       N8N_DEFAULT_BINARY_DATA_MODE: filesystem
       # 15.2.3, 13.4.5: nothing uses n8n's public REST API. In 3.4.1 this turns off its API keys (no key can be made, and
-      # /api/v1 refuses anyone without the editor's session) and its Swagger UI; n8n still serves /api/v1/openapi.yml
+      # /api/v1 refuses anyone without the editor's session) and its Swagger UI; n8n still serves /api/v1/openapi.yml to
+      # anyone until closure task C6b puts n8n behind a proxy
       N8N_PUBLIC_API_DISABLED: "true"
       N8N_PUBLIC_API_SWAGGERUI_DISABLED: "true"
     # default: the published port and Convex; db, runners and mail: its own Postgres, task runners and Mailpit's SMTP

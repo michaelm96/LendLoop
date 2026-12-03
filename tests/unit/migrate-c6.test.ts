@@ -1,7 +1,7 @@
 // @vitest-environment node
-// scripts/migrate-c6.sh (D13), run by bash against stubs only: a temp copy of the repo layout with a dummy .env, and stub
-// docker and curl first on PATH that record every call and answer like the old layout. No real container, volume or
-// database is touched; the script's commands were rehearsed by hand on a throwaway compose project instead.
+// scripts/migrate-c6.sh (D13) and scripts/gen-secrets.sh, run by bash against stubs only: a temp copy of the repo layout
+// with a dummy .env, and stub docker and curl first on PATH that record every call and answer like a stack on the old
+// layout. No real container, volume or database is touched; the script itself was rehearsed on a throwaway project.
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,42 +9,62 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 const REPO = new URL("../../", import.meta.url);
-const OLD_ENV = ["INSTANCE_NAME=lendloop", `INSTANCE_SECRET=${"1".repeat(64)}`, `POSTGRES_PASSWORD=${"2".repeat(48)}`, `LENDLOOP_C2N_KEY=${"a".repeat(64)}`];
-const ROLES = "n8n false SCRAM-SHA-256$100000, postgres true SCRAM-SHA-256$100000";
+// A stack set up before C6: its own keys, and none of C6's secrets.
+const OLD_ENV = [
+  "INSTANCE_NAME=lendloop",
+  `INSTANCE_SECRET=${"1".repeat(64)}`,
+  `N8N_ENCRYPTION_KEY=${"2".repeat(64)}`,
+  `N8N_RUNNERS_AUTH_TOKEN=${"3".repeat(64)}`,
+  `POSTGRES_PASSWORD=${"4".repeat(48)}`,
+  `LENDLOOP_C2N_KEY=${"a".repeat(64)}`,
+];
+const GOOD_ROLES = "n8n false SCRAM-SHA-256$100000, postgres true SCRAM-SHA-256$600000";
+const COUNTS = "credentials_entity 3\\nsettings 9\\nuser 1\\nworkflow_entity 3\\n";
+const TOC = ["workflow_entity", "credentials_entity", "user", "settings", "project", "project_relation", "shared_workflow", "shared_credentials", "migrations"]
+  .map((t, i) => `${i + 1}; 0 0 TABLE DATA public ${t} n8n\\n`)
+  .join("");
 
-// Answers as the old layout would. TOC is what `pg_restore --list` prints for the dump.
+// Answers as compose project "lltest" on the old layout would. The new volume exists once the script has started the
+// new Postgres (or from the start with NDB_EXISTS=1). Every answer can be overridden through the environment.
 const docker = `#!/bin/bash
 echo "docker $*" >> "$REC"
 case "$*" in
   "run --rm -i --network none caddy@sha256:"*) cat >/dev/null; printf '$2a$10$%s\\n' "$(printf 'x%.0s' {1..53})" ;;
-  "compose ps --status running --services") printf 'n8n-postgres\\nn8n\\n' ;;
-  *"rolsuper from pg_roles"*) echo "$SUPER" ;;
-  *"count(*) from workflow_entity"*) echo "3 workflows, 3 credentials" ;;
-  *"pg_dump "*) echo "PGDMP fake dump" ;;
-  *"pg_restore --list"*) printf '%b' "$TOC" ;;
-  *"from pg_authid"*) echo '${ROLES}' ;;
+  "ps "*) echo lltest-n8n-postgres-1 ;;
+  "inspect -f "*) echo "$VOLUME" ;;
+  "volume inspect lltest_n8n-db") [ "$NDB_EXISTS" = 1 ] || grep -q "compose up -d --wait n8n-postgres" "$REC" || exit 1 ;;
+  "exec lltest-n8n-postgres-1 psql"*"rolsuper from pg_roles"*) echo "$SUPER" ;;
+  "exec lltest-n8n-postgres-1 psql"*"global:owner"*) echo 1 ;;
+  "exec lltest-n8n-postgres-1 psql"*"query_to_xml"*) printf '%b' "$COUNTS" ;;
+  "exec lltest-n8n-postgres-1 pg_dump"*) echo "PGDMP fake dump" ;;
+  "exec -i lltest-n8n-postgres-1 pg_restore --list") cat >/dev/null; printf '%b' "$TOC" ;;
+  "compose exec -T n8n-postgres psql -U postgres -d n8n"*"pg_tables"*) echo "$PUBLIC_TABLES" ;;
+  "compose exec -T n8n-postgres pg_restore"*) cat >/dev/null ;;
+  "compose exec -T n8n-postgres psql -U postgres -d postgres"*"pg_authid"*) echo "$ROLES" ;;
+  "compose exec -T n8n-postgres psql -U n8n -d n8n"*"query_to_xml"*) printf '%b' "$COUNTS_AFTER" ;;
+  "compose exec -T n8n-postgres psql -U n8n -d n8n"*"global:owner"*) echo "$OWNER_AFTER" ;;
 esac
 `;
 const curl = `#!/bin/bash
 echo "curl $*" >> "$REC"
-printf '%s' '{"data":{"userManagement":{"showSetupOnFirstLoad":false}}}'
+printf '{"data":{"userManagement":{"showSetupOnFirstLoad":%s}}}' "$SETUP"
 `;
-const GOOD_TOC = "1; 0 0 TABLE DATA public workflow_entity n8n\\n2; 0 0 TABLE DATA public credentials_entity n8n\\n";
 
+type Opts = { env?: string; script?: string; fresh?: boolean; answers?: Record<string, string> };
 let dir: string | undefined;
 afterEach(() => {
   if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
   dir = undefined;
 });
 
-// By default a checkout set up before C6: an .env without C6's secrets, and .env.local at mode 644 (README §2's old copy
-// step). `fresh` starts with neither, as a new clone does; `script` runs gen-secrets.sh instead.
-function run(args: string[], o: { super?: string; toc?: string; script?: string; fresh?: boolean } = {}) {
+// By default a checkout set up before C6: OLD_ENV, and .env.local at mode 644 (README §2's old copy step). `fresh`
+// starts with neither, as a new clone does; `script` runs gen-secrets.sh instead.
+function run(args: string[], o: Opts = {}) {
   dir = mkdtempSync(join(tmpdir(), "lendloop-migrate-c6-"));
   for (const d of ["scripts", "bin"]) mkdirSync(join(dir, d));
   for (const f of ["scripts/migrate-c6.sh", "scripts/gen-secrets.sh", "docker-compose.yml", ".env.local.example"]) copyFileSync(new URL(f, REPO), join(dir, f));
   if (o.fresh !== true) {
-    writeFileSync(join(dir, ".env"), `${OLD_ENV.join("\n")}\n`);
+    writeFileSync(join(dir, ".env"), o.env ?? `${OLD_ENV.join("\n")}\n`);
     chmodSync(join(dir, ".env"), 0o644);
     writeFileSync(join(dir, ".env.local"), "CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\n");
     chmodSync(join(dir, ".env.local"), 0o644);
@@ -54,16 +74,23 @@ function run(args: string[], o: { super?: string; toc?: string; script?: string;
     chmodSync(join(dir, "bin", name), 0o755);
   }
   const rec = join(dir, "calls.txt");
+  writeFileSync(rec, "");
+  const answers = { VOLUME: "lltest_n8n-pg", NDB_EXISTS: "0", SUPER: "t", COUNTS, TOC, PUBLIC_TABLES: "0", ROLES: GOOD_ROLES, COUNTS_AFTER: COUNTS, OWNER_AFTER: "1", SETUP: "false", ...o.answers };
   const r = spawnSync("/bin/bash", [join(dir, "scripts", o.script ?? "migrate-c6.sh"), ...args], {
     cwd: dir,
     encoding: "utf8",
     timeout: 30_000,
-    env: { NODE_ENV: "test", PATH: `${join(dir, "bin")}:/usr/bin:/bin`, HOME: dir, REC: rec, SUPER: o.super ?? "t", TOC: o.toc ?? GOOD_TOC },
+    env: { NODE_ENV: "test", PATH: `${join(dir, "bin")}:/usr/bin:/bin`, HOME: dir, REC: rec, COMPOSE_PROJECT_NAME: "lltest", ...answers },
   });
-  const calls = existsSync(rec) ? readFileSync(rec, "utf8").trim().split("\n") : [];
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr, calls, dir };
+  const calls = readFileSync(rec, "utf8").split("\n").filter(Boolean);
+  const env = readFileSync(join(dir, ".env"), "utf8");
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, calls, dir, env };
 }
 const at = (calls: string[], start: string) => calls.findIndex((c) => c.startsWith(start));
+const last = (calls: string[], start: string) => calls.findLastIndex((c) => c.startsWith(start));
+const START = "docker compose up -d --wait --force-recreate";
+const STOP_AFTER_FAILURE = "docker compose stop n8n n8n-runners";
+const WAY_BACK = "The way back (removes containers, never volumes):";
 
 describe("scripts/migrate-c6.sh", () => {
   it.each([[[]], [["--ye"]], [["yes"]]])("refuses without --yes (args %j): exit 2, no command run, .env unchanged", (args) => {
@@ -71,76 +98,128 @@ describe("scripts/migrate-c6.sh", () => {
     expect(r.status).toBe(2);
     expect(r.stderr).toContain("usage: bash scripts/migrate-c6.sh --yes");
     expect(r.calls).toEqual([]);
-    expect(readFileSync(join(r.dir, ".env"), "utf8")).toBe(`${OLD_ENV.join("\n")}\n`);
+    expect(r.env).toBe(`${OLD_ENV.join("\n")}\n`);
   });
 
-  it("backs up and checks the dump before anything changes Postgres, then restores and recreates, in that order", () => {
+  it("checks first, then backs up, restores and checks again before n8n starts, in that order", () => {
     const r = run(["--yes"]);
     expect(r.stderr).toBe("");
     expect(r.status).toBe(0);
     const order = [
+      "docker ps --filter label=com.docker.compose.project=lltest --filter label=com.docker.compose.service=n8n-postgres",
+      "docker inspect -f",
+      "docker exec lltest-n8n-postgres-1 psql -U n8n -d n8n -tAc select rolsuper",
+      "docker volume inspect lltest_n8n-db",
       "docker run --rm -i --network none caddy@sha256:", // gen-secrets --add-missing hashes Mailpit's new password
-      "docker compose ps --status running --services",
-      "docker compose exec -T n8n-postgres psql -U n8n -d n8n -tAc select rolsuper",
       "docker compose stop n8n-runners n8n",
-      "docker compose exec -T n8n-postgres pg_dump -U n8n -d n8n --format=custom",
-      "docker compose exec -T n8n-postgres pg_restore --list",
+      "docker exec lltest-n8n-postgres-1 psql -U n8n -d n8n -tAc select tablename",
+      "docker exec lltest-n8n-postgres-1 pg_dump -U n8n -d n8n --format=custom",
+      "docker exec -i lltest-n8n-postgres-1 pg_restore --list",
       "docker compose up -d --wait n8n-postgres",
+      "docker compose exec -T n8n-postgres psql -U postgres -d n8n -tAc select count(*) from pg_tables",
       "docker compose exec -T n8n-postgres pg_restore -U n8n -d n8n --no-owner --no-privileges --exit-on-error --single-transaction",
-      "docker compose up -d --wait --force-recreate",
+      "docker compose exec -T n8n-postgres psql -U postgres -d postgres",
+      "docker compose exec -T n8n-postgres psql -U n8n -d n8n -tAc select tablename",
+      START,
     ].map((c) => at(r.calls, c));
     expect(order.every((i) => i >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
-    expect(r.calls.filter((c) => / (up|down|rm|volume)\b/.test(c))).toHaveLength(2); // nothing else recreates or removes
-    expect(r.stdout).toContain("migrated: n8n kept its owner, 3 workflows, 3 credentials");
+    expect(r.calls.filter((c) => / (up|down|rm|prune)\b/.test(c))).toHaveLength(2); // nothing else recreates or removes
+    expect(r.stdout).toContain("migrated: n8n kept its owner and every table's row count (4 tables)");
   });
 
-  it("keeps the dump in backups/ and adds only the new secrets to .env; .env and .env.local end at mode 600; prints no value", () => {
+  it("keeps the dump and counts in backups/, keeps the stack's keys, adds C6's secrets and then the marker, at mode 600, printing none", () => {
     const r = run(["--yes"]);
-    const dumps = readdirSync(join(r.dir, "backups"));
-    expect(dumps).toHaveLength(1);
-    expect(readFileSync(join(r.dir, "backups", dumps[0]), "utf8")).toBe("PGDMP fake dump\n");
-    const env = readFileSync(join(r.dir, ".env"), "utf8").trim().split("\n");
-    expect(env.slice(0, OLD_ENV.length)).toEqual(OLD_ENV); // what was there is unchanged
-    expect(env.slice(OLD_ENV.length).map((l) => l.split("=")[0])).toEqual(["N8N_ENCRYPTION_KEY", "N8N_RUNNERS_AUTH_TOKEN", "POSTGRES_SUPERUSER_PASSWORD", "MAILPIT_UI_PASSWORD", "MAILPIT_UI_AUTH"]);
+    expect(r.status).toBe(0);
+    const files = readdirSync(join(r.dir, "backups")).sort();
+    expect(files.map((f) => f.replace(/\d{8}T\d{6}Z/, "T"))).toEqual(["n8n-T.counts", "n8n-T.counts.after", "n8n-T.dump"]);
+    expect(readFileSync(join(r.dir, "backups", files[2]), "utf8")).toBe("PGDMP fake dump\n");
+    const env = r.env.trim().split("\n");
+    expect(env.slice(0, OLD_ENV.length)).toEqual(OLD_ENV); // the stack's own keys, unchanged
+    expect(env.slice(OLD_ENV.length).map((l) => l.split("=")[0])).toEqual(["POSTGRES_SUPERUSER_PASSWORD", "MAILPIT_UI_PASSWORD", "MAILPIT_UI_AUTH", "LENDLOOP_C6_LAYOUT"]);
+    expect(env.at(-1)).toBe("LENDLOOP_C6_LAYOUT=c6"); // written last, once every check passed
     expect(statSync(join(r.dir, ".env")).mode & 0o777).toBe(0o600);
     expect(statSync(join(r.dir, ".env.local")).mode & 0o777).toBe(0o600); // was 644
     expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toBe("CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\n"); // not replaced
-    for (const line of env) expect(r.stdout + r.stderr).not.toContain(line.split("=")[1]);
+    for (const line of env.slice(1, -1)) expect(r.stdout + r.stderr).not.toContain(line.slice(line.indexOf("=") + 1));
   });
 
-  it("stops before any change to Postgres when the dump lacks n8n's tables", () => {
-    const r = run(["--yes"], { toc: "1; 0 0 TABLE DATA public workflow_entity n8n\\n" });
+  // Each failure exits 1, never writes the marker, and leaves n8n stopped: either never started again, or stopped again.
+  it.each<[string, Record<string, string>, string, boolean]>([
+    ["the row counts differ after the restore", { COUNTS_AFTER: "credentials_entity 2\\nsettings 9\\nuser 1\\nworkflow_entity 3\\n" }, "row counts differ after the restore", false],
+    ["the roles are wrong", { ROLES: "n8n true SCRAM-SHA-256$100000, postgres true SCRAM-SHA-256$600000" }, "unexpected roles: n8n true", false],
+    ["the owner is missing after the restore", { OWNER_AFTER: "0" }, "owner account is missing after the restore", false],
+    ["the new database is not empty before the restore", { PUBLIC_TABLES: "5" }, "already holds tables in n8n's database", false],
+    ["n8n shows its setup screen once started", { SETUP: "true" }, "n8n shows its owner setup screen", true],
+  ])("fails safe when %s: exit 1, n8n stopped, no marker, the way back and the retry printed", (_label, answers, message, started) => {
+    const r = run(["--yes"], { answers });
     expect(r.status).toBe(1);
-    expect(r.stderr).toContain("holds no data for credentials_entity: stopping before Postgres changes");
-    expect(at(r.calls, "docker compose up")).toBe(-1);
-    expect(at(r.calls, "docker compose exec -T n8n-postgres pg_restore -U n8n")).toBe(-1);
+    expect(r.stderr).toContain(message);
+    expect(r.env).not.toContain("LENDLOOP_C6_LAYOUT");
+    expect(r.stderr).toContain(WAY_BACK);
+    expect(r.stderr).toContain("docker volume rm lltest_n8n-db (never lltest_n8n-pg)");
+    expect(at(r.calls, "docker compose stop n8n-runners n8n")).toBeGreaterThanOrEqual(0); // stopped before the dump
+    if (started) {
+      expect(last(r.calls, STOP_AFTER_FAILURE)).toBeGreaterThan(at(r.calls, START));
+    } else {
+      expect(at(r.calls, START)).toBe(-1); // n8n never started again
+    }
+    if (answers.PUBLIC_TABLES !== undefined) expect(at(r.calls, "docker compose exec -T n8n-postgres pg_restore -U n8n")).toBe(-1);
   });
 
-  it("refuses a stack already on the C6 layout, before stopping anything", () => {
-    const r = run(["--yes"], { super: "f" });
+  it.each<[string, Opts, string]>([
+    ["a new volume left from an earlier attempt", { answers: { NDB_EXISTS: "1" } }, "lltest_n8n-db exists already, from an earlier attempt: docker volume rm lltest_n8n-db (never lltest_n8n-pg)"],
+    ["Postgres already on the new volume, without the marker", { answers: { VOLUME: "lltest_n8n-db" } }, "an earlier run stopped part-way. n8n's data is still in lltest_n8n-pg"],
+    ["a stack already migrated (the marker in .env)", { env: `${OLD_ENV.join("\n")}\nLENDLOOP_C6_LAYOUT=c6\n` }, "this stack is on the C6 layout already"],
+    ["n8n's role that is not the superuser", { answers: { SUPER: "f" } }, "not the layout this script moves"],
+    [".env without one of the stack's own keys", { env: `${OLD_ENV.filter((l) => !l.startsWith("N8N_ENCRYPTION_KEY=")).join("\n")}\n` }, ".env lacks N8N_ENCRYPTION_KEY"],
+  ])("refuses %s before changing anything: exit 1, nothing stopped, .env as it was", (_label, o, message) => {
+    const r = run(["--yes"], o);
     expect(r.status).toBe(1);
-    expect(r.stderr).toContain("already on the C6 layout");
-    expect(at(r.calls, "docker compose stop")).toBe(-1);
+    expect(r.stderr).toContain(message);
+    expect(r.calls.filter((c) => / (stop|up|rm|down)\b/.test(c) || c.startsWith("docker run "))).toEqual([]);
+    expect(r.env).toBe(o.env ?? `${OLD_ENV.join("\n")}\n`);
   });
 });
 
 describe("scripts/gen-secrets.sh (13.3.2)", () => {
-  it("on a fresh checkout writes .env and .env.local at mode 600, prints no value, and refuses a second run", () => {
+  it("on a fresh checkout writes .env, with the layout marker, and .env.local at mode 600, prints no value, and refuses a second run", () => {
     const r = run([], { script: "gen-secrets.sh", fresh: true });
     expect(r.status).toBe(0);
     expect(statSync(join(r.dir, ".env")).mode & 0o777).toBe(0o600);
     expect(statSync(join(r.dir, ".env.local")).mode & 0o777).toBe(0o600);
     expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toBe(readFileSync(new URL(".env.local.example", REPO), "utf8"));
-    const env = readFileSync(join(r.dir, ".env"), "utf8").trim().split("\n");
+    const env = r.env.trim().split("\n");
     expect(env.map((l) => l.split("=")[0])).toEqual([
       "INSTANCE_NAME", "INSTANCE_SECRET", "N8N_ENCRYPTION_KEY", "N8N_RUNNERS_AUTH_TOKEN",
-      "POSTGRES_PASSWORD", "POSTGRES_SUPERUSER_PASSWORD", "MAILPIT_UI_PASSWORD", "MAILPIT_UI_AUTH",
+      "POSTGRES_PASSWORD", "POSTGRES_SUPERUSER_PASSWORD", "MAILPIT_UI_PASSWORD", "MAILPIT_UI_AUTH", "LENDLOOP_C6_LAYOUT",
     ]);
-    expect(env.at(-1)).toMatch(/^MAILPIT_UI_AUTH='lendloop:\$2a\$10\$x{53}'$/); // the stub's hash, quoted so compose reads $ literally
-    for (const line of env.slice(1)) expect(r.stdout + r.stderr).not.toContain(line.slice(line.indexOf("=") + 1));
+    expect(env.at(-2)).toMatch(/^MAILPIT_UI_AUTH='lendloop:\$2a\$10\$x{53}'$/); // the stub's hash, quoted so compose reads $ literally
+    for (const line of env.slice(1, -1)) expect(r.stdout + r.stderr).not.toContain(line.slice(line.indexOf("=") + 1));
     const again = spawnSync("/bin/bash", [join(r.dir, "scripts", "gen-secrets.sh")], { encoding: "utf8", env: { NODE_ENV: "test", PATH: "/usr/bin:/bin" } });
     expect(again.status).toBe(1);
     expect(again.stderr).toContain("refusing to overwrite .env");
   });
+
+  it("--add-missing treats an empty KEY= as missing, never swallows a name after a last line with no newline, and writes no marker", () => {
+    const env = `${OLD_ENV.join("\n")}\nMAILPIT_UI_PASSWORD=\nMAILPIT_UI_AUTH=`; // no newline at the end
+    const r = run(["--add-missing"], { script: "gen-secrets.sh", env });
+    expect(r.status).toBe(0);
+    const lines = r.env.trim().split("\n");
+    expect(lines.slice(0, OLD_ENV.length + 2)).toEqual([...OLD_ENV, "MAILPIT_UI_PASSWORD=", "MAILPIT_UI_AUTH="]);
+    expect(lines.slice(OLD_ENV.length + 2).map((l) => l.split("=")[0])).toEqual(["POSTGRES_SUPERUSER_PASSWORD", "MAILPIT_UI_PASSWORD", "MAILPIT_UI_AUTH"]);
+    expect(lines.at(-2)).toMatch(/^MAILPIT_UI_PASSWORD=[0-9a-f]{48}$/); // the last line wins, as compose and the scripts read it
+  });
+
+  it.each(["INSTANCE_NAME", "INSTANCE_SECRET", "N8N_ENCRYPTION_KEY", "N8N_RUNNERS_AUTH_TOKEN", "POSTGRES_PASSWORD"])(
+    "--add-missing refuses an .env without %s and changes nothing: it never makes a stack's own key",
+    (key) => {
+      const env = `${OLD_ENV.map((l) => (l.startsWith(`${key}=`) ? `${key}=` : l)).join("\n")}\n`; // present but empty
+      const r = run(["--add-missing"], { script: "gen-secrets.sh", env });
+      expect(r.status).toBe(1);
+      expect(r.stderr).toContain(`.env lacks ${key}`);
+      expect(r.env).toBe(env);
+      expect(r.calls).toEqual([]); // not even the Mailpit hash
+    },
+  );
 });

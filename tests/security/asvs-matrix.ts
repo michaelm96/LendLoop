@@ -1763,11 +1763,12 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "LendLoop stores no password; Mailpit's login is bcrypt at cost 10, but Postgres verifiers take 100,000 SCRAM iterations, the most n8n's pg client accepts, below Appendix C's 600,000 (192-bit random passwords), and Clerk documents no hashing (inherited, unverified); production note.",
+      "LendLoop stores no password; Mailpit's login is bcrypt at cost 10 and Postgres's superuser verifier takes 600,000 iterations, but n8n's role takes 100,000, the most n8n's pg client accepts (192-bit random password), and Clerk documents no hashing (inherited, unverified); production note.",
     evidence: [
       CLERK_PASSWORDS,
       "docker-compose.yml#scram_iterations=100000",
       `${C6_PINS}#the server makes SCRAM verifiers with 100,000 iterations, the most n8n's pg client accepts`,
+      "infra/postgres/init.sql#SET scram_iterations = 600000;",
       `${INV}#Mailpit's login (development only)`,
       OBSERVED_C6,
       APPENDIX_C,
@@ -2049,13 +2050,13 @@ export const MATRIX: Record<string, Row> = {
   },
   "13.3.2": {
     status: "gap",
-    cause: "vendor",
+    cause: "app",
     reason:
-      "Compose passes each container only the secrets it names (Mailpit only its login's hash), n8n's Code nodes can't read env, and .env and .env.local are mode 600 (tested), but one .env holds every compose secret and any Convex function reads every env var; production note (vault).",
+      "Compose passes each container only the secrets it names (Mailpit only its login's hash), Code nodes can't read env, and .env and .env.local are mode 600 (tested), but one .env holds every compose secret (compose *_FILE secrets, C6b) and Convex functions read every env var; production note.",
     evidence: [
       "scripts/gen-secrets.sh#chmod 600 .env.local",
-      "tests/unit/migrate-c6.test.ts#on a fresh checkout writes .env and .env.local at mode 600",
-      "tests/unit/migrate-c6.test.ts#.env and .env.local end at mode 600",
+      "tests/unit/migrate-c6.test.ts#on a fresh checkout writes .env, with the layout marker, and .env.local at mode 600",
+      "tests/unit/migrate-c6.test.ts#adds C6's secrets and then the marker, at mode 600",
       "docker-compose.yml#N8N_BLOCK_ENV_ACCESS_IN_NODE: \"true\"",
       "tests/unit/compose-retention.test.ts#Code nodes cannot read the container's environment",
       `${SECRETS}#on the host holds every compose secret`,
@@ -2201,7 +2202,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "14.2.4": {
     status: "gap",
-    cause: "vendor",
+    cause: "app",
     reason:
       "Retention and minimal payloads run as data-classification.md sets them (tested) and Mailpit needs a login, but its access and logging rules hold only in part (Postgres password holders, Convex's argument echo) and its encryption rules not at all: unencrypted volumes, plain hops; production note.",
     evidence: [

@@ -47,7 +47,9 @@ describe("retention outside Convex (R16, R19)", () => {
 // Not retention: hardening pins, kept here because they read the same compose file.
 const HARDENING: [service: string, key: string, value: string][] = [
   ["n8n", "N8N_BLOCK_ENV_ACCESS_IN_NODE", "true"], // Code nodes cannot read the container's environment
-  ["n8n", "N8N_PUBLIC_API_DISABLED", "true"], // 13.4.5, 15.2.3: no public REST API, and so no API docs
+  // 15.2.3: no API keys and no Swagger UI. /api/v1 still answers the editor's session, and n8n 3.4.1 serves
+  // /api/v1/openapi.yml to anyone, until closure task C6b puts n8n behind a proxy.
+  ["n8n", "N8N_PUBLIC_API_DISABLED", "true"],
   ["n8n", "N8N_PUBLIC_API_SWAGGERUI_DISABLED", "true"],
   ["n8n", "DB_POSTGRESDB_USER", "n8n"], // n8n logs in as its own role, which init.sql makes (13.2.2)
   ["n8n-postgres", "POSTGRES_USER", "postgres"], // the image's superuser, which n8n never gets
@@ -70,14 +72,37 @@ const list = (service: string, key: string) =>
 const NETWORKS = /^networks:\n((?: {2}.*\n)*)/m.exec(COMPOSE)?.[1] ?? "";
 const network = (name: string) => new RegExp(`^ {2}${name}:\\n((?: {4}.*\\n)*)`, "m").exec(NETWORKS)?.[1] ?? "";
 
+// init.sql's statements and psql commands, comments and blank lines dropped.
+const statements = (sql: string) =>
+  sql
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l !== "" && !l.startsWith("--"));
+
 describe("Postgres: n8n's role is not a superuser, and verifiers take 100,000 iterations (13.2.2, 11.4.2)", () => {
+  // Exactly these, in this order: a GRANT, an ALTER ROLE n8n SUPERUSER, a dropped REVOKE or a skipped re-hash all fail.
   it("init.sql makes n8n a login role with no superuser, role or database rights, owning only its database", () => {
-    expect(INIT_SQL).toMatch(/^CREATE ROLE n8n LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'n8n_password';$/m);
-    expect(INIT_SQL).toMatch(/^CREATE DATABASE n8n OWNER n8n;$/m);
-    expect(INIT_SQL.match(/^CREATE (ROLE|DATABASE)\b.*$/gm)).toHaveLength(2);
-    // The passwords come from the container's environment, never from the file.
-    expect(INIT_SQL).toMatch(/^\\getenv n8n_password N8N_DB_PASSWORD$/m);
-    expect(INIT_SQL).not.toMatch(/PASSWORD '/);
+    expect(statements(INIT_SQL)).toEqual([
+      "SET log_min_error_statement = panic;", // a failing statement's text, which holds a password, stays out of the log
+      "\\getenv superuser_password POSTGRES_PASSWORD", // the passwords come from the container's environment
+      "\\getenv n8n_password N8N_DB_PASSWORD",
+      "SET scram_iterations = 600000;", // the superuser's verifier at Appendix C's count; nothing uses it over SCRAM
+      "ALTER ROLE CURRENT_USER PASSWORD :'superuser_password';",
+      "RESET scram_iterations;", // n8n's verifier at the server's 100,000
+      "CREATE ROLE n8n LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD :'n8n_password';",
+      "CREATE DATABASE n8n OWNER n8n;",
+      "REVOKE ALL ON DATABASE n8n FROM PUBLIC;",
+      "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;",
+    ]);
+  });
+
+  it("control: the statement list drops comments and blank lines only, so an added GRANT shows", () => {
+    expect(statements(`-- note\n\nGRANT postgres TO n8n; -- tail\n  SET x = 1;`)).toEqual(["GRANT postgres TO n8n; -- tail", "SET x = 1;"]);
+  });
+
+  it("compose refuses to run without the C6 layout marker, so an older stack can't start on this file by accident", () => {
+    expect(list("n8n-postgres", "labels")).toEqual(["lendloop.layout=${LENDLOOP_C6_LAYOUT:?run scripts/migrate-c6.sh on a stack set up before C6}"]);
+    expect(COMPOSE.match(/LENDLOOP_C6_LAYOUT/g)).toHaveLength(1);
   });
 
   it("compose runs init.sql on a new data directory, and n8n's password reaches it under its own name", () => {
