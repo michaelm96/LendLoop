@@ -1,0 +1,88 @@
+// The docs checker: every citation in the docs resolves, every README command exists, and no doc claims conformance.
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+
+const ROOT = new URL("../../", import.meta.url);
+const read = (path: string) => readFileSync(new URL(path, ROOT), "utf8");
+const exists = (path: string) => existsSync(new URL(path, ROOT));
+
+// Tasks 4–9 add docs to these paths only.
+const SECURITY = readdirSync(new URL("docs/security/", ROOT)).filter((f) => f.endsWith(".md")).map((f) => `docs/security/${f}`);
+const DOCS = ["README.md", ...SECURITY, "docs/automation.md", "docs/production-note.md"].filter(exists);
+
+// Written by the E2E setup, so a fresh checkout doesn't have them.
+const UNTRACKED_OK = ["playwright/.auth/"];
+const ROOT_ENTRIES = new Set(readdirSync(ROOT));
+const EXT = /\.(ts|tsx|mjs|js|json|md|yml|yaml|sh|tsv)$/;
+const LINE_CITE = /\.(ts|tsx|mjs|js|json|md|yml|yaml|sh|tsv):\d+/;
+// The generated matrix quotes ASVS itself (12.1.4: "proper certification revocation"), so it is exempt here;
+// tests/unit/asvs-matrix.test.ts holds every MATRIX reason to the same pattern instead.
+const BANNED = /\b(compliant|certified|certification)\b/i;
+
+// Inline code spans only: fenced blocks hold commands, not citations.
+const tokens = (md: string) => [...md.replace(/^```[\s\S]*?^```/gm, "").matchAll(/`([^`\n]+)`/g)].map((m) => m[1]);
+
+function citationProblem(token: string): string | null {
+  if (/\s/.test(token) || token.includes("://")) return null;
+  if (LINE_CITE.test(token)) return "cite a symbol, not a line";
+  if (token.includes(":")) return null; // a Convex function ref such as internal/admin:setRole
+  const hash = token.indexOf("#");
+  const path = hash === -1 ? token : token.slice(0, hash);
+  if (!ROOT_ENTRIES.has(path.split("/")[0]) && !EXT.test(path)) return null;
+  if (UNTRACKED_OK.some((p) => path.startsWith(p))) return null;
+  if (!exists(path)) return "path does not exist";
+  if (hash !== -1 && !read(path).includes(token.slice(hash + 1))) return "needle not found";
+  return null;
+}
+
+describe("docs", () => {
+  it("covers at least README.md and docs/security/authorization.md", () => {
+    expect(DOCS).toEqual(expect.arrayContaining(["README.md", "docs/security/authorization.md"]));
+  });
+
+  it("(a) every backticked path exists, and its #needle occurs in it", () => {
+    const problems = DOCS.flatMap((doc) =>
+      tokens(read(doc)).flatMap((t) => {
+        const p = citationProblem(t);
+        return p === null ? [] : [`${doc}: \`${t}\`: ${p}`];
+      }),
+    );
+    expect(problems).toEqual([]);
+  });
+
+  it("(b) every `npm run <name>` in README.md names a package.json script", () => {
+    const scripts = Object.keys(JSON.parse(read("package.json")).scripts);
+    const named = [...read("README.md").matchAll(/npm run ([\w:-]+)/g)].map((m) => m[1]);
+    expect(named.length).toBeGreaterThan(0);
+    expect(named.filter((n) => !scripts.includes(n))).toEqual([]);
+  });
+
+  it("(c) no doc but the generated matrix says compliant, certified or certification", () => {
+    const hits = DOCS.filter((d) => d !== "docs/security/asvs-matrix.md").flatMap((doc) => {
+      const m = read(doc).match(BANNED);
+      return m ? [`${doc}: ${m[0]}`] : [];
+    });
+    expect(hits).toEqual([]);
+  });
+
+  // Controls: the checker's own rules, so a check that passes is not vacuous.
+  it.each([
+    ["convex/lib/validation.ts:12", "cite a symbol, not a line"],
+    ["tests/e2e/headers.spec.ts:3", "cite a symbol, not a line"],
+    ["convex/nope.ts", "path does not exist"],
+    ["setup-automation.sh", "path does not exist"],
+    ["convex/lib/validation.ts#no such needle anywhere", null], // has whitespace: not a token
+    ["convex/lib/validation.ts#noSuchNeedleAnywhere", "needle not found"],
+    ["convex/lib/validation.ts#hasLink", null],
+    ["internal/admin:setRole", null],
+    ["playwright/.auth/lender.json", null],
+    ["users.ensure", null],
+    ["https://example.com/x.ts", null],
+  ])("control: %j → %j", (token, expected) => {
+    expect(citationProblem(token)).toBe(expected);
+  });
+
+  it("control: fenced blocks are skipped and spans are found", () => {
+    expect(tokens("a `x` b\n```bash\nnpm ci `y`\n```\n`z`")).toEqual(["x", "z"]);
+  });
+});
