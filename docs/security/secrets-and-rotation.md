@@ -50,7 +50,7 @@ Between the Convex env update and the n8n credential import in step 3, the two s
 | `CLERK_SECRET_KEY` | Delete it in the Clerk dashboard. |
 | A Convex admin key | Not possible on its own (spike cleanup). Only a change of `INSTANCE_SECRET` would end every admin key, which is untested. |
 | `N8N_ENCRYPTION_KEY` | Not possible on an existing database. n8n's documented path for a compromised instance key is a migration: export, a new database and key, import, then rotate every credential at its source, which here means both HMAC keys ([n8n: rotate encryption keys](https://docs.n8n.io/deploy/host-n8n/configure-n8n/security/rotate-encryption-keys)). |
-| `POSTGRES_PASSWORD`, `N8N_RUNNERS_AUTH_TOKEN` | Change it as in the table; the old value stops working at once. |
+| `POSTGRES_PASSWORD`, `N8N_RUNNERS_AUTH_TOKEN` | Change it as in the table. New connections with the old value are refused at once; connections already open last until the containers are recreated, which the table's steps do. |
 | A user's session | Suspension and the Clerk ban (`docs/security/sessions.md`). |
 
 ## Rotation schedule

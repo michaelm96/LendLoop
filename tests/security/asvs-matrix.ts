@@ -1408,7 +1408,7 @@ export const MATRIX: Record<string, Row> = {
   "11.2.2": {
     status: "gap",
     reason:
-      "Signed bodies carry a version and key ID, and n8n can rotate its data keys, but the key IDs are fixed (c2n-1, n2c-1) with one key accepted, and changing the algorithm means changing Convex and every workflow at once; key rotation and signing v2 are tracked in Layer 4.",
+      "Signed bodies carry a version and key ID, and n8n can rotate its data keys, but the key IDs are fixed (c2n-1, n2c-1) and only the current key verifies, and changing the algorithm means changing Convex and every workflow at once; key rotation and signing v2 are tracked in Layer 4.",
     evidence: ["scripts/setup-automation.sh#The workflows pin these IDs", "tasks/todo.md#signing v2 with key rotation", N8N_ROTATE_DOC],
   },
   "11.2.3": {
@@ -1420,7 +1420,7 @@ export const MATRIX: Record<string, Row> = {
   "11.2.4": {
     status: "owned",
     reason:
-      "Both signature checks compare in constant time, Convex with crypto.subtle.verify and n8n with crypto.timingSafeEqual on two 32-byte buffers after a fixed-format check, each pinned by a test; no other secret comparison is reachable by a caller. The primitives' own timing is 11.2.1's.",
+      "Both signature checks compare in constant time, Convex with crypto.subtle.verify and n8n with crypto.timingSafeEqual on two 32-byte buffers after a fixed-format check, each pinned by a test; no other secret comparison is reachable by a caller, and the primitives' own timing rests on 11.2.1.",
     evidence: [
       "convex/lib/signing.ts#crypto.subtle.verify is the constant-time comparison",
       "tests/unit/signing.test.ts#compares in constant time: crypto.subtle.verify, never a hex string compare",
@@ -1461,7 +1461,7 @@ export const MATRIX: Record<string, Row> = {
   "11.3.4": {
     status: "gap",
     reason:
-      "n8n derives each credential record's GCM key and IV with HKDF from a fresh random salt (running image, 2026-12-03), but Convex's use of INSTANCE_SECRET is undocumented (inherited, unverified); production note. LendLoop's own nonces are replay tokens, not IVs.",
+      "n8n derives each credential record's GCM key and IV with HKDF from a fresh random salt (running image, 2026-12-03), but Convex's use of INSTANCE_SECRET is undocumented (inherited, unverified), tracked in the production note; LendLoop's own nonces are replay tokens, not IVs.",
     evidence: [INV_GCM, INV_CONVEX],
   },
   "11.3.5": {
@@ -1494,10 +1494,10 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["convex/lib/signing.ts#{ name: \"HMAC\", hash: \"SHA-256\" }", INV_RS256, INV_CONVEX],
   },
   "11.4.4": {
-    status: "N/A",
+    status: "gap",
     reason:
-      "No key is derived from a password: every key is 256 random bits from openssl rand, used as is (the HMAC keys) or through SHA-256 and HKDF inside n8n, and users' passwords, held by Clerk, derive no key LendLoop uses.",
-    evidence: ["scripts/gen-secrets.sh#n8n_encryption_key=$(openssl rand -hex 32)", "scripts/gen-automation-keys.sh#c2n_key=$(openssl rand -hex 32)"],
+      "LendLoop's keys are 256 random bits, not derived from passwords, but Postgres SCRAM derives n8n's login keys from its password with PBKDF2-HMAC-SHA-256 at 4,096 iterations, below Appendix C's 600,000 (the password is 192 random bits); tracked in the production note.",
+    evidence: ["scripts/gen-secrets.sh#n8n_encryption_key=$(openssl rand -hex 32)", `${INV}#SCRAM-SHA-256 with 4,096 iterations`, APPENDIX_C],
   },
   "11.5.1": {
     status: "owned",
