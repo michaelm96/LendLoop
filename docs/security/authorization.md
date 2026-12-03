@@ -82,7 +82,7 @@ Built by `n8nRoute` and registered `POST` only in `convex/http.ts`; any other me
 
 ## Contextual attributes
 
-The rules above decide on identity, role, ownership and the object's state. These request and token attributes also feed security decisions (ASVS 8.1.3, 8.1.4). LendLoop reads no time of day, location or device attribute, and its own code makes no challenge or step-up decision: admin step-up is Layer 4 (`docs/security/sessions.md#Admin actions have no step-up yet`).
+The rules above decide on identity, role, ownership and the object's state. These request and token attributes also feed security decisions (ASVS 8.1.3, 8.1.4). LendLoop reads no time of day (only the UTC date), location or device attribute, and its own code makes no challenge or step-up decision: admin step-up is Layer 4 (`docs/security/sessions.md#Admin actions have no step-up yet`).
 
 | Attribute | Read by | Threshold | Decision |
 |---|---|---|---|
@@ -93,5 +93,8 @@ The rules above decide on identity, role, ownership and the object's state. Thes
 | Session id `sid` | Nothing yet | Planned in closure task C5b: refuse a session idle for 30 minutes or older than 12 hours (`docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md#C5b: Sessions at Convex`) | Deny, then sign-out through `/signed-out` |
 | Calls per user over time | Every user and admin mutation, and each limited action (`convex/lib/limits.ts#export const RATE_LIMITS`) | `humanTiming`: 60 a minute after a burst of 10; per-action hourly windows | `RATE_LIMITED`, logged only |
 | Server time against an n8n envelope's `issuedAt` | The n8n HTTP routes (above) | More than 300 s apart | 401 |
+| Server date, UTC (`convex/lib/dates.ts#export function todayUtc`) | The loan rules in the first table | `today` against a loan's startDate and endDate: for example, approve only while startDate >= today, and mark not returned only once endDate < today | `CONFLICT` when the date doesn't fit |
+| Refused n8n requests per minute | `n8n.authProbe` (System functions, above) | More than 10 refused before the signature verifies, in one minute | One `n8n_auth_failures` alarm event; never a refusal: nothing is limited |
+| A server action's `Origin` against its `Host` | Next.js, for every server action | They must match | Next aborts the action ([Next: data security](https://nextjs.org/docs/app/guides/data-security)) |
 
 Clerk makes its own contextual decisions at sign-in and sign-up, with values set in its dashboard (`docs/security/sessions.md#Sign-in protection`): Device Trust asks for an email code on a new device while an account has no MFA; 10 failed attempts lock an account for an hour; bot protection runs a Cloudflare check on sign-ups only ([Clerk: bot protection](https://clerk.com/docs/guides/secure/bot-protection)). These are Clerk's, not LendLoop's.

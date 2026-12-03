@@ -602,11 +602,16 @@ export const MATRIX: Record<string, Row> = {
     ],
   },
   "3.6.1": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "risky-components.md decides each external script without SRI (clerk-js and its UI by major-version tag, Clerk's protect scripts, Cloudflare's sign-up challenge); none can carry SRI, a pin (closure task C11) adds a version but no hash, and same-origin serving is in the production note.",
-    evidence: ["docs/security/risky-components.md#External scripts without SRI", "app/layout.tsx#<ClerkProvider"],
+      "SRI isn't possible for Clerk's scripts (versions float; its SDK sets no integrity) or Cloudflare's challenge, so risky-components.md records a decision for each external resource; the CSP lets no external stylesheet or font load.",
+    evidence: [
+      "docs/security/risky-components.md#External scripts without SRI",
+      "lib/csp.ts#export function cspDirectives",
+      "node_modules/@clerk/nextjs/dist/esm/server/content-security-policy.js#\"style-src\": [\"self\", \"unsafe-inline\"]",
+      "node_modules/@clerk/nextjs/dist/esm/server/content-security-policy.js#\"default-src\": [\"self\"]",
+      "app/layout.tsx#<ClerkProvider",
+    ],
   },
   "3.7.1": {
     status: "owned",
@@ -972,7 +977,7 @@ export const MATRIX: Record<string, Row> = {
   "6.4.4": {
     status: "owned",
     reason:
-      "sessions.md sets the operator's MFA reset: a one-time code to the verified address on file, then factors removed, sessions revoked and the password kept, so re-enrolment (Clerk docs) needs the password or Google plus the email, as enrolment did; untested.",
+      "sessions.md sets the operator's MFA reset: a one-time code to the verified address on file, then factors removed and sessions revoked; it rests on control of that address, as sign-up did (P8), or on Google; equal, at email's weak level (6.3.6); untested.",
     evidence: ["docs/security/sessions.md#MFA reset by the operator", "docs/spike/layer0-results.md#P8", CLERK_MFA_RECOVERY],
   },
   "6.4.5": {
@@ -1088,7 +1093,7 @@ export const MATRIX: Record<string, Row> = {
   "6.8.4": {
     status: "owned",
     reason:
-      "No factor claim reaches Convex (C1 probe), so sessions.md's documented fallback counts every session as password-only: no Convex function is granted on MFA, and admin actions run at that strength until step-up (7.5.3, Layer 4).",
+      "No factor claim reaches Convex (C1 probe), so sessions.md's documented fallback counts every session as one factor (a password, or Google): no Convex function is granted on MFA, and admin actions run at that strength until step-up (7.5.3, Layer 4).",
     evidence: [
       "docs/security/sessions.md#The minimum-strength fallback",
       "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03",
@@ -1111,7 +1116,7 @@ export const MATRIX: Record<string, Row> = {
   "7.1.2": {
     status: "owned",
     reason:
-      "sessions.md defines no limit on concurrent sessions per account, with the reason, and what happens: a new sign-in neither ends nor is refused by the others; sessions end by the user's revocation, suspension or, after C5b, the idle and age limits.",
+      "sessions.md defines no limit on concurrent sessions per account (owner decision, 2026-12-03), with the reason and what happens: a new sign-in neither ends nor is refused by the others; sessions end by the user's revocation, suspension or, after C5b, idle and age limits.",
     evidence: [
       "docs/security/sessions.md#Concurrent sessions: no limit",
       "tests/e2e/signout.spec.ts#a visit to /signed-out while signed in does not sign the user out",
@@ -1314,7 +1319,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "hosting",
     reason:
-      "No adaptive control exists: the stack has no device posture or location signal, a gap accepted in spec §6.3 and on spec §7's known-gaps list for the production note; Clerk's bot protection is the only such signal, at sign-in.",
+      "No adaptive control exists: the stack has no device posture or location signal, a gap accepted in spec §6.3 and on spec §7's known-gaps list for the production note; Clerk's bot protection is the only such signal, at sign-up only.",
     evidence: [ADAPTIVE_GAP, "docs/superpowers/specs/2026-12-01-lendloop-design.md#8.2.4 (adaptive authorization)"],
   },
   "8.3.1": {
