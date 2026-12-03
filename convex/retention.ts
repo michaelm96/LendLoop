@@ -103,8 +103,8 @@ async function noOpenActivity(db: DatabaseWriter, u: Doc<"users">): Promise<bool
 //                     + one per listing soft-removed: stops once 100 are, so at most 99 + one user's own count (R65)
 // Tools run again only after a pass deleted a whole page (n === perTable, R75): one blocked tool on a page ends tools for
 // that run, and the pages behind it wait for the next run, as before R75. Accepted for now: removed tools are
-// low-volume in this app, and there is no backlog warning for tools. The fix (treat a page read without reaching the
-// cutoff or wrapping as full) is a Layer 4 item.
+// low-volume in this app. A tools pass stopped by a blocked tool raises no backlog warning (a full pass 200 still
+// does). The fix (treat a page read without reaching the cutoff or wrapping as full) is a Layer 4 item.
 // Loans go before tools, so a removed tool whose last loan this run deletes goes in the same run. Users go last: the
 // only step that rewrites rather than deletes, with the most reads, so a fault there can't hold back the deletions.
 const STEPS = {
@@ -249,7 +249,10 @@ export const step = systemMutation({
   // below 1, fractional or NaN, so a run still stops at maxPasses (m-5).
   args: { step: vStep, counts: vCounts, runId: v.string(), at: v.number(), pass: v.optional(v.number()) },
   handler: (c, a): Promise<null> => {
-    // A NaN at makes every cutoff NaN (Math.min(NaN, now) is NaN), so users and tools ignore age (ASVS 2.2.1, 14.2.7).
+    // A NaN at makes every cutoff NaN (Math.min(NaN, now) is NaN), so every step but loans ignores age, audit events
+    // included: Convex orders NaN above every number, so lt(field, NaN) matches every row (ASVS 2.2.1, 14.2.7).
+    // counts, runId and a finite at are not checked further: only an operator with the deployment admin key can call
+    // this, a far-future at is clamped to now, and an old at deletes nothing (it still writes a zero-count run row).
     if (!Number.isFinite(a.at)) throw new AppError("INVALID_INPUT", "at_not_finite");
     return advance(c, a.step, a.counts, a.runId, a.at, Math.max(1, Math.trunc(a.pass ?? 1) || 1));
   },

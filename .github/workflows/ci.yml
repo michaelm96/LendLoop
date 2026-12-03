@@ -1,6 +1,8 @@
-# Fast checks on every pull request and every push to master. No secrets and no services: lint, typecheck, the unit
-# and convex-test suites, the dependency audit and a secret scan. Playwright and the integration suite need the full
-# compose stack, Clerk test keys and a human-created n8n owner, so they stay in the pre-merge live run (README, Tests).
+# Fast checks on every pull request, every push to master, by hand and weekly. A weekly run shares the master
+# concurrency group, so it can cancel a push run still in flight; it tests the same commit.
+# No secrets and no services: lint, typecheck, the unit and convex-test suites, the dependency audit and a secret scan.
+# Playwright and the integration suite need the full compose stack, Clerk test keys and a human-created n8n owner, so
+# they stay in the pre-merge live run (README, Tests).
 # Every action is pinned to a commit SHA (tag in the comment); the token is read-only.
 name: CI
 
