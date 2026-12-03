@@ -13,7 +13,7 @@ Evidence is cited as `path#needle`. Spike probes P5–P17 are in `docs/spike/lay
   - `iss` and `aud`, which must match;
   - `exp`.
 
-  Sources: [Convex docs](https://docs.convex.dev/auth/advanced/custom-auth), P5 and P17. The algorithm list (RS256 and EdDSA) comes from [Convex's backend source](https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs) at `d7c94a2`. The absence of an `nbf` check comes from the verifier Convex uses there, [openidconnect-rs](https://github.com/ramosbugs/openidconnect-rs/blob/b83c7e2d0ed177f6126ae6c60dbda23e1b5bf51b/src/verification/mod.rs) at `b83c7e2`. Neither was matched to the running image (matrix 9.1.2, 9.2.1).
+  Sources: [Convex docs](https://docs.convex.dev/auth/advanced/custom-auth), P5 and P17. The algorithm list (RS256 and EdDSA) comes from [Convex's backend source](https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs) at `d7c94a2`. The absence of an `nbf` check comes from the verifier Convex uses there, [openidconnect-rs](https://github.com/ramosbugs/openidconnect-rs/blob/b83c7e2d0ed177f6126ae6c60dbda23e1b5bf51b/src/verification/mod.rs) at `b83c7e2`. The running backend was probed on 2026-12-03: it refuses `alg: "none"`, HMAC and attacker-key tokens, and does not check `nbf` (Auth probes (C1), below; matrix 9.1.2, 9.1.3, 9.2.1).
 - **The Next.js server** checks the same cookie through Clerk's middleware to gate signed-in pages (`proxy.ts#await auth.protect()`). Server actions pass the user's own JWT on to Convex (`app/(signed-in)/admin/actions.ts#{ token }`).
 - **Who manages sessions.** Clerk is the only system that holds LendLoop sessions.
   - Google sign-in, through Clerk's shared development OAuth client, only proves identity to Clerk. Clerk then starts its own session with its own lifetime.
@@ -158,7 +158,11 @@ Suspension is how an account is disabled.
 ### Deletion
 
 - Erasure starts by deleting the user in the Clerk dashboard (`README.md#Delete the user in the Clerk dashboard first`). `anonymizeUser` then closes the Convex row.
-- That deletion ends the user's Clerk sessions is Clerk's behaviour. It is neither documented nor probed, so matrix 7.4.2 is a gap until a probe (Layer 4) shows it.
+- **Deletion ends the user's Clerk sessions** (probed 2026-12-03, `tests/integration/auth-probes.int.test.ts#deleting the Clerk user ends its session`):
+  - After `users.deleteUser`, Clerk answers 404 `resource_not_found` for the user's session and for a token request on it. The session is gone, not just ended.
+  - A token minted before the deletion is still accepted at Convex until its `exp`, up to 60 s, as after sign-out.
+  - The erasure's next step, `internal/admin:anonymizeUser`, closes that window at once: the same token then gets `NOT_PROVISIONED`.
+- Matrix 7.4.2 stays a gap for the disable half: a direct `admin.suspendUser` call skips the Clerk ban (Suspension, above).
 
 ### Users ending their own sessions
 
@@ -233,10 +237,10 @@ Strength is not enforced the same on every row: the last one reaches Convex with
 
 **What ASVS asks (6.8.4, 6.3.3, 10.3.4).** An app that expects a given strength checks it from what the identity provider says. Otherwise it documents a fallback that assumes the weakest method was used.
 
-**What Clerk provides.** Clerk records how long ago each factor was verified in its `fva` claim, as minutes since the first factor and since the second, with −1 for never (P5's claim list; P6). Convex drops `fva` from `getUserIdentity()` ([Convex docs](https://docs.convex.dev/auth/functions-auth)), so a Convex function cannot check that a second factor was used.
+**What Clerk provides.** Clerk records how long ago each factor was verified in its `fva` claim, as minutes since the first factor and since the second, with −1 for never (P5's claim list; P6). Convex drops `fva` from `getUserIdentity()`: observed on the running backend on 2026-12-03 (Auth probes (C1), below; [Convex docs](https://docs.convex.dev/auth/functions-auth)). So a Convex function cannot check that a second factor was used.
 
 **What Convex checks instead:** `sts === "active"`.
-- A session made through the Backend API is created without any factor (`tests/integration/helpers.ts#clerk.sessions.createSession({ userId: u.id })`), yet it is active.
+- A session made through the Backend API is created without any factor (`tests/integration/helpers.ts#clerk.sessions.createSession({ userId: u.id })`), yet it is active. Its token's `fva` second-factor age is −1 (`tests/integration/auth-probes.int.test.ts#fva's second-factor age is -1`).
 - Convex lets such a session through. That is how the integration suite signs in (`tests/integration/helpers.ts#its token carries sts "active"`).
 - So the fallback is the opposite of what ASVS asks: Convex treats every active session as if MFA was completed.
 
@@ -246,7 +250,62 @@ Strength is not enforced the same on every row: the last one reaches Convex with
 3. The Backend API path needs `CLERK_SECRET_KEY`, which stays on the server and with the operator. Its holder can already turn MFA off, so a second-factor check would not stop them. What the check would add is independence from the dashboard's "Require MFA" toggle and from a Clerk MFA bug.
 4. Session tokens live 60 s.
 
-**Tracked.** Layer 4's `fva` probe: log the identity's claim names on the live backend, and require a second-factor claim only if one is visible (`tasks/todo.md#probe: log the identity's claim names on the live backend`). Convex's docs say `fva` is not available, so expect this gap to stay while Convex verifies the token itself.
+**Probed, and it stays.** The claim names that reach Convex were logged on the live backend on 2026-12-03 (`tasks/todo.md#probe: log the identity's claim names on the live backend`; Auth probes (C1), below). No second-factor claim is among them, so Convex has nothing to require. The gap is Convex's while it verifies the token itself, and is tracked in the production note.
+
+## Auth probes (C1)
+
+Run on 2026-12-03 against the running stack by `tests/integration/auth-probes.int.test.ts`, with fresh `+clerk_test` users that the test deletes. Two facts needed a temporary, uncommitted change under `convex/`. Each was deployed, used once, reverted and redeployed, and a fresh call afterwards showed the backend back at the committed code. Tokens, `sid` values and keys were never printed.
+
+### What reaches Convex
+
+- **Claim names at Convex, observed 2026-12-03:** `email`, `issuer`, `name`, `sid`, `sts`, `subject`, `tokenIdentifier`, `v`.
+  - Method: one temporary line in `resolveCaller` logged `Object.keys(identity).sort()`, names only, through the log encoder. It fired for one `users.me` call by a fresh user's Backend-API session, and `npx convex logs` was filtered to that line.
+  - So `sid` reaches Convex.
+  - `fva` does not, and nor does any registered claim except `iss` and `sub`, which arrive as `issuer` and `subject`.
+- **The session token itself**, decoded in the test (`tests/integration/auth-probes.int.test.ts#the token carries sid, sts active, aud convex and fva`): `aud`, `email`, `exp`, `fva`, `iat`, `iss`, `jti`, `name`, `nbf`, `sid`, `sts`, `sub`, `v`.
+  - A Backend-API session's token has no `azp`; a browser session's has one (P5).
+  - Its `fva` second-factor age is −1: no second factor was used.
+  - `nbf` is never after `iat`.
+- **`sid` is stable.** It equals the Clerk session id, and two tokens minted 61 s apart, past the token lifetime, carry the same value. Only SHA-256 hashes were compared (`tests/integration/auth-probes.int.test.ts#sid is the Clerk session id and stays the same across a token refresh`).
+- **What follows.**
+  - No second-factor claim is visible at Convex, so the `fva` gap is Convex's (matrix 6.3.3, 6.3.4, 6.8.4, 10.3.4).
+  - Convex can key per-session state on `sid` (matrix 7.1.1, 7.3.1, 7.3.2, 7.4.1).
+
+### Forged tokens
+
+Each forged token copies a fresh real token's claims (`iss`, `aud`, `sub`, `sid` and `sts: "active"`), with `exp` five minutes out, and is sent to `users.me`. In the same run the real token is accepted: the positive control. "Refused" means Convex answered with its own error code before any function ran.
+
+| Token | Result |
+|---|---|
+| `alg: "none"`, empty signature | refused, `Unauthenticated` |
+| `alg: "None"`, empty signature | refused, `InvalidAuthHeader` |
+| HS256, keyed with Clerk's JWKS document | refused, `Unauthenticated` |
+| HS256, keyed with Clerk's public key as PEM | refused, `Unauthenticated` |
+| RS256 by an attacker key, under Clerk's `kid` | refused, `Unauthenticated` |
+| RS256 by an attacker key, `jku` pointing at the attacker's JWKS | refused, `Unauthenticated` |
+| RS256 by an attacker key, `x5u` pointing at the attacker's key | refused, `Unauthenticated` |
+| RS256 by an attacker key, the attacker's key embedded as `jwk` | refused, `Unauthenticated` |
+
+The test serves the `jku` and `x5u` URLs itself, and first fetches one with curl from inside the Convex container, so they were reachable. Convex never requested either. Evidence: `tests/integration/auth-probes.int.test.ts#every forged token is refused while a real token is accepted` (matrix 9.1.2, 9.1.3).
+
+### nbf
+
+- Clerk mints `nbf` before `iat`, and no Backend API call sets it, so no Clerk-signed token with a future `nbf` exists to send.
+- Method: a temporary second provider in `convex/auth.config.ts`, an http issuer on the host with `applicationID: "convex"`, served by a throwaway local issuer (discovery and JWKS). Convex fetched both, so its tokens took the same OIDC provider path as Clerk's.
+- Results:
+  - `nbf` 5 s in the past: accepted (the control);
+  - `nbf` 60 s and 1 h in the future: accepted;
+  - `exp` 5 minutes past: refused, `Unauthenticated` (the second control).
+- So Convex doesn't check `nbf` (matrix 9.2.1). The probe's issuer was http, Clerk's is https.
+- After the revert and redeploy, the same tokens got `NoAuthProvider`, and Convex never contacted the issuer.
+
+### Token types
+
+On 2026-12-03 the instance has no JWT templates, no OAuth applications and no machines (`tests/integration/auth-probes.int.test.ts#no JWT template carries aud convex`). So no template, OAuth or M2M token can carry `aud: "convex"`. Session tokens get it from the session-token claims in README §4, and LendLoop lets through only `sts: "active"` (matrix 9.2.2).
+
+### Deletion
+
+See Deletion, above (matrix 7.4.2).
 
 ## Known gaps
 
@@ -254,8 +313,8 @@ Strength is not enforced the same on every row: the last one reaches Convex with
 - **Inactivity timeout: off.** It needs Clerk Pro (matrix 7.3.1).
 - **Maximum lifetime: 7 days**, locked on the Hobby plan (7.3.2). This and the inactivity timeout are in the production note.
 - **A captured token outlives sign-out** by up to 60 s (7.4.1; production note).
-- **Convex doesn't check `nbf`** (9.2.1).
-- **The `fva` gap** (above; Layer 4).
+- **Convex doesn't check `nbf`** (9.2.1; observed in Auth probes (C1)). Clerk mints no token with a future `nbf`, so this matters only for a token Clerk never issues.
+- **The `fva` gap** (above): Convex drops `fva` (observed in Auth probes (C1)); production note.
 - **No phishing-resistant factor.** TOTP and backup codes only, so 6.3.3's Level 3 clause is not met (production note).
 - **Email still reaches authentication in five places** (P8; matrix 6.3.6). Each is inferred from Clerk accepting the `prepare` call on a test address:
   - sign-up verification;
