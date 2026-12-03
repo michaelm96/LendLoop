@@ -1671,7 +1671,7 @@ export const MATRIX: Record<string, Row> = {
   "13.2.4": {
     status: "gap",
     reason:
-      "Convex fetches only the n8n webhook (webhookUrl checks every delivery) and the workflows call only Convex's /n8n/ routes and Mailpit (tested), but the Next.js server's calls and container egress follow no allowlist; an egress allowlist is tracked in the production note.",
+      "Convex functions fetch only the n8n webhook (webhookUrl checks every delivery) and the workflows call only Convex's /n8n/ routes and Mailpit (tested), but the Next.js server's calls and container egress follow no allowlist; an egress allowlist is tracked in the production note.",
     evidence: [
       "convex/lib/outbox.ts#export function webhookUrl",
       "tests/unit/outbox-backoff.test.ts#accepts the compose base URL and appends the webhook path",
