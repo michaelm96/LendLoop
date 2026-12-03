@@ -19,7 +19,7 @@ Evidence is cited as `path#needle`: the file, plus text that occurs in it. `Rn` 
 1. The sweep runs every minute (`convex/crons.ts#outbox-sweep`) and takes at most 25 due rows (`convex/lib/outbox.ts#SWEEP_BATCH`).
 2. For each due `pending` row it adds 1 to `attempts`, holds the row with a 120 s attempt lease (`convex/lib/outbox.ts#LEASE_MS`), and schedules `outbox.deliver` (`convex/outbox.ts#nextAttemptAt: now + LEASE_MS`).
 3. `deliver` reads the row again. If the row is no longer `pending` on that attempt, it does nothing. If the row can no longer be emailed, it settles `skipped` with the reason (`convex/lib/outbox.ts#export async function deliverability`).
-4. `deliver` signs a fresh body with a new nonce and POSTs it once to n8n's `lendloop-notify` webhook. The POST is cut off at 60 s (`convex/lib/outbox.ts#FETCH_TIMEOUT_MS`). The 120 s attempt lease outlasts it, so the sweep never starts the next attempt while this one is still waiting (`tests/convex/outbox.test.ts#the fetch bound is 60 s and the Convex attempt lease 120 s, longer than the fetch`).
+4. `deliver` signs a fresh body with a new nonce and POSTs it once to n8n's `lendloop-notify` webhook. The POST is cut off at 60 s (`convex/lib/outbox.ts#FETCH_TIMEOUT_MS`). The 120 s attempt lease outlasts it, so the sweep never starts the next attempt while this one is still waiting. That assumes `deliver` starts within 60 s of the sweep, because the lease starts at the sweep (`tests/convex/outbox.test.ts#the fetch bound is 60 s and the Convex attempt lease 120 s, longer than the fetch`).
 5. n8n verifies the signature, then claims the row from Convex (`convex/n8n.ts#notificationStep`). A claim is granted only when all of these hold:
    - the row is `pending` on that attempt;
    - no earlier claim of that attempt was granted (`claimedAttempt`, R26);
@@ -81,11 +81,14 @@ Evidence is cited as `path#needle`: the file, plus text that occurs in it. `Rn` 
   - `skipped`, with its reason and a skip event (`notification_skipped`, or `escalation_skipped` for an escalation skipped when it was enqueued);
   - `dead`, with a `notification_dead` event.
   - Until then it is `pending` or `sending`.
-- **Nothing that can no longer be emailed is sent.** The claim re-checks the row in the transaction that grants it. So nothing goes out for a loan that left `approved` (an escalation), a lender suspended since (an escalation) or a recipient erased since (R35, `tests/convex/n8n-routes.test.ts#a claim re-checks deliverability (R35)`).
+- **Nothing is sent that could no longer be emailed when it was claimed.**
+  - The claim re-checks the row in the transaction that grants it (R35, `tests/convex/n8n-routes.test.ts#a claim re-checks deliverability (R35)`).
+  - So a change made before the claim stops the email: an escalation's loan leaving `approved`, its lender being suspended, or the recipient being erased.
+  - The claim is also the last check: a change made after it does not stop the email (case 6 below).
 - **A reminder goes out once per loan per UTC day.** A `sent` reminder is never claimed again, and a second run the same day lists only loans not yet reminded (`tests/integration/automation.int.test.ts#one email and one sent row per overdue loan however often it runs`). The exception is a manual run the same day after a claim has lapsed: window 4 below.
 - **A replayed request has no effect.** Every n8n → Convex request carries a nonce. The nonce is used up in the same transaction as the request's effect, so a replay is refused with 401 and changes nothing (`convex/lib/functions.ts#The nonce is consumed first`).
 
-**Duplicate windows (carry 9).** Decision 2 chose a possible duplicate over a possibly missing email (`docs/superpowers/plans/2026-12-02-lendloop-layer2.md#The owner chose a possible duplicate (B) over a possibly missing email (A).`). Each case below can send a second copy.
+**Duplicate windows (carry 9).** Decision 2 chose a possible duplicate over a possibly missing email (`docs/superpowers/plans/2026-12-02-lendloop-layer2.md#The owner chose a possible duplicate (B) over a possibly missing email (A).`). Cases 1 to 4 can send a second copy. Cases 5 and 6 are not duplicates: they are what the claim's re-check leaves open.
 
 1. **n8n stops between the SMTP accept and its `sent` call.**
    - The row stays `sending`.
@@ -118,6 +121,12 @@ Evidence is cited as `path#needle`: the file, plus text that occurs in it. `Rn` 
    - What remains is the address. n8n mails the address that `payload` read, up to 60 s before the claim. A recipient whose stored address changes in that window gets this one email at the old address (R78).
    - The overdue list has the same gap between the list and the claim.
    - Layer 4: the claim reply carries the address (`tasks/todo.md#the claim reply carries the address n8n mails`).
+6. **The claim-to-send gap.**
+   - The claim is the only gate (`convex/n8n.ts#notificationStep` and `convex/n8n.ts#reminderStep`). Nothing re-checks the recipient or the loan between the claim and Send Email.
+   - In the notify workflow the gap is milliseconds: Compose, then Send Email.
+   - In the overdue workflow every listed loan is claimed before the first email (case 4), so the gap can span the whole Send Email batch.
+   - So an `anonymizeUser`, or a loan closed, after a loan's claim but before its email still mails that borrower. **Inferred** from the node order; no test covers it.
+   - The Layer 4 one-loan-at-a-time loop (R70) shrinks the gap to one loan.
 
 ## 3. How failures become visible
 
@@ -130,13 +139,17 @@ Evidence is cited as `path#needle`: the file, plus text that occurs in it. `Rn` 
 | A reminder's send | The reminder row is `failed`, with a `reminder_failed` event |
 | An n8n run that stops (a failed list call, a failed reminder claim or write-back, a failed notification claim) | An `n8n_error` event: workflow, node, error class and execution id |
 | The error report itself | An email to `ops@lendloop.test` in Mailpit, with the same four fields |
-| An overdue list over 200 loans | One `overdue_capped` event per day |
+| An overdue list that reaches 200 loans | One `overdue_capped` event per day |
 | A burst of oversize or bad-signature requests to `/n8n/*` | One `n8n_auth_failures` event per minute window |
 
 - **The error workflow.**
   - The notify and overdue workflows both name it as their error workflow (`tests/unit/workflow-exports.test.ts#notify and overdue report to the error workflow`).
   - It sends Convex a signed report with four fields and never the error's message, which may hold personal data (`tests/unit/workflow-exports.test.ts#never sends the error message or stack (they may hold PII)`).
   - If that report fails after 3 tries, it emails the operator mailbox instead (`n8n/workflows/lendloop-errors.json#ops@lendloop.test`, `tests/integration/automation.int.test.ts#Convex down: a failed run can't be reported, so the operator gets the four-field email instead`).
+- **A false failure report from a harmless race.**
+  - A reminder claim refused for the loan's state is a `CONFLICT` (`convex/n8n.ts#loan_not_overdue_1_to_7_days`). That happens when the loan was returned or closed between the list and the claim.
+  - A `CONFLICT` is a 400, so the per-loan Claim fails into Report claim failure and the run writes an `n8n_error`, although nothing went wrong.
+  - A claim refused for the borrower is `send: false` instead and reports nothing (R76).
 - **The bad-signature alarm (R47).**
   - Requests refused before their signature verifies (an oversize body or a bad signature) are counted in one global bucket of 10 a minute.
   - The 11th in a window writes one `n8n_auth_failures` event (`convex/lib/limits.ts#n8nAuthProbe`, `convex/n8n.ts#export const authProbe`).
@@ -160,7 +173,7 @@ Evidence is cited as `path#needle`: the file, plus text that occurs in it. `Rn` 
   - A refused claim leaves only its audit reason, `skip=<reason>` (R76).
 - **Some refused requests reach only the log.** Replays, stale requests and unknown key IDs write an `n8n.reject` line but don't feed the alarm (Layer 4, `tasks/todo.md#signing v2 with key rotation`).
 - **A failed `jobs.daily` or retention run leaves only a log line.** A health event when either hasn't completed in 48 hours is Layer 4 (`tasks/todo.md#a health event when retention or`).
-- **If the report to Convex and the operator email both fail,** the only record is the error workflow's own failed run, which n8n keeps for 7 days. The Email operator node has no retry and no error branch.
+- **If the report to Convex and the operator email both fail,** the only record is the error workflow's own failed run, which n8n keeps for up to about 170 hours (section 8). The Email operator node has no retry and no error branch.
 - **A failed hand-started run** (section 5) reports nothing. Its exit code is the only signal.
 
 ## 4. Which calls retry
@@ -185,20 +198,20 @@ Spec §6.6 as amended by R29 and R23. Each row below is read from the three expo
 |---|---|---|
 | Sign list, HMAC list, Split loans, Sign claim, HMAC claim | 1 | the run stops (error workflow) |
 | List overdue (POST `/n8n/overdue`) | 3, 5 s apart | the run stops (error workflow) |
-| Claim, per loan (POST `/n8n/reminders`) | 1 | Report claim failure stop, after every other loan (error workflow) |
+| Claim, per loan (POST `/n8n/reminders`) | 1 | Report claim failure stop (error workflow), after every other loan: inferred, because it depends on n8n's v1 branch order and the stop node's canvas position |
 | Compose | 1 | the failed branch |
 | Send Email | 1 (R23) | the failed branch |
 | Sign sent, HMAC sent, Sign failed, HMAC failed | 1 | continue; the write-back call after them then fails |
-| Sent, Failed | 5, 5 s apart, only when the first item fails; every other item gets 1 | Report write-back failure stop (error workflow), R30 |
+| Sent, Failed | Up to 5, 5 s apart. Only a failure of the first item triggers a retry, and that retry re-runs every item. A failure of a later item alone gets no retry | Report write-back failure stop (error workflow), R30 |
 
 **Error reporter (`lendloop-errors`)**
 
 | Node | Tries | On failure |
 |---|---|---|
-| Sign report | 1 | the run fails; n8n keeps it 7 days |
+| Sign report | 1 | the run fails; n8n keeps it as a failed run (section 8) |
 | HMAC report | 1 | Email operator |
 | Report (POST `/n8n/automation-errors`) | 3, 5 s apart | Email operator |
-| Email operator | 1 | the run fails; n8n keeps it 7 days |
+| Email operator | 1 | the run fails; n8n keeps it as a failed run (section 8) |
 
 **Convex.** `deliver` POSTs once per attempt. The outbox backoff is the retry for notifications (`convex/outbox.ts#One POST bounded by an AbortController`).
 
@@ -215,10 +228,12 @@ That has these effects:
   - Suppose Convex granted the first try but its reply was lost. The later tries are replays: 401.
   - n8n then answers `deliver` 409 and fails the run into the error workflow, which writes an `n8n_error`. No email goes out.
   - `deliver`'s second check finds the row `sending`, so the row waits out the 600 s send lease before its next attempt.
+  - When the lease runs out, the row records `send_unconfirmed` although nothing was sent, then waits the normal backoff.
 - **Overdue Sent and Failed retries replay accepted write-backs (carry 11; inferred from n8n's retry loop, untested).**
   - When the first item's call fails, the node re-runs for every item.
   - Bodies Convex already accepted come back as replays. Each one adds a 401 `n8n.reject` line to the Convex log.
-  - After the last try, those replays fail the run through Report write-back failure. The run is reported as an `n8n_error`, although every accepted write-back is recorded.
+  - Once the node stops retrying, those replays sit on the error branch and fail the run through Report write-back failure. That happens even when the first item succeeds on a retry.
+  - The run is reported as an `n8n_error`, although every accepted write-back is recorded.
 - **Replays elsewhere (inferred).** A List overdue or Report try whose reply was lost has the same effect:
   - the list run fails with no email sent;
   - the report is recorded and also emailed to the operator.
@@ -257,7 +272,7 @@ That has these effects:
 | What | Cap | Past the cap |
 |---|---|---|
 | Outbox sweep | 25 rows a minute; expired send leases first (`convex/lib/outbox.ts#SWEEP_BATCH`) | The rest wait for the next minute and show in the Pending count |
-| Overdue list | 200 loans, oldest end date first (`convex/n8n.ts#OVERDUE_MAX`) | One `overdue_capped` event per day |
+| Overdue list | 200 loans, oldest end date first (`convex/n8n.ts#OVERDUE_MAX`) | A list that reaches 200 writes one `overdue_capped` event per day |
 | Escalations | 200 a run, queued and skipped together (`convex/jobs.ts#const CAP = 200`) | The rest go in the next daily run |
 | Escalation scan | 1,000 loans read a run (`convex/jobs.ts#ESCALATION_SCAN_LIMIT`) | A warn line `jobs.escalation_scan_capped` |
 | Request expiry | 200 a run (`convex/jobs.ts#const CAP = 200`) | The rest go in the next daily run |
@@ -269,14 +284,16 @@ That has these effects:
 - **The overdue scan is unbounded (carry 28).**
   - It reads approved loans in the 7-day window, about 3 reads each, until it has listed 200.
   - Loans it skips (reminded today, no usable address, no tool) don't count toward the 200, so nothing bounds how many it reads.
-  - The code's shortcut comment estimates it fails at roughly 1,350 overdue loans at once (`convex/n8n.ts#shortcut: the scan is unbounded`).
+  - The code's shortcut comment estimates it fails at roughly 1,350 loans (`convex/n8n.ts#shortcut: the scan is unbounded`). The comment says "simultaneously overdue", but the figure is loans scanned in one list.
+  - Because the scan stops at 200 listed, reaching it takes many skipped loans ahead of the 200th listable one, for example a second run on the same day with a long reminded backlog.
+  - The figure's basis is **inferred**: Convex's limit of 4,096 index ranges per transaction (R61, `tasks/todo.md#4,096 index-range limit`), divided by about 3 reads per loan.
   - The failure is loud: a 500, the List overdue retries, then the error workflow and an `n8n_error`. But no reminders go out while it lasts.
   - The fix is to bound the scan like `ESCALATION_SCAN_LIMIT`, if loan volume grows.
 
 ## 7. Recipient rules
 
 - **One address rule (R36).**
-  - Convex and both n8n nodes that mail (notify's Verify, overdue's Compose) use the same `SINGLE_ADDRESS` pattern (`convex/lib/email.ts#SINGLE_ADDRESS`, `tests/unit/workflow-exports.test.ts#one recipient rule, shared with convex/lib/email.ts (R36)`).
+  - Convex and the two n8n nodes that check a recipient before Send Email (notify's Verify, overdue's Compose) use the same `SINGLE_ADDRESS` pattern (`convex/lib/email.ts#SINGLE_ADDRESS`, `tests/unit/workflow-exports.test.ts#one recipient rule, shared with convex/lib/email.ts (R36)`).
   - It accepts exactly one plain mailbox (`README.md#accepts exactly one plain mailbox`): one `@` with text on both sides, and no spaces, control or invisible formatting characters, or any of `<>()[]\,;:"`.
   - The length must be 3 to 254 code points and at most 254 UTF-16 units, because overdue's Compose counts `.length` (R40, `convex/lib/email.ts#isRecipientAddress`).
   - `users.ensure` stores only an address that passes.
@@ -290,10 +307,11 @@ That has these effects:
   - Every other notification kind, and every reminder, still goes to a suspended user (`tests/convex/outbox.test.ts#a suspended lender still gets the request_created email (R24)`, `tests/convex/n8n-routes.test.ts#a suspended borrower (the rule never checks suspension)`).
   - D4's reason: a suspended borrower may still hold a tool, and the reminder is what asks for it back. README §8 tells operators the same (`README.md#Suspended users still get notifications and reminders.`).
   - A `recipient_suspended` skip for reminders would be a Layer 4 change.
-- **Erased recipients get nothing.**
+- **Erased recipients.**
   - An anonymized recipient is skipped as `recipient_anonymized`, and an anonymized borrower is left off the overdue list.
-  - Both are checked again when the claim is granted, so an erasure in the middle of a run still stops the email (`tests/convex/n8n-routes.test.ts#the claim re-checks the borrower with the overdue list's rule (M5)`).
-  - The address window in section 2, case 5, still applies.
+  - Both are checked again when the claim is granted (`tests/convex/n8n-routes.test.ts#the claim re-checks the borrower with the overdue list's rule (M5)`).
+  - An erasure before that loan's claim stops the email; one after it does not (section 2, case 6).
+  - The address window in section 2, case 5, also applies.
 - **A delivered row can keep a stale `lastError` (carry 29, R37).**
   - Marking a row `delivered` doesn't clear the `lastError` of an earlier failed attempt (`convex/lib/outbox.ts#export async function markDelivered`).
   - The admin view counts rows and never shows `lastError` (`convex/lib/dto.ts#a delivered row keeps a stale lastError (R37)`).
@@ -314,12 +332,18 @@ That has these effects:
 - **No owner, no setup.** `scripts/setup-automation.sh` refuses to change anything until n8n has an owner account (R31, `scripts/setup-automation.sh#showSetupOnFirstLoad`).
 - **Pinned key IDs.** The workflows pin key IDs `c2n-1` and `n2c-1`, so setup refuses any other value (`scripts/setup-automation.sh#The workflows pin these IDs`).
 - **Pruning (carry 27)** (`docker-compose.yml#EXECUTIONS_DATA_SAVE_ON_SUCCESS: none`, pinned by `tests/unit/compose-retention.test.ts#retention outside Convex (R16, R19)`):
-  - Successful runs are not saved.
-  - Editor runs are not saved (R72).
-  - Failed runs are kept for debugging and deleted after 168 hours (`docker-compose.yml#EXECUTIONS_DATA_MAX_AGE`). So a failed run keeps the recipient's address and names for up to 7 days, and `anonymizeUser` doesn't reach it.
-  - A pruned run's data is hard-deleted within about a minute (R71, `docker-compose.yml#EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL`).
-  - A run someone annotates or votes on in the editor is never pruned. This is carried from the Layer 2 review and was not re-checked against n8n's source (`tasks/todo.md#annotated or voted runs are never pruned`).
-  - An error-workflow run cut off by a failed hand-started run stays `running` until n8n restarts (section 5).
+  - **Successful runs** are not saved. n8n soft-deletes each one as it ends, with `deletedAt` back-dated by its hard-delete buffer, so the next hard-delete tick removes its data within about a minute (R71, `docker-compose.yml#EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL`).
+  - **Editor runs** are not saved as kept runs (R72), but their data isn't deleted at once either.
+    - **Inferred** from source: n8n soft-deletes an editor run with its full data, so the editor can still show it.
+    - It hard-deletes that run once its 1-hour hard-delete buffer has passed.
+    - So an editor run keeps its data for about an hour.
+  - **Failed runs** are kept for debugging.
+    - A prune pass, every 60 minutes, soft-deletes runs that stopped more than 168 hours ago (`docker-compose.yml#EXECUTIONS_DATA_MAX_AGE`).
+    - The hard delete then waits out the 1-hour buffer, and the next 1-minute tick removes the data.
+    - So a failed run keeps the recipient's address and names for up to about 170 hours: 168, plus up to 1 to the next prune pass, plus the 1-hour buffer, plus a minute. `anonymizeUser` doesn't reach it.
+  - **The buffer** is n8n's default of 1 hour; compose doesn't set `EXECUTIONS_DATA_HARD_DELETE_BUFFER`. Changing it is a config change left to a later plan.
+  - **Annotated runs.** A run someone annotates or votes on in the editor is never pruned: n8n's prune query skips every run with an annotation (`tasks/todo.md#annotated or voted runs are never pruned`; the source is in the last section).
+  - **Running runs.** The prune query also skips runs still marked `running`. So an error-workflow run cut off by a failed hand-started run keeps its data until n8n's next restart marks it `crashed`, and is pruned like a failed run after that (section 5).
 - **Mailpit** keeps at most 500 messages and none older than 7 days (`docker-compose.yml#MP_MAX_MESSAGES`). It is the dev mail catcher, so a real deployment needs its own SMTP provider.
 
 ## 9. Accepted residuals
@@ -328,7 +352,12 @@ That has these effects:
   - `outbox.settle` with `failed` is gated on a `pending` row on the same attempt (`convex/outbox.ts#Only the attempt holding a pending row may fail or skip it`).
   - After a first failed settle the row is still `pending` on the same attempt. So a second one passes the gate and re-applies `markFailed`, which draws the backoff again from the later time.
   - Cost: one backoff re-roll. No extra attempt is used and no email is sent.
-  - `deliver` makes one settle call per attempt, so only a hand-run internal call can do this.
+  - `deliver` makes one settle call per attempt, so this mostly takes a hand-run internal call.
+  - One narrow case is **inferred**:
+    - n8n's own `failed` lands, so the row is `pending` again on the same attempt;
+    - then its 502 reply is lost (`network`) or lands just after `deliver`'s 60 s cut-off (`timeout`);
+    - so `deliver`'s single settle passes the gate as a second `markFailed`.
+  - In that case the cost is the same re-roll, but `lastError` changes from `send_failed` to `timeout` or `network`.
   - n8n's own `failed` step is gated on `sending` and can't apply twice (`tests/convex/n8n-routes.test.ts#failed twice backs off once`).
 - **The loan link in `recordError` is dead code (carry 17).**
   - `recordError` links an `n8n_error` event to a loan when the report's `eventId` starts with a loan id (`convex/n8n.ts#recordError`).
@@ -372,6 +401,7 @@ That has these effects:
 - **Not covered by any test:**
   - the misfire catch-up (P16);
   - duplicate windows 1 to 4, end to end (convex-test covers only the lease mechanics);
+  - the claim-to-send gap (case 6);
   - a hung SMTP server;
   - the replay effects in section 4, which are inferred from n8n's retry loop;
   - a settings change made in n8n's editor between setup runs.
@@ -386,4 +416,14 @@ Read-only reads of n8n 3.4.1's installed source, in the container compose runs (
   - it retries when the node throws, or when its first output item carries an error;
   - each retry runs the node again with the same input.
 - **HTTP timeout** (n8n-nodes-base, HttpRequestV3.node.js): with no timeout option, a request times out after 300,000 ms (5 minutes). No LendLoop HTTP Request node sets one.
+- **Pruning** (@n8n/db execution.repository.js; @n8n/config executions.config.js; n8n's execution-persistence.js, unsaved-manual-execution.service.js and execution-lifecycle-hooks.js):
+  - The soft-delete pass runs every 60 minutes by default. Compose doesn't set `EXECUTIONS_DATA_PRUNE_SOFT_DELETE_INTERVAL`.
+  - The pass, `softDeletePrunableExecutions`, marks runs whose `stoppedAt` is older than the maximum age.
+  - It skips runs whose status is `new`, `running` or `waiting`.
+  - It also skips every run with an annotation, through an `id NOT IN` subquery on the annotation table.
+  - The hard delete, `findSoftDeletedExecutions`, takes only rows whose `deletedAt` is at least `pruneDataHardDeleteBuffer` hours old.
+  - That buffer defaults to 1 hour. Compose doesn't set `EXECUTIONS_DATA_HARD_DELETE_BUFFER`.
+  - An unsaved successful run is soft-deleted as it ends, with `deletedAt` back-dated by the buffer (`deleteInFlightExecution`), so the next tick removes it.
+  - An editor run, with manual saving off, is soft-deleted with its full run data kept. This happens when pruning is on and the buffer is above 0 (`keep()`), so it waits out the buffer.
+  - The editor-run path was read in source and not observed live.
 - **The `DEFAULT` trap** (n8n, to-save-settings.js): a workflow setting of `DEFAULT` is replaced by the environment value, which for `EXECUTIONS_DATA_SAVE_ON_SUCCESS=none` is the string "none", and so counts as "save".

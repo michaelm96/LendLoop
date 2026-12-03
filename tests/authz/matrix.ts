@@ -300,7 +300,7 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.automationHealth",
     kind: "query",
-    rule: `${ADMIN_ONLY} No arguments. Counts outbox rows pending and dead, each reading at most 1001 rows (the UI shows 1000+), and lists the 20 newest automation events of the failure and ops kinds (notification_dead, notification_skipped, reminder_failed, escalation_skipped, n8n_error, overdue_capped): kind, time, loan id if any, and the event's non-PII detail. Outbox rows are counted, never listed, so no row's lastError is shown. Never email or a name.`,
+    rule: `${ADMIN_ONLY} No arguments. Counts outbox rows pending and dead, each reading at most 1001 rows (the UI shows 1000+), and lists the 20 newest automation events of the failure and ops kinds (notification_dead, notification_skipped, reminder_failed, escalation_skipped, n8n_error, overdue_capped, n8n_auth_failures): kind, time, loan id if any, and the event's non-PII detail. Outbox rows are counted, never listed, so no row's lastError is shown. Never email or a name.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",

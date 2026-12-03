@@ -88,7 +88,7 @@ services:
       EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "false" # R72: editor runs aren't covered by SAVE_ON_SUCCESS
       EXECUTIONS_DATA_PRUNE: "true"
       EXECUTIONS_DATA_MAX_AGE: "168" # hours (7 days): failed runs hold the same personal data
-      EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL: "1" # R71: minutes (default 15) a soft-deleted run's data can wait
+      EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL: "1" # R71: minutes (default 15) between hard-delete ticks; a soft-deleted failed or editor run also waits out n8n's 1 h hard-delete buffer (EXECUTIONS_DATA_HARD_DELETE_BUFFER, not set)
       # 3.4.1 has no inline mode (v3 removed "default"); notify's Verify gets the raw body inline because no workflow sets binaryMode "combined" (workflow-exports.test.ts)
       N8N_DEFAULT_BINARY_DATA_MODE: filesystem
     healthcheck:

@@ -1,7 +1,8 @@
 // R16, R19, R71, R72 (ASVS 14.2.7, 14.2.4): personal data outside Convex, bounded in docker-compose.yml. n8n 3.4.1
 // reads these in @n8n/config's executions.config.js: SAVE_ON_SUCCESS "none" makes a successful run's data unkept (CLI
-// runs too), SAVE_MANUAL_EXECUTIONS "false" does the same for editor runs (mode "manual", which SAVE_ON_SUCCESS doesn't
-// cover), PRUNE turns on the soft- and hard-delete tasks, MAX_AGE is in hours and PRUNE_HARD_DELETE_INTERVAL in minutes.
+// runs too), SAVE_MANUAL_EXECUTIONS "false" stops editor runs being saved (mode "manual", which SAVE_ON_SUCCESS doesn't
+// cover; n8n still holds their data for its 1 h hard-delete buffer), PRUNE turns on the soft- and hard-delete tasks,
+// MAX_AGE is in hours and PRUNE_HARD_DELETE_INTERVAL in minutes.
 // Crashed runs are pruned like failed ones (the prune query skips only new/running/waiting). Mailpit v1.34.1 takes
 // MP_MAX_MESSAGES and MP_MAX_AGE (h or d). The binary-data mode is pinned to the 3.4.1 default: there is no inline mode.
 import { readFileSync } from "node:fs";

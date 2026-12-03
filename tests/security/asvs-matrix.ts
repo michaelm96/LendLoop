@@ -1843,7 +1843,7 @@ export const MATRIX: Record<string, Row> = {
   "14.2.6": {
     status: "gap",
     reason:
-      "Queries return field-by-field DTOs with no email and n8n gets only the §6.7 fields (tested), but n8n shows failed runs' full payloads to its owner for 7 days (accepted, R16) and Mailpit's sign-in-free UI every email; Layer 4 (Mailpit login).",
+      "Queries return field-by-field DTOs with no email and n8n gets only the §6.7 fields (tested), but n8n shows failed runs' full payloads to its owner for up to about 170 h (accepted, R16) and Mailpit's sign-in-free UI every email; Layer 4 (Mailpit login).",
     evidence: [
       NO_DTO_EMAIL,
       "tests/convex/loans.test.ts#myRequests and incoming never expose email",

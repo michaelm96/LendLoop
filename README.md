@@ -206,12 +206,12 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 |---|---|---|
 | `EXECUTIONS_DATA_SAVE_ON_SUCCESS` | `none` | successful runs are not saved |
 | `EXECUTIONS_DATA_SAVE_ON_ERROR` | `all` | failed runs are kept for debugging |
-| `EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS` | `false` | editor runs are not saved |
-| `EXECUTIONS_DATA_PRUNE`, `EXECUTIONS_DATA_MAX_AGE` | `true`, 168 hours | failed runs are deleted after 7 days |
-| `EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL` | 1 minute | a pruned run's data is hard-deleted within about a minute (n8n's default is 15) |
+| `EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS` | `false` | editor runs are not kept as saved runs, but n8n holds an editor run's data for about an hour (its hard-delete buffer) so the editor can show it |
+| `EXECUTIONS_DATA_PRUNE`, `EXECUTIONS_DATA_MAX_AGE` | `true`, 168 hours | failed runs are pruned after 7 days |
+| `EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL` | 1 minute | how often n8n hard-deletes pruned runs (n8n's default is 15). A successful run's data is gone within about a minute; a failed or editor run's data first waits out n8n's 1-hour hard-delete buffer |
 | `N8N_PAYLOAD_SIZE_MAX` | 0.0625 MiB (65,536 bytes) | bounds what an unauthenticated webhook body can make n8n store; it is global, so editor saves over 64 KiB fail with a 413 |
 
-`anonymizeUser` does not reach n8n: erasure reaches it only through that maximum age, so a failed run that named the user can survive 7 days. Runs you annotate or vote on are never pruned. No execution timeout is set, because n8n cannot cancel a send in flight and a timeout would add unconfirmed sends.
+`anonymizeUser` does not reach n8n: erasure reaches it only through that maximum age, so a failed run that named the user can survive about 170 hours: 168 hours, up to an hour until n8n's next prune pass, then its 1-hour hard-delete buffer. Runs you annotate or vote on are never pruned. No execution timeout is set, because n8n cannot cancel a send in flight and a timeout would add unconfirmed sends.
 
 **Mailpit** (dev only: it is the mail catcher, so nothing reaches a real inbox) keeps at most 500 messages (`MP_MAX_MESSAGES`) and nothing older than 7 days (`MP_MAX_AGE`). A real deployment needs a real SMTP provider with its own retention.
 
