@@ -79,7 +79,7 @@ const statements = (sql: string) =>
     .map((l) => l.trim())
     .filter((l) => l !== "" && !l.startsWith("--"));
 
-describe("Postgres: n8n's role is not a superuser, and verifiers take 100,000 iterations (13.2.2, 11.4.2)", () => {
+describe("Postgres: n8n's role is not a superuser; its verifier takes 100,000 iterations, the superuser's 600,000 (13.2.2, 11.4.2)", () => {
   // Exactly these, in this order: a GRANT, an ALTER ROLE n8n SUPERUSER, a dropped REVOKE or a skipped re-hash all fail.
   it("init.sql makes n8n a login role with no superuser, role or database rights, owning only its database", () => {
     expect(statements(INIT_SQL)).toEqual([

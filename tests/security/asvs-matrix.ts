@@ -2122,7 +2122,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Convex's metrics are off, n8n's /metrics and Swagger UI answer 404 and Mailpit's API docs need its login (pinned; seen on a C6 stack), but n8n 3.4.1 serves /api/v1/openapi.yml without sign-in whatever its settings (localhost only); Layer 4 (a proxy in front of n8n).",
+      "Convex's metrics are off, n8n's /metrics and Swagger UI answer 404 and Mailpit's API docs need its login (pinned; seen on a C6 stack), but n8n 3.4.1 serves /api/v1/openapi.yml without sign-in whatever its settings (localhost only); closure task C6b puts n8n behind a proxy, production note.",
     evidence: [
       "docker-compose.yml#DISABLE_METRICS_ENDPOINT: \"true\"",
       "docker-compose.yml#N8N_PUBLIC_API_SWAGGERUI_DISABLED: \"true\"",

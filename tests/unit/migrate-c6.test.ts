@@ -2,8 +2,8 @@
 // scripts/migrate-c6.sh (D13) and scripts/gen-secrets.sh, run by bash against stubs only: a temp copy of the repo layout
 // with a dummy .env, and stub docker and curl first on PATH that record every call and answer like a stack on the old
 // layout. No real container, volume or database is touched; the script itself was rehearsed on a throwaway project.
-import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -24,14 +24,18 @@ const TOC = ["workflow_entity", "credentials_entity", "user", "settings", "proje
   .map((t, i) => `${i + 1}; 0 0 TABLE DATA public ${t} n8n\\n`)
   .join("");
 
-// Answers as compose project "lltest" on the old layout would. The new volume exists once the script has started the
-// new Postgres (or from the start with NDB_EXISTS=1). Every answer can be overridden through the environment.
+// Answers as compose project "lltest" on the old layout would, started from the temp dir. The new volume exists once
+// the script has started the new Postgres (or from the start with NDB_EXISTS=1). Every answer can be overridden through
+// the environment, the *_EXIT ones to make that command fail.
 const docker = `#!/bin/bash
 echo "docker $*" >> "$REC"
 case "$*" in
   "run --rm -i --network none caddy@sha256:"*) cat >/dev/null; printf '$2a$10$%s\\n' "$(printf 'x%.0s' {1..53})" ;;
-  "ps "*) echo lltest-n8n-postgres-1 ;;
+  "ps "*) [ -z "$PG" ] || echo "$PG" ;;
+  "inspect -f "*"working_dir"*) echo "$WORKDIR" ;;
   "inspect -f "*) echo "$VOLUME" ;;
+  "compose up -d --wait --force-recreate") exit "$UP_EXIT" ;;
+  "compose stop n8n n8n-runners") exit "$STOP_EXIT" ;;
   "volume inspect lltest_n8n-db") [ "$NDB_EXISTS" = 1 ] || grep -q "compose up -d --wait n8n-postgres" "$REC" || exit 1 ;;
   "exec lltest-n8n-postgres-1 psql"*"rolsuper from pg_roles"*) echo "$SUPER" ;;
   "exec lltest-n8n-postgres-1 psql"*"global:owner"*) echo 1 ;;
@@ -39,9 +43,9 @@ case "$*" in
   "exec lltest-n8n-postgres-1 pg_dump"*) echo "PGDMP fake dump" ;;
   "exec -i lltest-n8n-postgres-1 pg_restore --list") cat >/dev/null; printf '%b' "$TOC" ;;
   "compose exec -T n8n-postgres psql -U postgres -d n8n"*"pg_tables"*) echo "$PUBLIC_TABLES" ;;
-  "compose exec -T n8n-postgres pg_restore"*) cat >/dev/null ;;
+  "compose exec -T n8n-postgres pg_restore"*) cat >/dev/null; exit "$RESTORE_EXIT" ;;
   "compose exec -T n8n-postgres psql -U postgres -d postgres"*"pg_authid"*) echo "$ROLES" ;;
-  "compose exec -T n8n-postgres psql -U n8n -d n8n"*"query_to_xml"*) printf '%b' "$COUNTS_AFTER" ;;
+  "compose exec -T n8n-postgres psql -U n8n -d n8n"*"query_to_xml"*) [ "$COUNTS_AFTER_EXIT" = 0 ] || exit 1; printf '%b' "$COUNTS_AFTER" ;;
   "compose exec -T n8n-postgres psql -U n8n -d n8n"*"global:owner"*) echo "$OWNER_AFTER" ;;
 esac
 `;
@@ -50,19 +54,39 @@ echo "curl $*" >> "$REC"
 printf '{"data":{"userManagement":{"showSetupOnFirstLoad":%s}}}' "$SETUP"
 `;
 
-type Opts = { env?: string; script?: string; fresh?: boolean; answers?: Record<string, string> };
+type Opts = { env?: string; script?: string; fresh?: boolean; git?: boolean; answers?: Record<string, string> };
 let dir: string | undefined;
 afterEach(() => {
   if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
   dir = undefined;
 });
 
-// By default a checkout set up before C6: OLD_ENV, and .env.local at mode 644 (README §2's old copy step). `fresh`
-// starts with neither, as a new clone does; `script` runs gen-secrets.sh instead.
+// The compose file the history holds before the commit that adds the script: what the way back must save.
+const PRE_C6 = "# the compose file from before C6 (test)\n";
+const gitIn = (cwd: string, ...args: string[]) =>
+  execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], {
+    cwd,
+    stdio: "ignore",
+    env: { NODE_ENV: "test", PATH: "/usr/bin:/bin", HOME: cwd, GIT_CONFIG_NOSYSTEM: "1" },
+  });
+
+// By default a checkout set up before C6, with history: a commit holding PRE_C6, then one adding the scripts; OLD_ENV;
+// and .env.local at mode 644 (README §2's old copy step). `git: false` leaves no history; `fresh` starts with no
+// .env or .env.local, as a new clone does; `script` runs gen-secrets.sh instead.
 function run(args: string[], o: Opts = {}) {
   dir = mkdtempSync(join(tmpdir(), "lendloop-migrate-c6-"));
   for (const d of ["scripts", "bin"]) mkdirSync(join(dir, d));
+  if (o.git !== false) {
+    writeFileSync(join(dir, "docker-compose.yml"), PRE_C6);
+    gitIn(dir, "init", "-q");
+    gitIn(dir, "add", "docker-compose.yml");
+    gitIn(dir, "commit", "-q", "-m", "before C6");
+  }
   for (const f of ["scripts/migrate-c6.sh", "scripts/gen-secrets.sh", "docker-compose.yml", ".env.local.example"]) copyFileSync(new URL(f, REPO), join(dir, f));
+  if (o.git !== false) {
+    gitIn(dir, "add", "scripts", "docker-compose.yml", ".env.local.example");
+    gitIn(dir, "commit", "-q", "-m", "C6");
+  }
   if (o.fresh !== true) {
     writeFileSync(join(dir, ".env"), o.env ?? `${OLD_ENV.join("\n")}\n`);
     chmodSync(join(dir, ".env"), 0o644);
@@ -75,7 +99,25 @@ function run(args: string[], o: Opts = {}) {
   }
   const rec = join(dir, "calls.txt");
   writeFileSync(rec, "");
-  const answers = { VOLUME: "lltest_n8n-pg", NDB_EXISTS: "0", SUPER: "t", COUNTS, TOC, PUBLIC_TABLES: "0", ROLES: GOOD_ROLES, COUNTS_AFTER: COUNTS, OWNER_AFTER: "1", SETUP: "false", ...o.answers };
+  const answers = {
+    PG: "lltest-n8n-postgres-1",
+    WORKDIR: realpathSync(dir),
+    VOLUME: "lltest_n8n-pg",
+    NDB_EXISTS: "0",
+    SUPER: "t",
+    COUNTS,
+    TOC,
+    PUBLIC_TABLES: "0",
+    RESTORE_EXIT: "0",
+    ROLES: GOOD_ROLES,
+    COUNTS_AFTER: COUNTS,
+    COUNTS_AFTER_EXIT: "0",
+    OWNER_AFTER: "1",
+    UP_EXIT: "0",
+    STOP_EXIT: "0",
+    SETUP: "false",
+    ...o.answers,
+  };
   const r = spawnSync("/bin/bash", [join(dir, "scripts", o.script ?? "migrate-c6.sh"), ...args], {
     cwd: dir,
     encoding: "utf8",
@@ -90,7 +132,11 @@ const at = (calls: string[], start: string) => calls.findIndex((c) => c.startsWi
 const last = (calls: string[], start: string) => calls.findLastIndex((c) => c.startsWith(start));
 const START = "docker compose up -d --wait --force-recreate";
 const STOP_AFTER_FAILURE = "docker compose stop n8n n8n-runners";
-const WAY_BACK = "The way back (removes containers, never volumes):";
+// The way back as printed: absolute, so it works from any directory.
+const wayBack = (d: string) =>
+  `The way back (removes containers, never volumes): cd ${realpathSync(d)} && docker compose -p lltest -f backups/docker-compose.pre-c6.yml --project-directory . up -d --force-recreate --remove-orphans`;
+const UNTIL_RETRY = "until a retry finishes, compose commands on this stack need -f backups/docker-compose.pre-c6.yml --project-directory .";
+const RETRY = "to try again after the way back: docker volume rm lltest_n8n-db (never lltest_n8n-pg), then cd ";
 
 describe("scripts/migrate-c6.sh", () => {
   it.each([[[]], [["--ye"]], [["yes"]]])("refuses without --yes (args %j): exit 2, no command run, .env unchanged", (args) => {
@@ -125,6 +171,7 @@ describe("scripts/migrate-c6.sh", () => {
     expect(order.every((i) => i >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(r.calls.filter((c) => / (up|down|rm|prune)\b/.test(c))).toHaveLength(2); // nothing else recreates or removes
+    expect(at(r.calls, "docker inspect -f {{index .Config.Labels \"com.docker.compose.project.working_dir\"}}")).toBeGreaterThanOrEqual(0); // checked, and it matched
     expect(r.stdout).toContain("migrated: n8n kept its owner and every table's row count (4 tables)");
   });
 
@@ -132,8 +179,9 @@ describe("scripts/migrate-c6.sh", () => {
     const r = run(["--yes"]);
     expect(r.status).toBe(0);
     const files = readdirSync(join(r.dir, "backups")).sort();
-    expect(files.map((f) => f.replace(/\d{8}T\d{6}Z/, "T"))).toEqual(["n8n-T.counts", "n8n-T.counts.after", "n8n-T.dump"]);
-    expect(readFileSync(join(r.dir, "backups", files[2]), "utf8")).toBe("PGDMP fake dump\n");
+    expect(files.map((f) => f.replace(/\d{8}T\d{6}Z/, "T"))).toEqual(["docker-compose.pre-c6.yml", "n8n-T.counts", "n8n-T.counts.after", "n8n-T.dump"]);
+    expect(readFileSync(join(r.dir, "backups", files[0]), "utf8")).toBe(PRE_C6); // the way back's file: the parent commit's
+    expect(readFileSync(join(r.dir, "backups", files[3]), "utf8")).toBe("PGDMP fake dump\n");
     const env = r.env.trim().split("\n");
     expect(env.slice(0, OLD_ENV.length)).toEqual(OLD_ENV); // the stack's own keys, unchanged
     expect(env.slice(OLD_ENV.length).map((l) => l.split("=")[0])).toEqual(["POSTGRES_SUPERUSER_PASSWORD", "MAILPIT_UI_PASSWORD", "MAILPIT_UI_AUTH", "LENDLOOP_C6_LAYOUT"]);
@@ -151,13 +199,19 @@ describe("scripts/migrate-c6.sh", () => {
     ["the owner is missing after the restore", { OWNER_AFTER: "0" }, "owner account is missing after the restore", false],
     ["the new database is not empty before the restore", { PUBLIC_TABLES: "5" }, "already holds tables in n8n's database", false],
     ["n8n shows its setup screen once started", { SETUP: "true" }, "n8n shows its owner setup screen", true],
+    ["the row counts can't be read after the restore", { COUNTS_AFTER_EXIT: "1" }, "could not read the row counts after the restore", false],
+    // Through the ERR trap, not fail(): a command that exits non-zero under set -e.
+    ["pg_restore fails", { RESTORE_EXIT: "1" }, "migrate-c6: stopped at line", false],
+    ["step 6's docker compose up fails", { UP_EXIT: "1" }, "migrate-c6: stopped at line", true],
   ])("fails safe when %s: exit 1, n8n stopped, no marker, the way back and the retry printed", (_label, answers, message, started) => {
     const r = run(["--yes"], { answers });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain(message);
     expect(r.env).not.toContain("LENDLOOP_C6_LAYOUT");
-    expect(r.stderr).toContain(WAY_BACK);
-    expect(r.stderr).toContain("docker volume rm lltest_n8n-db (never lltest_n8n-pg)");
+    expect(r.stderr).toContain(wayBack(r.dir));
+    expect(r.stderr).toContain(UNTIL_RETRY);
+    expect(r.stderr).toContain(RETRY + realpathSync(r.dir));
+    if (started) expect(r.stderr).toContain("migrate-c6: n8n and its runners are stopped");
     expect(at(r.calls, "docker compose stop n8n-runners n8n")).toBeGreaterThanOrEqual(0); // stopped before the dump
     if (started) {
       expect(last(r.calls, STOP_AFTER_FAILURE)).toBeGreaterThan(at(r.calls, START));
@@ -167,12 +221,31 @@ describe("scripts/migrate-c6.sh", () => {
     if (answers.PUBLIC_TABLES !== undefined) expect(at(r.calls, "docker compose exec -T n8n-postgres pg_restore -U n8n")).toBe(-1);
   });
 
+  it("says so when stopping n8n fails after a failure, rather than claiming it stopped", () => {
+    const r = run(["--yes"], { answers: { SETUP: "true", STOP_EXIT: "1" } });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("stopping n8n FAILED, so it may still be running on lltest_n8n-db: docker stop lltest-n8n-1 lltest-n8n-runners-1");
+    expect(r.stderr).not.toContain("n8n and its runners are stopped");
+    expect(r.stderr).toContain(wayBack(r.dir));
+  });
+
+  it("prints the way back when no n8n-postgres runs: after a part-way run, that is how the stack comes back", () => {
+    const r = run(["--yes"], { answers: { PG: "" } });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("no running n8n-postgres in compose project lltest");
+    expect(r.stderr).toContain(`After a part-way run, that is the way back: cd ${realpathSync(r.dir)} && docker compose -p lltest -f backups/docker-compose.pre-c6.yml`);
+    expect(r.calls.filter((c) => / (stop|up|rm|down)\b/.test(c))).toEqual([]);
+  });
+
   it.each<[string, Opts, string]>([
     ["a new volume left from an earlier attempt", { answers: { NDB_EXISTS: "1" } }, "lltest_n8n-db exists already, from an earlier attempt: docker volume rm lltest_n8n-db (never lltest_n8n-pg)"],
     ["Postgres already on the new volume, without the marker", { answers: { VOLUME: "lltest_n8n-db" } }, "an earlier run stopped part-way. n8n's data is still in lltest_n8n-pg"],
     ["a stack already migrated (the marker in .env)", { env: `${OLD_ENV.join("\n")}\nLENDLOOP_C6_LAYOUT=c6\n` }, "this stack is on the C6 layout already"],
     ["n8n's role that is not the superuser", { answers: { SUPER: "f" } }, "not the layout this script moves"],
     [".env without one of the stack's own keys", { env: `${OLD_ENV.filter((l) => !l.startsWith("N8N_ENCRYPTION_KEY=")).join("\n")}\n` }, ".env lacks N8N_ENCRYPTION_KEY"],
+    ["a stack compose started from another checkout", { answers: { WORKDIR: "/elsewhere/lendloop" } }, "compose project lltest was started from '/elsewhere/lendloop', not "],
+    ["a stack with no compose working_dir label", { answers: { WORKDIR: "" } }, "compose project lltest was started from '', not "],
+    ["a directory with no git history, so no way back to save", { git: false }, "no git history for scripts/migrate-c6.sh here"],
   ])("refuses %s before changing anything: exit 1, nothing stopped, .env as it was", (_label, o, message) => {
     const r = run(["--yes"], o);
     expect(r.status).toBe(1);

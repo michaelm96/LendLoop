@@ -32,6 +32,8 @@ The compose layout, from closure task C6:
 - Run `bash scripts/migrate-c6.sh --yes` from the repo, with the stack still up as it was. Until it finishes, compose refuses the new file on that stack (`LENDLOOP_C6_LAYOUT` is not in `.env`), so nothing starts n8n on a new, empty database first.
 - It backs up n8n's database to `backups/` first, and leaves the old volume in place.
 - If a check fails, it stops n8n and prints the way back, which removes containers and never volumes, and how to try again. Its comment lists every step.
+- After the way back, and until a retry finishes, every compose command on that stack needs `-f backups/docker-compose.pre-c6.yml --project-directory .`, since the current file refuses to run there.
+- It runs only from the checkout the stack was started from, in a git checkout: the way back needs the compose file from before C6, which it saves from the history.
 - Once `npm run test:integration` passes on the moved stack, delete the backup and the old volume, as it says. Never run `docker compose down -v` on it: that removes the new volume, n8n's data from then on.
 
 ## 2. Configure Convex
