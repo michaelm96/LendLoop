@@ -13,9 +13,12 @@ import { SIGNATURE_HEADER, buildBody, hmacHex } from "../../convex/lib/signing";
 import { clerkApi, convexAs, newPassword, newSecret } from "../e2e/harness";
 import { addressesInRaw } from "./raw-mail";
 
-export const NOTIFY_URL = "http://127.0.0.1:5678/webhook/lendloop-notify";
-export const SITE = "http://127.0.0.1:3211"; // Convex HTTP actions
-const MAILPIT = "http://127.0.0.1:8025/api/v1";
+// The stack's published ports. The env overrides exist only to run against a second compose project on other ports.
+export const N8N = process.env.LENDLOOP_N8N_URL ?? "http://127.0.0.1:5678";
+export const NOTIFY_URL = `${N8N}/webhook/lendloop-notify`;
+export const SITE = process.env.LENDLOOP_CONVEX_SITE_URL ?? "http://127.0.0.1:3211"; // Convex HTTP actions
+const CONVEX = process.env.CONVEX_SELF_HOSTED_URL ?? "http://127.0.0.1:3210";
+const MAILPIT = `${process.env.LENDLOOP_MAILPIT_URL ?? "http://127.0.0.1:8025"}/api/v1`;
 export const C2N_ID = "c2n-1"; // fixed: setup-automation.sh refuses any other key id
 export const N2C_ID = "n2c-1";
 export const OPS = "ops@lendloop.test";
@@ -39,16 +42,20 @@ export async function until<T>(what: string, timeoutMs: number, probe: () => T |
 // ---- .env keys and signed requests ----
 export type KeyName = "LENDLOOP_C2N_KEY" | "LENDLOOP_N2C_KEY";
 let keys: Map<string, string> | undefined;
-function key(name: KeyName): string {
+// The HMAC keys and Mailpit's password from .env, all hex. The last line wins, as in setup-automation.sh.
+function fromEnvFile(name: KeyName | "MAILPIT_UI_PASSWORD"): string | undefined {
   keys ??= new Map(
     readFileSync(".env", "utf8")
       .split("\n")
-      .map((l) => /^(LENDLOOP_[A-Z0-9_]+_KEY)=([0-9a-f]{64})$/.exec(l.trim()))
+      .map((l) => /^(LENDLOOP_[A-Z0-9_]+_KEY|MAILPIT_UI_PASSWORD)=([0-9a-f]+)$/.exec(l.trim()))
       .filter((m) => m !== null)
-      .map((m) => [m[1], m[2]]), // the last line wins, as in setup-automation.sh
+      .map((m) => [m[1], m[2]]),
   );
-  const k = keys.get(name);
-  if (k === undefined) throw new Error(`${name} is not set in .env: run scripts/gen-automation-keys.sh`);
+  return keys.get(name);
+}
+function key(name: KeyName): string {
+  const k = fromEnvFile(name);
+  if (k === undefined || !/^[0-9a-f]{64}$/.test(k)) throw new Error(`${name} is not set in .env: run scripts/gen-automation-keys.sh`);
   return k;
 }
 
@@ -90,8 +97,12 @@ type Addr = { Name: string; Address: string };
 export type Mail = { ID: string; From: Addr; To: Addr[]; Subject: string; Snippet: string };
 export type Message = { From: Addr; To: Addr[]; Cc: Addr[] | null; Bcc: Addr[] | null; ReplyTo: Addr[] | null; Subject: string; Text: string };
 
+// Mailpit asks for a login since C6 (user lendloop, scripts/gen-secrets.sh). A stack set up before it has no password in
+// .env and no login, so nothing is sent.
 async function mailpit(path: string, init?: RequestInit): Promise<Response> {
-  const r = await fetch(`${MAILPIT}${path}`, init);
+  const password = fromEnvFile("MAILPIT_UI_PASSWORD");
+  const auth: Record<string, string> = password === undefined ? {} : { authorization: `Basic ${Buffer.from(`lendloop:${password}`).toString("base64")}` };
+  const r = await fetch(`${MAILPIT}${path}`, { ...init, headers: { ...auth, ...(init?.headers as Record<string, string> | undefined) } });
   if (!r.ok) throw new Error(`Mailpit ${init?.method ?? "GET"} ${path}: ${r.status}`);
   return r;
 }
@@ -136,7 +147,7 @@ export const compose = (...args: string[]) => cmd("docker", ["compose", ...args]
 const convexUp = () =>
   until("Convex /version", 120_000, async () => {
     try {
-      return (await fetch("http://127.0.0.1:3210/version")).ok ? true : undefined;
+      return (await fetch(`${CONVEX}/version`)).ok ? true : undefined;
     } catch {
       return undefined;
     }

@@ -8,6 +8,7 @@
 # Never prints a key.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+n8n=${LENDLOOP_N8N_URL:-http://127.0.0.1:5678} # n8n's published port; another only for a second compose project
 
 val() { sed -n "s/^$1=//p" .env | tail -n 1; }
 c2n_key=$(val LENDLOOP_C2N_KEY)
@@ -23,9 +24,9 @@ docker compose ps --status running --services | grep -qx n8n || { echo "n8n is n
 # Before anything is set or imported: an n8n with no owner account makes its first visitor the instance admin, who
 # could sign as lendloop-n2c and mail through lendloop-smtp (ASVS 8.4.2). Fails closed: anything but an explicit
 # `false` (including n8n not answering) stops here. The owner creates the account; this script never does.
-settings=$(curl -sf -m 10 http://127.0.0.1:5678/rest/settings || true) # read whole: `| grep -q` can SIGPIPE curl
+settings=$(curl -sf -m 10 "$n8n/rest/settings" || true) # read whole: `| grep -q` can SIGPIPE curl
 [[ $settings == *'"showSetupOnFirstLoad":false'* ]] || {
-  echo "n8n has no owner account yet (or did not answer): open http://127.0.0.1:5678, create the owner with a password from your password manager, then run this again" >&2
+  echo "n8n has no owner account yet (or did not answer): open $n8n, create the owner with a password from your password manager, then run this again" >&2
   exit 1
 }
 
@@ -71,7 +72,7 @@ docker compose exec -T -u root n8n rm -rf "$in_workflows"
 
 # A running n8n applies a publish within seconds: wait until the webhook refuses an unsigned POST with 401.
 for _ in $(seq 1 30); do
-  if [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:5678/webhook/lendloop-notify)" = 401 ]; then
+  if [ "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$n8n/webhook/lendloop-notify")" = 401 ]; then
     echo "automation set up: Convex env, 3 n8n credentials, 3 workflows published; the notify webhook answers 401 unsigned"
     exit 0
   fi

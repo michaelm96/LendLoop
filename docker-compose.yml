@@ -40,14 +40,24 @@ services:
 
   n8n-postgres:
     image: postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9 # 17
+    # 11.4.2: SCRAM verifiers this server makes take 100,000 PBKDF2 iterations (Postgres 17's default is 4,096). Not
+    # Appendix C's 600,000: n8n 3.4.1's pg client (pg 8.21.0, lib/crypto/sasl.js) refuses a count over 100,000, and n8n
+    # can't pass it scramMaxIterations, so at 600,000 n8n can't log in (seen on a throwaway stack, 2026-12-03)
+    command: ["postgres", "-c", "scram_iterations=100000"]
     environment:
-      POSTGRES_DB: n8n
-      POSTGRES_USER: n8n
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/gen-secrets.sh}
+      # 13.2.2: the image makes POSTGRES_USER a superuser, so that is `postgres`, which only init.sql and the operator use;
+      # init.sql gives n8n a role of its own that is not one
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_SUPERUSER_PASSWORD:?run scripts/gen-secrets.sh, or scripts/migrate-c6.sh on a stack set up before C6}
+      N8N_DB_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/gen-secrets.sh}
     volumes:
-      - n8n-pg:/var/lib/postgresql/data
+      # n8n-db, not the n8n-pg of earlier versions: scripts/migrate-c6.sh restores into it and leaves n8n-pg as it was
+      - n8n-db:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks: [db]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U n8n -d n8n"]
+      # over TCP: during init.sql the image's temporary server listens on its socket only
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U n8n -d n8n"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -88,9 +98,16 @@ services:
       EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "false" # R72: editor runs aren't covered by SAVE_ON_SUCCESS
       EXECUTIONS_DATA_PRUNE: "true"
       EXECUTIONS_DATA_MAX_AGE: "168" # hours (7 days): failed runs hold the same personal data
-      EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL: "1" # R71: minutes (default 15) between hard-delete ticks; a soft-deleted failed or editor run also waits out n8n's 1 h hard-delete buffer (EXECUTIONS_DATA_HARD_DELETE_BUFFER, not set)
+      EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL: "1" # R71: minutes (default 15) between hard-delete ticks
+      EXECUTIONS_DATA_HARD_DELETE_BUFFER: "0" # D14: hours (default 1) a soft-deleted run waits; at 0 a pruned failed run, and an editor run, goes at the next tick
       # 3.4.1 has no inline mode (v3 removed "default"); notify's Verify gets the raw body inline because no workflow sets binaryMode "combined" (workflow-exports.test.ts)
       N8N_DEFAULT_BINARY_DATA_MODE: filesystem
+      # 15.2.3, 13.4.5: nothing uses n8n's public REST API. In 3.4.1 this turns off its API keys (no key can be made, and
+      # /api/v1 refuses anyone without the editor's session) and its Swagger UI; n8n still serves /api/v1/openapi.yml
+      N8N_PUBLIC_API_DISABLED: "true"
+      N8N_PUBLIC_API_SWAGGERUI_DISABLED: "true"
+    # default: the published port and Convex; db, runners and mail: its own Postgres, task runners and Mailpit's SMTP
+    networks: [default, db, runners, mail]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
       interval: 5s
@@ -108,6 +125,7 @@ services:
       N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?run scripts/gen-secrets.sh}
     volumes:
       - ./infra/n8n/n8n-task-runners.json:/etc/n8n-task-runners.json:ro
+    networks: [runners]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5680/healthz || exit 1"]
       interval: 5s
@@ -120,16 +138,30 @@ services:
 
   mailpit:
     image: axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d # v1.34.1
-    ports:
-      - "127.0.0.1:8025:8025"
     environment: # dev-only, but it keeps every delivered email: bound it by count and by age
       MP_MAX_MESSAGES: "500"
       MP_MAX_AGE: 7d
+      MP_UI_AUTH_FILE: /run/secrets/mailpit-ui-auth # 14.2.6: its UI and API ask for the login in .env (gen-secrets.sh)
+    secrets: [mailpit-ui-auth]
+    # no port: the host reaches the UI and API through mailpit-proxy, and n8n reaches SMTP on the mail network
+    networks: [mail]
     healthcheck:
       test: ["CMD", "/mailpit", "readyz"]
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # 14.3.2: Mailpit sends no Cache-Control, and its API lists every email's recipients, so this proxy stamps no-store
+  # on every answer (infra/mailpit/Caddyfile)
+  mailpit-proxy:
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 # 2.11.9-alpine, the 2-alpine tag on 2026-12-03
+    ports: ["127.0.0.1:8025:8025"]
+    volumes:
+      - ./infra/mailpit/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [default, mail]
+    depends_on:
+      mailpit:
+        condition: service_healthy
 
   # Optional, only with --profile app: the app from an image of build output only, no .git and no sources (ASVS
   # 13.4.1). Its base image is pinned by digest in the Dockerfile. The values come from .env.local, passed with
@@ -151,5 +183,19 @@ services:
 
 volumes:
   convex-data:
-  n8n-pg:
+  n8n-db:
   n8n-data:
+
+# 15.2.5, 13.2.4: internal networks have no route out of the host and publish nothing, so Postgres, the task runners
+# and Mailpit reach only the services that share one with them
+networks:
+  db:
+    internal: true
+  runners:
+    internal: true
+  mail:
+    internal: true
+
+secrets:
+  mailpit-ui-auth:
+    environment: MAILPIT_UI_AUTH

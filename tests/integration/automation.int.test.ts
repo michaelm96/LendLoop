@@ -12,6 +12,7 @@ import {
   ALL_SERVICES,
   C2N_ID,
   N2C_ID,
+  N8N,
   NOREPLY,
   NOTIFY_URL,
   NOTIFY_WORKFLOW,
@@ -134,7 +135,7 @@ describe("the stack", () => {
   });
   // 8.4.2: with no owner, n8n's setup screen makes its first visitor the instance admin.
   it("n8n has an owner account: the setup screen is closed", async () => {
-    const settings = (await (await fetch("http://127.0.0.1:5678/rest/settings")).json()) as { data: { userManagement: { showSetupOnFirstLoad: unknown } } };
+    const settings = (await (await fetch(`${N8N}/rest/settings`)).json()) as { data: { userManagement: { showSetupOnFirstLoad: unknown } } };
     expect(settings.data.userManagement.showSetupOnFirstLoad).toBe(false);
   });
 });
@@ -398,8 +399,9 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
     // lender's address. Each run is soft-deleted as it ends and its row, with whatever data it holds in any encoding
     // (execution_data goes with it, ON DELETE CASCADE), stays only until n8n's next hard-delete tick
     // (EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL: 1 min, R71). So wait for those rows by id, not by content. The bound:
-    // the next tick comes within 60 s and the soft-deleted rows are already due (deletedAt is back-dated by the 1 h
-    // buffer), plus one more 60 s tick in case one had already read its batch, plus 60 s for the poll and the batch = 180 s.
+    // the next tick comes within 60 s and the soft-deleted rows are already due (deletedAt is back-dated by the
+    // hard-delete buffer, 0 since D14), plus one more 60 s tick in case one had already read its batch, plus 60 s for
+    // the poll and the batch = 180 s.
     expect(executionsHolding(lender.email).filter((e) => e.kept)).toEqual([]);
     const unkept = softDeletedAfter(before);
     await until("n8n to hard-delete this test's unkept runs", 180_000, () => (softDeletedAfter(before).some((id) => unkept.includes(id)) ? undefined : true), 10_000);

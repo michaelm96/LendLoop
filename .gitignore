@@ -20,3 +20,6 @@ next-env.d.ts
 playwright/.auth/
 
 .vitest/
+
+# pg_dump backups (scripts/migrate-c6.sh): they hold n8n credentials and run data
+backups/

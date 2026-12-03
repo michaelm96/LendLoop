@@ -52,13 +52,14 @@ These apply to every third-party component: npm packages (direct and transitive)
 - **Pin:** `docker-compose.yml#docker.n8n.io/n8nio/n8n@sha256:95f4fabd` and `docker-compose.yml#n8nio/runners@sha256:af4968cc`, both 3.4.1. Its database is Postgres 17 (below).
 - **Risk:**
   - It runs operator-written JavaScript on payload data (Code nodes, below) and holds the SMTP credential and both HMAC keys.
-  - Failed runs keep recipients' addresses for 7 days.
-  - Its API docs answer without sign-in and its editor page names its version (localhost only).
-  - Its database role is a Postgres superuser.
+  - Failed runs keep recipients' addresses for about 169 h (accepted, R16).
+  - Its editor page names its version (localhost only).
   - Whoever owns the n8n editor controls every workflow.
 - **Mitigation:**
   - Code nodes run in a separate runner container, not in n8n's process (`docker-compose.yml#N8N_RUNNERS_MODE: external`). The runner starts Node.js with `--disallow-code-generation-from-strings` and `--disable-proto=delete`, passes it only a short allow-list of environment variables, and allows only the `crypto` built-in (`infra/n8n/n8n-task-runners.json#"NODE_FUNCTION_ALLOW_BUILTIN": "crypto"`); the Python runner allows no modules.
   - Code nodes can't read n8n's environment (`docker-compose.yml#N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"`, pinned by `tests/unit/compose-retention.test.ts#Code nodes cannot read the container's environment`).
+  - The runner container sits alone with n8n on an internal network (`docker-compose.yml#networks: [runners]`), so code that escapes a Code node reaches no other service and nothing outside the host. Postgres is on an internal network of its own, shared only with n8n, and n8n's database role is not a superuser (`infra/postgres/init.sql#CREATE ROLE n8n LOGIN NOSUPERUSER`). All three are pinned by `tests/unit/compose-retention.test.ts#internal networks for Postgres, the task runners and Mailpit's backend side`.
+  - n8n's public REST API takes no API key and its Swagger UI is off (`docker-compose.yml#N8N_PUBLIC_API_DISABLED: "true"`). n8n 3.4.1 still serves the API's OpenAPI file without sign-in, and its signed-in answers carry no `Cache-Control` (a proxy in front of n8n is a Layer 4 item, `tasks/todo.md#n8n behind a proxy, as Mailpit is since closure task C6`).
   - Diagnostics, templates and version notifications are off; payloads are capped at 64 KiB (`docker-compose.yml#N8N_PAYLOAD_SIZE_MAX: "0.0625"`); run data is pruned; every call between n8n and Convex is signed both ways (the `/n8n/overdue` reply is not; carry 19).
   - The workflows are committed, checked by `tests/unit/workflow-exports.test.ts` and re-imported by `scripts/setup-automation.sh`.
 - **Update policy:** the time frames above. n8n and the runner image move together, at the same version. An update re-runs the workflow-export tests and the integration suite, and re-checks the environment pins, because n8n's settings have changed meaning between versions (R70: 3.4.1 dropped the inline binary mode).
@@ -83,16 +84,32 @@ These apply to every third-party component: npm packages (direct and transitive)
 
 - **Why:** a local mail server that catches every email, so nothing reaches a real inbox during development.
 - **Pin:** `docker-compose.yml#axllent/mailpit@sha256:1c0beb8d`.
-- **Risk:** no sign-in: anyone who can reach port 8025 reads every email, with recipients' addresses. Its API docs and version are public, and its API sends no cache headers.
-- **Mitigation:** the port binds to `127.0.0.1`; messages are capped at 7 days and 500. It is a development tool and not part of a production deployment, which sends through a real SMTP provider.
+- **Risk:** it holds every email, with recipients' addresses, and its API sends no cache headers of its own.
+- **Mitigation:**
+  - Its UI and API ask for a login, whose bcrypt hash Mailpit reads from a compose secret (`docker-compose.yml#MP_UI_AUTH_FILE: /run/secrets/mailpit-ui-auth`). Its API docs and version are behind that login.
+  - It publishes no port and sits on an internal network with n8n (SMTP) and its proxy only. The proxy, Caddy (below), is the host's only way in, on `127.0.0.1:8025`, and it marks every answer `Cache-Control: no-store`.
+  - Messages are capped at 7 days and 500.
+  - It is a development tool and not part of a production deployment, which sends through a real SMTP provider.
+- **Update policy:** the time frames above.
+
+### Caddy 2.11.9 (Mailpit's proxy)
+
+- **Why:** Mailpit sends no `Cache-Control`, so a proxy in front of its UI and API adds `no-store` (`infra/mailpit/Caddyfile#header_down Cache-Control "no-store"`). `scripts/gen-secrets.sh` also runs the same image, with no network, to hash Mailpit's password.
+- **Pin:** `docker-compose.yml#caddy@sha256:003a9780`, the multi-arch index digest of the `2-alpine` tag on 2026-12-03.
+- **Risk:** it handles the login Mailpit checks and every email Mailpit serves.
+- **Mitigation:** its admin API is off, it serves plain HTTP on `127.0.0.1:8025` only, it drops the `Server` header, and its configuration is one committed file pinned by `tests/unit/compose-retention.test.ts#the Caddyfile forwards to Mailpit`. It is development-only, like Mailpit.
 - **Update policy:** the time frames above.
 
 ### Postgres 17
 
 - **Why:** n8n's database.
 - **Pin:** `docker-compose.yml#postgres@sha256:97fb53376be3`.
-- **Risk:** n8n's role is a superuser (the image makes `POSTGRES_USER` one), so a compromised n8n owns the whole database server; connections are unencrypted.
-- **Mitigation:** its port is not published to the host; the password is random per install.
+- **Risk:** it holds n8n's workflows, encrypted credentials and failed runs' data; connections are unencrypted.
+- **Mitigation:**
+  - n8n logs in as a role that is not a superuser, can't create roles or databases, and owns only its database (`infra/postgres/init.sql#CREATE ROLE n8n LOGIN NOSUPERUSER`). The superuser `postgres` has its own password, which only the Postgres container gets.
+  - Verifiers take 100,000 SCRAM iterations (`docker-compose.yml#scram_iterations=100000`), the most n8n's pg client accepts; Appendix C asks for 600,000 (matrix 11.4.2).
+  - Its port is not published to the host, and it sits on an internal network that only n8n shares. Each password is random per install.
+  - A stack set up before closure task C6 still has the old layout until `scripts/migrate-c6.sh` runs.
 - **Update policy:** the time frames above, within major version 17.
 
 ### The `ws` override (R79)
@@ -118,7 +135,7 @@ Operator-written JavaScript that runs on each notification and reminder: it veri
 ### The admin key: `npx convex run`, the dashboard and `npx convex import`
 
 - **Why dangerous:** the Convex admin key runs any function, internal ones included, as no user. Run that way, a service mutation skips the HMAC and freshness checks (`docs/security/authorization.md#skips the HMAC and freshness checks`). With the same key, the Convex dashboard and `npx convex import` can read, edit or delete any row, audit rows included, so the audit table is append-only to LendLoop's code but not to the key's holder.
-- **Protections:** the key is generated inside the backend container and held in `.env.local` (left at mode 644, `docs/security/secrets-and-rotation.md#is left at mode 644 by README §2's copy step`); the backend's ports bind to `127.0.0.1`; the backend's container output records each admin key it accepts. There is no second approver, no step-up and no separate read-only key.
+- **Protections:** the key is generated inside the backend container and held in `.env.local`, at mode 600 (`scripts/gen-secrets.sh#chmod 600 .env.local`); the backend's ports bind to `127.0.0.1`; the backend's container output records each admin key it accepts. There is no second approver, no step-up and no separate read-only key.
 
 ### Operator mutations
 
@@ -174,4 +191,4 @@ LendLoop's own code loads nothing from another origin. Its scripts and styles ar
 - `npm audit` on the lockfile reported 0 vulnerabilities at every severity.
 - All 540 packages in `package-lock.json` resolve to `https://registry.npmjs.org/` and carry an integrity hash; there is no `.npmrc`. CI also runs `npm audit signatures` on every run (`.github/workflows/ci.yml#npm audit signatures`).
 - The installed `@clerk/shared` picks the browser script's version as the major version of its bundled default (6.48.0, so `@6`), unless the app sets one; LendLoop sets none.
-- The six compose images, and the app image's Node base in `Dockerfile`, are pinned by digest; no image was scanned for known vulnerabilities.
+- The seven compose images (Caddy since closure task C6), and the app image's Node base in `Dockerfile`, are pinned by digest; no image was scanned for known vulnerabilities.

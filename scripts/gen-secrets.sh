@@ -1,20 +1,53 @@
 #!/usr/bin/env bash
+# Writes .env with every compose secret, and .env.local from its example for you to fill in (README §2), both at mode
+# 600 (ASVS 13.3.2). Refuses to overwrite .env; with --add-missing it appends only the secrets an existing .env lacks and
+# changes none it has (scripts/migrate-c6.sh). Never prints a value. Needs openssl, and docker for Mailpit's login hash.
 set -euo pipefail
 command -v openssl >/dev/null || { echo "openssl required" >&2; exit 1; }
 cd "$(dirname "$0")/.."
-[ ! -e .env ] || { echo "refusing to overwrite .env" >&2; exit 1; }
+case "${1:-}" in
+  "") [ ! -e .env ] || { echo "refusing to overwrite .env" >&2; exit 1; } ;;
+  --add-missing) ;;
+  *) echo "usage: bash scripts/gen-secrets.sh [--add-missing]" >&2; exit 2 ;;
+esac
 umask 077
-# Generated before the heredoc: a failure inside a heredoc's $(...) would not stop the script and would write an empty value.
+has() { [ -e .env ] && grep -q "^$1=" .env; }
+# Generated before they are written: a failure inside a $(...) in echo's arguments would not stop the script and would
+# write an empty value.
 instance_secret=$(openssl rand -hex 32)
 n8n_encryption_key=$(openssl rand -hex 32)
 n8n_runners_auth_token=$(openssl rand -hex 32)
 postgres_password=$(openssl rand -hex 24)
-cat > .env <<EOT
-INSTANCE_NAME=lendloop
-INSTANCE_SECRET=${instance_secret}
-N8N_ENCRYPTION_KEY=${n8n_encryption_key}
-N8N_RUNNERS_AUTH_TOKEN=${n8n_runners_auth_token}
-POSTGRES_PASSWORD=${postgres_password}
-EOT
+postgres_superuser_password=$(openssl rand -hex 24)
+mailpit_ui_password=$(openssl rand -hex 24)
+
+# Mailpit's login, user lendloop: the password, for the operator and the integration tests, and its bcrypt hash at cost
+# 10, which compose hands Mailpit as its auth file. The Caddy image docker-compose.yml pins makes the hash, reading the
+# password on stdin, with no network.
+mailpit_hash=""
+if has MAILPIT_UI_PASSWORD || has MAILPIT_UI_AUTH; then
+  has MAILPIT_UI_PASSWORD && has MAILPIT_UI_AUTH || { echo ".env must hold both MAILPIT_UI_PASSWORD and MAILPIT_UI_AUTH, or neither" >&2; exit 1; }
+else
+  caddy=$(sed -n 's/^ *image: \(caddy@sha256:[0-9a-f]\{64\}\) .*/\1/p' docker-compose.yml)
+  [ -n "$caddy" ] || { echo "no caddy@sha256 image in docker-compose.yml" >&2; exit 1; }
+  mailpit_hash=$(printf '%s\n' "$mailpit_ui_password" | docker run --rm -i --network none "$caddy" caddy hash-password --algorithm bcrypt --bcrypt-cost 10)
+  [[ $mailpit_hash =~ ^\$2a\$10\$[./A-Za-z0-9]{53}$ ]] || { echo "caddy hash-password did not return a cost-10 bcrypt hash" >&2; exit 1; }
+fi
+
+{
+  has INSTANCE_NAME || echo "INSTANCE_NAME=lendloop"
+  has INSTANCE_SECRET || echo "INSTANCE_SECRET=${instance_secret}"
+  has N8N_ENCRYPTION_KEY || echo "N8N_ENCRYPTION_KEY=${n8n_encryption_key}"
+  has N8N_RUNNERS_AUTH_TOKEN || echo "N8N_RUNNERS_AUTH_TOKEN=${n8n_runners_auth_token}"
+  has POSTGRES_PASSWORD || echo "POSTGRES_PASSWORD=${postgres_password}" # n8n's database role
+  has POSTGRES_SUPERUSER_PASSWORD || echo "POSTGRES_SUPERUSER_PASSWORD=${postgres_superuser_password}"
+  has MAILPIT_UI_PASSWORD || echo "MAILPIT_UI_PASSWORD=${mailpit_ui_password}"
+  has MAILPIT_UI_AUTH || echo "MAILPIT_UI_AUTH='lendloop:${mailpit_hash}'" # single quotes: compose reads the $ literally
+} >> .env
 chmod 600 .env
 echo "wrote .env"
+if [ ! -e .env.local ]; then
+  cp .env.local.example .env.local
+  chmod 600 .env.local
+  echo "wrote .env.local from .env.local.example: fill it in (README §2)"
+fi

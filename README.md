@@ -14,13 +14,24 @@ This README is the **setup section only**. Architecture, security decisions and 
 
 ```bash
 npm ci
-bash scripts/gen-secrets.sh        # writes .env with generated secrets; refuses to overwrite an existing .env
+bash scripts/gen-secrets.sh        # writes .env with generated secrets, and .env.local from its example, both mode 600; refuses to overwrite an existing .env
 bash scripts/gen-automation-keys.sh  # appends the Convex <-> n8n signing keys to .env (step 3)
 docker compose up -d --wait
-bash scripts/smoke-infra.sh        # checks every service is up
+bash scripts/smoke-infra.sh        # checks every service is up, and the C6 hardening below
 ```
 
-All ports bind to 127.0.0.1 only.
+All ports bind to 127.0.0.1 only. `scripts/gen-secrets.sh` needs Docker running: it hashes Mailpit's password with the Caddy image the compose file pins.
+
+The compose layout, from closure task C6:
+- n8n logs in to Postgres as its own role, which is not a superuser and owns only its database (`infra/postgres/init.sql`). Postgres makes every password verifier with 100,000 SCRAM iterations, the most n8n's database client accepts.
+- Postgres, the n8n task runners and Mailpit sit on internal networks, with no route out of the host.
+- n8n's public REST API, and with it its API docs, is off.
+- Mailpit asks for a login, and a Caddy proxy in front of it marks every answer `Cache-Control: no-store`.
+
+**A stack set up before C6** needs a one-time migration, which recreates n8n's database:
+- Run `bash scripts/migrate-c6.sh --yes` from the repo, with the stack still up as it was, before any other `docker compose` command.
+- It backs up n8n's database to `backups/` first, and leaves the old volume in place.
+- Its comment lists the steps, and the way back.
 
 ## 2. Configure Convex
 
@@ -28,7 +39,7 @@ All ports bind to 127.0.0.1 only.
 docker compose exec convex-backend ./generate_admin_key.sh
 ```
 
-Copy `.env.local.example` to `.env.local` and set these (the admin key is the output of the command above):
+`scripts/gen-secrets.sh` made `.env.local` from `.env.local.example` at mode 600, readable by your user only; keep it that way. Set these in it (the admin key is the output of the command above):
 
 ```
 CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210
@@ -74,7 +85,7 @@ The order, from a fresh checkout:
 
 Check it by hand: `curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:5678/webhook/lendloop-notify` prints `401`.
 
-**Mail.** Every email goes to Mailpit: read it at http://127.0.0.1:8025. If n8n fails to report one of its own failed executions to Convex, it emails `ops@lendloop.test` instead, which also lands in Mailpit.
+**Mail.** Every email goes to Mailpit: read it at http://127.0.0.1:8025, signed in as `lendloop` with the `MAILPIT_UI_PASSWORD` from `.env`. If n8n fails to report one of its own failed executions to Convex, it emails `ops@lendloop.test` instead, which also lands in Mailpit.
 
 The keys live only in `.env` (gitignored), the Convex env and n8n's encrypted credentials. Never commit `.env`.
 
@@ -208,12 +219,13 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 |---|---|---|
 | `EXECUTIONS_DATA_SAVE_ON_SUCCESS` | `none` | successful runs are not saved |
 | `EXECUTIONS_DATA_SAVE_ON_ERROR` | `all` | failed runs are kept for debugging |
-| `EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS` | `false` | editor runs are not kept as saved runs, but n8n holds an editor run's data for about an hour (its hard-delete buffer) so the editor can show it |
+| `EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS` | `false` | editor runs are not kept as saved runs |
 | `EXECUTIONS_DATA_PRUNE`, `EXECUTIONS_DATA_MAX_AGE` | `true`, 168 hours | failed runs are pruned after 7 days |
-| `EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL` | 1 minute | how often n8n hard-deletes pruned runs (n8n's default is 15). A successful run's data is gone within about a minute; a failed or editor run's data first waits out n8n's 1-hour hard-delete buffer |
+| `EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL` | 1 minute | how often n8n hard-deletes pruned runs (n8n's default is 15). A successful or editor run's data is gone within about a minute |
+| `EXECUTIONS_DATA_HARD_DELETE_BUFFER` | 0 hours | how long a pruned run's data waits before the hard delete (n8n's default is 1 hour); owner decision D14 |
 | `N8N_PAYLOAD_SIZE_MAX` | 0.0625 MiB (65,536 bytes) | bounds what an unauthenticated webhook body can make n8n store; it is global, so editor saves over 64 KiB fail with a 413 |
 
-`anonymizeUser` does not reach n8n: erasure reaches it only through that maximum age, so a failed run that named the user can survive about 170 hours: 168 hours, up to an hour until n8n's next prune pass, then its 1-hour hard-delete buffer. Runs you annotate or vote on are never pruned. No execution timeout is set, because n8n cannot cancel a send in flight and a timeout would add unconfirmed sends.
+`anonymizeUser` does not reach n8n: erasure reaches it only through that maximum age, so a failed run that named the user can survive about 169 hours: 168 hours, up to an hour until n8n's next prune pass, then up to a minute to the next hard-delete tick (accepted, R16). Runs you annotate or vote on are never pruned. No execution timeout is set, because n8n cannot cancel a send in flight and a timeout would add unconfirmed sends.
 
 **Mailpit** (dev only: it is the mail catcher, so nothing reaches a real inbox) keeps at most 500 messages (`MP_MAX_MESSAGES`) and nothing older than 7 days (`MP_MAX_AGE`). A real deployment needs a real SMTP provider with its own retention.
 

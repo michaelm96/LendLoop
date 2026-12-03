@@ -173,7 +173,7 @@ Evidence is cited as `path#needle`: the file, plus text that occurs in it. `Rn` 
   - A refused claim leaves only its audit reason, `skip=<reason>` (R76).
 - **Some refused requests reach only the log.** Replays, stale requests and unknown key IDs write an `n8n.reject` line but don't feed the alarm (Layer 4, `tasks/todo.md#signing v2 with key rotation`).
 - **A failed `jobs.daily` or retention run leaves only a log line.** A health event when either hasn't completed in 48 hours is Layer 4 (`tasks/todo.md#a health event when retention or`).
-- **If the report to Convex and the operator email both fail,** the only record is the error workflow's own failed run, which n8n keeps for up to about 170 hours (section 8). The Email operator node has no retry and no error branch.
+- **If the report to Convex and the operator email both fail,** the only record is the error workflow's own failed run, which n8n keeps for up to about 169 hours (section 8). The Email operator node has no retry and no error branch.
 - **A failed hand-started run** (section 5) reports nothing. Its exit code is the only signal.
 
 ## 4. Which calls retry
@@ -334,15 +334,14 @@ That has these effects:
 - **Pinned key IDs.** The workflows pin key IDs `c2n-1` and `n2c-1`, so setup refuses any other value (`scripts/setup-automation.sh#The workflows pin these IDs`).
 - **Pruning (carry 27)** (`docker-compose.yml#EXECUTIONS_DATA_SAVE_ON_SUCCESS: none`, pinned by `tests/unit/compose-retention.test.ts#retention outside Convex (R16, R19)`):
   - **Successful runs** are not saved. n8n soft-deletes each one as it ends, with `deletedAt` back-dated by its hard-delete buffer, so the next hard-delete tick removes its data within about a minute (R71, `docker-compose.yml#EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL`).
-  - **Editor runs** are not saved as kept runs (R72), but their data isn't deleted at once either.
-    - **Inferred** from source: n8n soft-deletes an editor run with its full data, so the editor can still show it.
-    - It hard-deletes that run once its 1-hour hard-delete buffer has passed.
-    - So an editor run keeps its data for about an hour.
-  - **Failed runs** are kept for debugging.
+  - **Editor runs** are not saved as kept runs (R72).
+    - **Inferred** from source: with a buffer above 0, n8n soft-deletes an editor run with its full data, so the editor can still show it, and hard-deletes it once the buffer has passed.
+    - The buffer is 0 (below), so an editor run's data goes like a successful run's, within about a minute. Not observed live.
+  - **Failed runs** are kept for debugging (accepted, R16; owner decision D14).
     - A prune pass, every 60 minutes, soft-deletes runs that stopped more than 168 hours ago (`docker-compose.yml#EXECUTIONS_DATA_MAX_AGE`).
-    - The hard delete then waits out the 1-hour buffer, and the next 1-minute tick removes the data.
-    - So a failed run keeps the recipient's address and names for up to about 170 hours: 168, plus up to 1 to the next prune pass, plus the 1-hour buffer, plus a minute. `anonymizeUser` doesn't reach it.
-  - **The buffer** is n8n's default of 1 hour; compose doesn't set `EXECUTIONS_DATA_HARD_DELETE_BUFFER`. Changing it is a config change left to a later plan.
+    - With no buffer, the next 1-minute hard-delete tick removes the data.
+    - So a failed run keeps the recipient's address and names for up to about 169 hours: 168, plus up to 1 to the next prune pass, plus a minute. `anonymizeUser` doesn't reach it.
+  - **The buffer** is 0 hours (`docker-compose.yml#EXECUTIONS_DATA_HARD_DELETE_BUFFER: "0"`, pinned by `tests/unit/compose-retention.test.ts#retention outside Convex (R16, R19)`), down from n8n's default of 1 hour (D14).
   - **Annotated runs.** A run someone annotates or votes on in the editor is never pruned: n8n's prune query skips every run with an annotation (`tasks/todo.md#annotated or voted runs are never pruned`; the source is in the last section).
   - **Running runs.** The prune query also skips runs still marked `running`. So an error-workflow run cut off by a failed hand-started run keeps its data until n8n's next restart marks it `crashed`, and is pruned like a failed run after that (section 5).
 - **Mailpit** keeps at most 500 messages and none older than 7 days (`docker-compose.yml#MP_MAX_MESSAGES`). It is the dev mail catcher, so a real deployment needs its own SMTP provider.
@@ -423,7 +422,7 @@ Read-only reads of n8n 3.4.1's installed source, in the container compose runs (
   - It skips runs whose status is `new`, `running` or `waiting`.
   - It also skips every run with an annotation, through an `id NOT IN` subquery on the annotation table.
   - The hard delete, `findSoftDeletedExecutions`, takes only rows whose `deletedAt` is at least `pruneDataHardDeleteBuffer` hours old.
-  - That buffer defaults to 1 hour. Compose doesn't set `EXECUTIONS_DATA_HARD_DELETE_BUFFER`.
+  - That buffer defaults to 1 hour. Compose did not set `EXECUTIONS_DATA_HARD_DELETE_BUFFER` then; it sets 0 since closure task C6.
   - An unsaved successful run is soft-deleted as it ends, with `deletedAt` back-dated by the buffer (`deleteInFlightExecution`), so the next tick removes it.
   - An editor run, with manual saving off, is soft-deleted with its full run data kept. This happens when pruning is on and the buffer is above 0 (`keep()`), so it waits out the buffer.
   - The editor-run path was read in source and not observed live.
