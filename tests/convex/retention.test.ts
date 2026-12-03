@@ -576,11 +576,15 @@ describe("passes (R75): a full delete step runs again in the same run, up to RET
   // A2-M1 (ASVS 2.2.1, 14.2.7): a non-finite `at` would turn every cutoff into NaN.
   it.each([[NaN], [Infinity], [-Infinity]])("a hand-run step with at=%s is rejected: nothing deleted, nothing scheduled", async (at) => {
     const w = await world();
-    await bulk(w.t, 501, (db) => row.reminder(db, w, old));
-    vi.setSystemTime(RUN);
-    await expect(w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at })).rejects.toThrow("at_not_finite");
-    expect(await count(w.t, "reminders")).toBe(501);
-    expect(await scheduledPasses(w.t)).toEqual([]);
+    try {
+      await bulk(w.t, 501, (db) => row.reminder(db, w, old));
+      vi.setSystemTime(RUN);
+      await expect(w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at })).rejects.toThrow("at_not_finite");
+      expect(await count(w.t, "reminders")).toBe(501);
+      expect(await scheduledPasses(w.t)).toEqual([]);
+    } finally {
+      await w.t.finishAllScheduledFunctions(() => {});
+    }
   });
 });
 
@@ -687,9 +691,12 @@ describe("the chain (R61)", () => {
     const rem = await w.t.run((ctx) => row.reminder(ctx.db, w, RUN - 90 * DAY - 1));
     vi.setSystemTime(RUN - 2);
     const counts = { loans: 0, tools: 0, outbox: 0, reminders: 0, automationEvents: 0, auditEvents: 0, users: 0 };
-    await w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "manual", at: RUN + 1000 * DAY });
-    expect(await exists(w.t, rem)).toBe(true);
-    await w.t.finishAllScheduledFunctions(() => {}); // the rest of the chain, so it can't run into the next test
+    try {
+      await w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "manual", at: RUN + 1000 * DAY });
+      expect(await exists(w.t, rem)).toBe(true);
+    } finally {
+      await w.t.finishAllScheduledFunctions(() => {}); // the rest of the chain, so it can't run into the next test
+    }
   });
 
   it("a failing step stops the chain: earlier steps stay committed, later ones never run, no run row", async () => {

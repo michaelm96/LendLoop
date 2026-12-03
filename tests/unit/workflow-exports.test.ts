@@ -1084,21 +1084,21 @@ describe("character classes, shared with convex/lib/validation.ts", () => {
     expect(missed).toEqual([]);
   });
 
-  // Runs the real Sign report node (not a copy of its pipeline) on every bad shape: BAD with its flags, the trim and the
-  // code-point slice are all the node's own. Proves each field comes out as the exact string below and that Convex's
+  // Runs the real Sign report node (not a copy of its pipeline) on every listed bad shape: BAD with its flags, the trim
+  // and the code-point slice are all the node's own. Proves each field comes out as the exact string below and that Convex's
   // cleanText accepts it (ASVS 16.3.4). Known gap, a Layer 4 item: NFC expansion ("\u0958".repeat(100) grows to 200 code
   // points under NFC) is not covered, so cleanText can still refuse a field the node accepted.
-  it("Sign report's real node cleans every bad shape to the exact string Convex's cleanText accepts", async () => {
+  it("Sign report's real node cleans every listed bad shape to the exact string Convex's cleanText accepts", async () => {
     let refused = "";
     for (let u = 0; u <= 0xffff; u++) if (FORBIDDEN.test(String.fromCharCode(u))) refused += String.fromCharCode(u);
     const emoji = "\u{1F600}"; // one valid surrogate pair
-    const input = `a${refused}b\n\rc\u0000\u0001d${emoji}e\uD800f\uDC00g\uD800${emoji}\uDC00h\uD83D${emoji.repeat(150)}`; // over the 100 cap, so the slice counts code points
+    const input = `a${refused}b\t\n\rc\u0000\u0001d${emoji}e\uD800f\uDC00g\uD800${emoji}\uDC00h\u{10000}\u{10FFFF}\uD83D${emoji.repeat(150)}`; // over the 100 cap, so the slice counts code points
     const { r } = await report({
-      execution: { id: "   ", error: { name: "\u3000\u3000TypeError\u3000" }, lastNodeExecuted: "\u00A0" },
+      execution: { id: "   ", error: { name: "\u3000\u3000TypeError\u3000\uD83D" }, lastNodeExecuted: "\u200B \u200B" },
       workflow: { name: input },
     });
     expect(r.payload).toEqual({
-      workflow: `abcd${emoji}efg${emoji}h${emoji.repeat(90)}`,
+      workflow: `abcd${emoji}efg${emoji}h\u{10000}\u{10FFFF}${emoji.repeat(88)}`,
       executionId: "unknown",
       node: "unknown",
       errorClass: "TypeError",
