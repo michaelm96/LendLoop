@@ -192,8 +192,8 @@ test("refuses anything but an http(s) URL", () => {
 - [ ] **Step 6:** Run `npx playwright test tests/e2e/headers.spec.ts`. Expected: FAIL (no `'nonce-` yet).
 - [ ] **Step 7: Add the violation guard** to `tests/e2e/harness.ts`'s `openApp`.
   - The first time it sees a context (the existing `withTestingToken` WeakSet), and before `page.goto`, it:
-    - adds `context.addInitScript` with a `securitypolicyviolation` listener that does `console.error("csp-violation " + e.violatedDirective + " " + e.blockedURI)`;
-    - adds `context.on("console")`, collecting messages that start with `csp-violation ` into a `Map<BrowserContext, string[]>`.
+    - adds `context.addInitScript` with a `securitypolicyviolation` listener that does `console.error("csp-violation " + e.violatedDirective + " " + e.blockedURI + " on " + location.href)`;
+    - adds `context.on("console")`, collecting messages that start with `csp-violation ` into a `Map<BrowserContext, string[]>`. It keeps only violations whose `location.href` is on the app's origin (`baseURL`). Clerk's hosted sign-in page has its own CSP and isn't ours to test, and a redirect there, after Back or `auth.protect`, must not fail a test.
   - Never set `bypassCSP`.
   - In both `as` fixtures (`flows.spec.ts`, `automation.spec.ts`): close every context, then `expect(opened.flatMap(cspViolations)).toEqual([])`.
   - The signed-in test in `headers.spec.ts` asserts `cspViolations(context)` is `[]` before it closes.
@@ -252,7 +252,7 @@ test("refuses anything but an http(s) URL", () => {
 - Modify: `app/layout.tsx`, `tests/e2e/harness.ts` (add `"signout"` to `ROLES`; global setup then creates it and saves its state)
 
 **Interfaces:**
-- Consumes: `cspViolations`, `signIn`, `openApp`, `clerkApi`, `statePath` and `runUser` from `tests/e2e/harness.ts`.
+- Consumes: `cspViolations`, `signIn`, `openApp`, `clerkApi`, `statePath`, `runUser`, `tokenOf`, `convexAs` and `deniedCode` from `tests/e2e/harness.ts`. Test 1 sets `test.setTimeout(180_000)`, since it waits out the token and may wait for a fresh TOTP window.
 - Produces: `GET(): Response` in `app/signed-out/route.ts`.
 
 - [ ] **Step 1: Write the failing unit test** `tests/unit/signed-out.test.ts`
@@ -285,7 +285,7 @@ test("signed-out page clears cache and storage, never cookies, and returns home"
      - Setup:
        - Fresh context; `signIn(page, "signout")`; go to `/listings` and wait for the `Main` navigation.
        - Seed `localStorage["e2e-marker"]`, a Cache Storage entry (`caches.open("e2e")` then `put`), and `window.__heapMarker = 1`.
-       - Capture `window.Clerk.session.id`.
+       - Capture `window.Clerk.session.id`, and a session token from `tokenOf(page)`.
      - Act: click `.cl-userButtonTrigger`, then `.cl-userButtonPopoverActionButton__signOut`.
      - Assert:
        - A navigation request (`isNavigationRequest()`) to `/signed-out` happened, and its response has `clear-site-data` equal to `"cache", "storage"`.
@@ -293,7 +293,10 @@ test("signed-out page clears cache and storage, never cookies, and returns home"
        - `window.__heapMarker` is `undefined`, which proves a full page load.
        - The localStorage marker is `null`, and `caches.keys()` is `[]`.
        - `window.Clerk.user` is `null`.
-       - `clerkApi().sessions.getSession(id)` has `status` `"ended"`.
+       - `clerkApi().sessions.getSession(id)` has a `status` other than `"active"`.
+         - Probe the exact value once: single-session sign-out may remove the client rather than end the session.
+         - Pin the observed value, with a comment.
+       - After the token's `exp`, Convex refuses it: `deniedCode(convexAs(token).query(api.users.me, {}))` is `"UNAUTHENTICATED"`. That is the 7.4.1 evidence. Wait for `exp` plus 2 s; the token lives 60 s.
        - After `page.goBack()`, `getByRole("navigation", { name: "Main" })` has count 0.
   2. **"a visit to /signed-out while signed in does not sign the user out"**
      - Context with `storageState: statePath("signout")`; `openApp(page, "/tools")`; then `page.goto("/signed-out")`.
@@ -368,11 +371,15 @@ export const MATRIX: Record<string, Row>; // keyed by ASVS id, e.g. "3.4.3"
       - The path (before `#`) must exist, unless it is in `UNTRACKED_OK = ["playwright/.auth/"]`.
       - If the token has `#needle`, the file must contain the needle.
   - **(b) Commands.** Every `npm run <name>` in `README.md` names a script in `package.json`.
-  - **(c) Banned words.** No `DOCS` file matches `/\b(compliant|certified|certification)\b/i`.
-- [ ] **Step 2:** Run `npx vitest run tests/unit/docs.test.ts`. Fix any real broken citation the test finds in the existing docs, and list it in the report. Expected: PASS.
+  - **(c) Banned words.** No `DOCS` file except the generated `docs/security/asvs-matrix.md` matches `/\b(compliant|certified|certification)\b/i`.
+    - The matrix is excluded because its Requirement column quotes ASVS itself: 12.1.4 says "proper certification revocation".
+    - `asvs-matrix.test.ts` applies the same pattern to every `MATRIX` reason instead.
+- [ ] **Step 2:** Run `npx vitest run tests/unit/docs.test.ts`. Expected: PASS.
+  - Fix any real broken citation the test finds in the existing docs, and list it in the report.
+  - `docs/security/authorization.md` is generated, so never hand-edit it: fix `tests/authz/matrix.ts`, then run `UPDATE_DOCS=1 npx vitest run tests/convex/authz-matrix.test.ts`.
 - [ ] **Step 3: Write `tests/unit/asvs-matrix.test.ts`.**
   - Every `MATRIX` key is an ID in the TSV.
-  - Every row's reason is non-empty, one line, and at most 300 characters.
+  - Every row's reason is non-empty, one line, at most 300 characters, and free of the banned words (docs test (c)).
   - `owned` has at least one resolving `path#needle`.
   - `inherited` has at least one resolving `path#needle` or `https://` URL.
   - The reason of every `gap` row matches `/Layer 4|production note|accepted/i`.
@@ -390,7 +397,7 @@ export const MATRIX: Record<string, Row>; // keyed by ASVS id, e.g. "3.4.3"
       - A chapter with no rows says "Not yet classified."
 - [ ] **Step 4: Classify V1–V5** in `MATRIX` (V1 30, V2 13, V3 31, V4 16, V5 13), following the authoring rules.
   - Carries landing here: 4 (3.3.4), 7 (D3, in the V1/V2 input rules), 20 and 21 (2.4.1).
-  - V3 uses Tasks 1–2: 3.4.1, 3.4.3, 3.4.6, 3.4.8, 3.5.8 and 14.3.1's sibling notes.
+  - V3 cites Tasks 1–2's code and tests for 3.4.1, 3.4.3, 3.4.4, 3.4.5, 3.4.6, 3.4.8 and 3.5.8.
 - [ ] **Step 5:** Run `UPDATE_DOCS=1 npx vitest run tests/unit/asvs-matrix.test.ts`, then `npx vitest run tests/unit/asvs-matrix.test.ts tests/unit/docs.test.ts`. Expected: PASS. Run the spot check.
 - [ ] **Step 6:** Commit: `docs: ASVS matrix scaffold and checker; V1–V5 classified; docs citation checker`.
 
@@ -512,7 +519,7 @@ export const MATRIX: Record<string, Row>; // keyed by ASVS id, e.g. "3.4.3"
   - The README has a `## Environment variables` section.
   - Every name in the set below appears in that section:
     - `NAME=` lines in `.env.example` and `.env.local.example`;
-    - `${NAME}` in `docker-compose.yml`;
+    - every name in `docker-compose.yml`'s `${NAME}`, `${NAME:-default}` and `${NAME:?message}` forms (capture `[A-Z0-9_]+` after `${`);
     - `process.env.NAME` in `app/`, `components/`, `lib/`, `convex/`, `proxy.ts` and `next.config.ts`, minus `NODE_ENV`.
 - [ ] **Step 2:** Run it. Expected: FAIL (no section yet).
 - [ ] **Step 3: Rework the README**, keeping the existing setup sections 1–8 and their order.
