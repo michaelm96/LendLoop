@@ -1,0 +1,215 @@
+# Sessions
+
+How a LendLoop session starts, how long it lasts, how it ends, and where it falls short of OWASP ASVS 5.0 V6 (Authentication) and V7 (Session Management). Clerk runs sign-in and holds the session. Convex holds no session and checks the token on every call. Each requirement's classification is in `docs/security/asvs-matrix.md`.
+
+Evidence is cited as `path#needle`. Spike probes P5–P17 are in `docs/spike/layer0-results.md`. End-to-end evidence comes from Playwright in Chromium only.
+
+## Session model
+
+- **Clerk holds the session.** Signing in on Clerk's hosted pages creates a Clerk session. The browser carries it in the `__session` cookie: a JWT that lives 60 s (`exp − iat`, measured in P17), which Clerk's script refreshes about every 50 s ([Clerk: how Clerk works](https://clerk.com/docs/guides/how-clerk-works/overview)). On the dev instance over http the cookie is script-readable, `SameSite=Lax` and not `Secure` (P7).
+- **Clerk's longer-lived credential.** In production this is the httpOnly `__client` cookie on Clerk's own domain, per the same Clerk page. The dev instance keeps a dev-browser JWT (`__clerk_db_jwt`) on localhost instead (P7). LendLoop's code reads neither.
+- **Convex checks every call.** The Convex client sends the current session JWT with each call (`app/ConvexClientProvider.tsx#ConvexProviderWithClerk`). Convex verifies it against the issuer and audience in `convex/auth.config.ts#applicationID: "convex"`:
+  - the signature, with RS256 or EdDSA keys taken from the issuer's OIDC discovery document;
+  - `iss` and `aud`, which must match;
+  - `exp`.
+
+  Sources: [Convex's backend source](https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs), P5 and P17. Convex does not check `nbf` (matrix 9.2.1).
+- **The Next.js server** checks the same cookie through Clerk's middleware to gate signed-in pages (`proxy.ts#await auth.protect()`). Server actions pass the user's own JWT on to Convex (`app/(signed-in)/admin/actions.ts#{ token }`).
+- **Who manages sessions.** Clerk is the only system that holds LendLoop sessions.
+  - Google sign-in, through Clerk's shared development OAuth client, only proves identity to Clerk. Clerk then starts its own session with its own lifetime.
+  - Signing out of LendLoop does not sign the user out of Google, and Google's session does not end Clerk's. This is not tested.
+  - Convex, the Next.js server and n8n keep no session. A Clerk session's end reaches Convex within one token lifetime, at most 60 s, because Clerk stops minting tokens (next sections).
+- **Concurrent sessions.** No limit is set or decided.
+  - Each browser that signs in gets its own Clerk session. E2E holds two sessions for one account at once: `tests/e2e/signout.spec.ts#a visit to /signed-out while signed in does not sign the user out` uses the stored session after the first test signed the same account in and out in another context.
+  - Clerk documents no per-account cap ([Clerk: session options](https://clerk.com/docs/guides/secure/session-options)).
+  - Whether this instance allows several accounts in one browser (multi-session) was not read.
+  - Matrix 7.1.2 stays a gap until the owner sets a limit, or records "no limit" as a decision with what happens instead.
+
+## Lifetime and inactivity
+
+The project controller read these values from the development instance's Clerk Dashboard (Sessions page) on 2026-12-03, with the owner's OK. Nothing was changed.
+
+| Setting | Value read | Note |
+|---|---|---|
+| Maximum session lifetime | 7 days | The toggle shows on but is locked: changing it is a Pro feature, and the instance is on the Hobby plan. 7 days is Clerk's default for new instances ([session options](https://clerk.com/docs/guides/secure/session-options)). |
+| Inactivity timeout | off | A Pro feature. |
+| Reverification window | 10 minutes | How long after a sign-in or reverification Clerk's own components allow sensitive account changes. |
+| Native sessions | "Same as web" | |
+
+Clerk's docs say custom values are free in development mode. The dashboard showed the lifetime locked anyway, and this doc records what was observed.
+
+**Against NIST.** Password plus TOTP is at most AAL2, because TOTP is not phishing-resistant. [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html) sets these reauthentication limits:
+
+| | Overall timeout | Inactivity timeout |
+|---|---|---|
+| AAL2 | SHALL be set; SHOULD be at most 24 hours | SHOULD be at most 1 hour |
+| AAL3 | SHALL be at most 12 hours | SHOULD be at most 15 minutes |
+
+LendLoop deviates on both: 7 days, and no inactivity timeout.
+
+**Why, and what limits the damage.**
+- The values are the Hobby plan's, not a choice made from a risk analysis. They are not argued to fit a Level 3 bar, so matrix 7.1.1, 7.3.1 and 7.3.2 are gaps.
+- What limits an abandoned or stolen session:
+  - MFA at every user sign-in (below);
+  - a 60 s session token;
+  - sign-out and suspension end the session (next section);
+  - Clerk's reverification before sensitive account changes once 10 minutes have passed.
+- **Production.** Clerk Pro, then a lifetime of at most 24 hours (12 for AAL3) and an inactivity timeout of at most 1 hour (15 minutes for AAL3). This is tracked in the production note.
+
+## Ending a session
+
+### Sign-out
+
+- **Both buttons end on `/signed-out`.**
+  - The user menu, through `app/layout.tsx#afterSignOutUrl="/signed-out"`.
+  - The suspended panel's button, through its own prop, because `@clerk/react` defaults it to "/" (`components/EnsureUser.tsx#redirectUrl="/signed-out"`).
+- **What `/signed-out` sends** (`app/signed-out/route.ts#Clear-Site-Data`):
+  - a 200 HTML page with `Clear-Site-Data: "cache", "storage"` and `Cache-Control: no-store`;
+  - not `"cookies"`, by owner decision D5: cookies aren't port-scoped, so on localhost it would also sign the reviewer out of n8n and the Convex dashboard (`app/signed-out/route.ts#cookies aren't port-scoped`).
+  - Because the response is not an RSC payload, Next's router falls back to a full page load. That drops the JS heap and, with it, the Convex client's cached query results.
+- **Evidence.** `tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back`:
+  - Before sign-out, Clerk's Backend API `sessions.getToken(sessionId)` mints a token (the positive control).
+  - After sign-out it answers 404 `resource_not_found`, and Clerk reports the session `removed`.
+  - The test's localStorage entry, its Cache Storage entry and its heap marker are gone.
+  - Going Back makes a fresh server round trip that ends on Clerk's sign-in. That says nothing about bfcache or the `"cache"` directive: Playwright runs Chromium without bfcache, and with no HTTP cache while routes are registered.
+- **The suspended panel** is tested the same way (`tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data`).
+- **Other tabs.** One manual probe ran (Chromium, one run, not a committed test). About 200 ms after tab A signed out, tab B fully reloaded and landed on Clerk's hosted sign-in, and B's heap was gone. B's storage being cleared is inferred: Clear-Site-Data covers the whole origin.
+- **Not tested:** the sign-out link on Clerk's MFA setup screen (`app/session-tasks/setup-mfa/page.tsx#TaskSetupMFA`). That session is pending, and Convex refuses pending tokens (see MFA enforcement).
+- **Residual (matrix 7.4.1).**
+  - A session JWT captured before sign-out stays valid at Convex until its `exp`, up to 60 s (P17).
+  - Convex keeps no list of ended sessions.
+  - A deny check in Convex would need Clerk's session events, and Clerk cloud can't call a local Convex (spec §3). So this is tracked in the production note.
+- Whether sign-out clears what the browser holds is ASVS 14.3.1. It is classified with V14, not here.
+
+### Suspension
+
+Suspension is how an account is disabled.
+
+- **The admin page** (`/admin`) runs a server action:
+  1. It asks Convex first. Convex sets `suspendedAt`.
+  2. The flag is authoritative. The user's very next call to any function is refused (`convex/lib/authz.ts#assertNotSuspended`, `tests/convex/admin.test.ts#suspended user is refused on their very next call`).
+  3. Only after Convex returns ok, the action bans the user in Clerk (`app/(signed-in)/admin/actions.ts#users.banUser`). The ban stops token refresh and blocks sign-in (P17).
+  4. If the Clerk call fails, the Convex change stands and the admin page offers a retry.
+- **Why both layers.** A token minted before the ban stays valid at Convex for up to 60 s (P17). The Convex flag closes that window, because every call re-reads the user's row. For a suspended user, the flag is the per-user cutoff that ASVS 7.4.1 asks for.
+- **Evidence end to end** (`tests/e2e/flows.spec.ts#suspension locks the user out`):
+  - A token taken before the ban is refused with `ACCOUNT_SUSPENDED` while it is still within its `exp`.
+  - Clerk reports the user banned, and a fresh sign-in fails with `user_banned`.
+  - After unsuspending, sign-in works again.
+- **The operator path** (`internal/admin:suspendUser`) sets the flag only. The Clerk ban is a manual dashboard step (`README.md#ban the user in the Clerk dashboard`).
+- **Known: a direct call skips the ban.** An admin can call `admin.suspendUser` directly and skip the Clerk ban. The flag still locks the user out of LendLoop, but their Clerk session lives on. Step-up closes this in Layer 4 (`tasks/todo.md#and skip the Clerk ban; step-up closes this`).
+
+### Admin termination (ASVS 7.4.5)
+
+- An admin ends a user's sessions by suspending them. The ban revokes the sessions in Clerk, and the flag stops their tokens at Convex.
+- It works one user at a time. There is no "end every session" control.
+- The owner decided that suspension covers 7.4.5 (`tasks/todo.md#Covered in Layer 1 by account suspension through the Clerk ban`).
+
+### Deletion
+
+- Erasure starts by deleting the user in the Clerk dashboard (`README.md#Delete the user in the Clerk dashboard first`). `anonymizeUser` then closes the Convex row.
+- That deletion ends the user's Clerk sessions is Clerk's behaviour. It was not probed.
+
+### Users ending their own sessions
+
+- Clerk's account page (user menu, then "Manage account") lists the user's active sessions and signs out any other one. Each sign-out goes through reverification ([Clerk's UI source](https://github.com/clerk/javascript/blob/a1d96f181f0d58d70e0bb2720f30f5bbf2e95a7b/packages/ui/src/components/UserProfile/ActiveDevicesSection.tsx), [Clerk: reverification](https://clerk.com/docs/guides/secure/reverification)).
+- Changing the password offers "sign out of all other devices", checked by default ([Clerk's UI source](https://github.com/clerk/javascript/blob/63864a8a9262f24b15bd4626b1a49f1dbab83989/packages/ui/src/components/UserProfile/PasswordForm.tsx)).
+
+## MFA enforcement
+
+- **Required in Clerk.**
+  - README §4 turns on authenticator apps and backup codes, and "Require multi-factor authentication" (`README.md#Require multi-factor authentication`).
+  - SMS is off. Email code and email link are off as sign-in factors.
+  - As read on 2026-12-01, the instance offered:
+    - first factors: password, the reset-password email code, Google and sign-in tickets;
+    - second factors: TOTP and backup codes (`docs/spike/layer0-results.md#second_factors: [backup_code, totp]`).
+- **Enforced at the Convex API, by session status.**
+  - Clerk gives a session that has not finished MFA setup the status `pending`, and still issues it a token with `sts: "pending"`.
+  - Convex lets through only `sts: "active"` (`convex/lib/authz.ts#isActiveSession`, fix `efff5d7`). So a pending token reaches no function (`tests/convex/wrappers.test.ts#session status: only an active (MFA-complete) session reaches the API`, `tests/e2e/flows.spec.ts#Convex rejects a pending (MFA not enrolled) session token`).
+  - This checks Clerk's session status. It does not check that a second factor was used in this session; see the `fva` gap below.
+- **Session tasks.** A new account's first session is pending, with the `setup-mfa` task.
+  - The provider's `taskUrls` sends it to Clerk's setup screen (`app/layout.tsx#taskUrls`).
+  - The proxy treats a pending session as signed out.
+  - The app opens only after TOTP is enrolled (`tests/e2e/flows.spec.ts#MFA session task: a new user without TOTP lands on MFA setup and reaches no app until enrolled`).
+- **Google sign-in.** Kept by owner decision.
+  - Checked by hand on 2026-12-02 on the hosted sign-in page: a first Google sign-in stops at "Two-step verification setup", and cancelling it does not let the user in.
+  - Sources: spec §6.10 and `README.md#check by hand that MFA is enforced for Google users`.
+  - Google blocks automated sign-ins, so this path is not in the automated tests.
+
+### Every way in
+
+This covers ASVS 6.1.3 and 6.3.4.
+
+| Pathway | Factors used | Where MFA is enforced |
+|---|---|---|
+| Password, then TOTP or a backup code | two | Clerk ("Require MFA") and Convex (`sts`) |
+| Google, then TOTP or a backup code | two | Clerk; checked by hand only |
+| Password reset by email code, then TOTP (P8 (c)) | email code and TOTP; the email code is matrix 6.3.6 | Clerk |
+| New device, account with no TOTP yet: password, then a Device Trust email code (P8 (b)) | password and email code | The session stays pending until TOTP is enrolled, and Convex refuses it |
+| Sign-in token (ticket) made with the Backend API, then TOTP (P9; the E2E setup) | TOTP; making the ticket needs `CLERK_SECRET_KEY` | Clerk asks for TOTP |
+| Session made directly by the Backend API (`tests/integration/helpers.ts#clerk.sessions.createSession({ userId: u.id })`) | none; needs `CLERK_SECRET_KEY` | None. The session is active, and Convex can't tell. |
+
+Operator access is separate from user sign-in:
+- the Convex deployment admin key, for the CLI and the dashboard;
+- n8n's owner account.
+
+Neither creates a LendLoop session.
+
+Strength is not enforced the same on every row: the last one reaches Convex with no factor at all. That is the `fva` gap.
+
+## Step-up
+
+- **Admin actions have no step-up yet.**
+  - Suspend and unsuspend, remove a listing and set Trusted Lender need the admin role, read from the `users` table on every call, and an active session.
+  - Spec §6.4's Clerk reverification plus a signed, single-use assertion is Layer 4 (`tasks/todo.md#Admin step-up (Clerk reverification plus a signed single-use assertion)`).
+  - Matrix 7.5.3 is a gap.
+- **Proven so far:** for a password-only user, Clerk's server-side check `has({ reverification: "strict" })` works, and Clerk's modal restores it (P6).
+- **Unproven: TOTP step-up.**
+  - With MFA required, Clerk asks a TOTP user for the authenticator code. P8 (d) shows only the challenge.
+  - Completing it and then passing the check has not been run.
+  - Layer 4 must prove it before step-up relies on it.
+- **Clerk's own account pages** ask for reverification before these changes, at the "strongest available" level, once 10 minutes have passed since the last sign-in or reverification ([Clerk: reverification](https://clerk.com/docs/guides/secure/reverification)):
+  - a password change;
+  - adding or removing an email;
+  - MFA changes;
+  - revoking a session;
+  - deleting the account.
+
+  Whether that level means every factor was not checked. Reverification also accepts the reset-password email code (P8 (d)). See matrix 7.5.1.
+
+## The fva gap (R22)
+
+**What ASVS asks (6.8.4, 6.3.3, 10.3.4).** An app that expects a given strength checks it from what the identity provider says. Otherwise it documents a fallback that assumes the weakest method was used.
+
+**What Clerk provides.** Clerk records how long ago each factor was verified in its `fva` claim, as minutes since the first factor and since the second, with −1 for never (P5's claim list; P6). Convex drops `fva` from `getUserIdentity()` ([Convex docs](https://docs.convex.dev/auth/functions-auth)), so a Convex function cannot check that a second factor was used.
+
+**What Convex checks instead:** `sts === "active"`.
+- A session made through the Backend API is active with no second factor. In Layer 2 its `fva` was observed as `[99999, -1]`.
+- Convex lets such a session through. That is how the integration suite signs in (`tests/integration/helpers.ts#its token carries sts "active"`).
+- So the fallback is the opposite of what ASVS asks: Convex treats every active session as if MFA was completed.
+
+**Compensating controls:**
+1. Clerk requires MFA on every sign-in pathway a user can reach (the table above; README §4).
+2. Convex refuses pending sessions, so an account without TOTP reaches nothing (the tests above).
+3. The Backend API path needs `CLERK_SECRET_KEY`, which stays on the server and with the operator. Its holder can already turn MFA off, so a second-factor check would not stop them. What the check would add is independence from the dashboard's "Require MFA" toggle and from a Clerk MFA bug.
+4. Session tokens live 60 s.
+
+**Tracked.** Layer 4's `fva` probe: log the identity's claim names on the live backend, and require a second-factor claim only if one is visible (`tasks/todo.md#probe: log the identity's claim names on the live backend`). Convex's docs say `fva` is not available, so expect this gap to stay while Convex verifies the token itself.
+
+## Known gaps
+
+- **`__session` is script-readable** by Clerk's design (P7; matrix 3.3.4). The same token goes to Convex as a bearer value. Its 60 s lifetime is the compensating control.
+- **Inactivity timeout: off.** It needs Clerk Pro (matrix 7.3.1).
+- **Maximum lifetime: 7 days**, locked on the Hobby plan (7.3.2). This and the inactivity timeout are in the production note.
+- **A captured token outlives sign-out** by up to 60 s (7.4.1; production note).
+- **Convex doesn't check `nbf`** (9.2.1).
+- **The `fva` gap** (above; Layer 4).
+- **No phishing-resistant factor.** TOTP and backup codes only, so 6.3.3's Level 3 clause is not met (production note).
+- **Email still reaches authentication in five places** (P8; matrix 6.3.6). Each is inferred from Clerk accepting the `prepare` call on a test address:
+  - sign-up verification;
+  - Device Trust before TOTP is enrolled;
+  - password reset;
+  - adding or changing an email;
+  - reverification by reset code.
+- **No step-up for admin actions yet** (7.5.3; Layer 4). TOTP step-up is unproven (P6 covered only a password user).
+- **No current password on change.** Clerk's password form asks for the current password only when reverification is off. This instance shows a 10-minute reverification window, so a password change within 10 minutes of sign-in asks for nothing more (6.2.3; [Clerk's UI source](https://github.com/clerk/javascript/blob/63864a8a9262f24b15bd4626b1a49f1dbab83989/packages/ui/src/components/UserProfile/PasswordForm.tsx)).
+- **No concurrent-session limit** is defined (7.1.2).

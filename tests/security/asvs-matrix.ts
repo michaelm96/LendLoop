@@ -9,6 +9,44 @@
 export type Status = "owned" | "inherited" | "gap" | "N/A";
 export type Row = { status: Status; reason: string; evidence: string[] }; // evidence: "path#needle" | "path" | "https://…"
 
+// Vendor sources for V6–V10, each fetched on 2026-12-03 to confirm the claim it backs. Source files are pinned to a
+// commit; the self-hosted Convex image and the Clerk UI build the app loads were not matched to those commits.
+const CONVEX_AUTH_SRC =
+  "https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs";
+const OIDC_VERIFIER_SRC =
+  "https://github.com/ramosbugs/openidconnect-rs/blob/b83c7e2d0ed177f6126ae6c60dbda23e1b5bf51b/src/verification/mod.rs";
+const CONVEX_IDENTITY = "https://docs.convex.dev/auth/functions-auth";
+const CLERK_PASSWORD_INPUT_SRC =
+  "https://github.com/clerk/javascript/blob/f50f48cf3c67807c8def30d4a6d29d6c7bf904d2/packages/ui/src/elements/PasswordInput.tsx";
+const CLERK_ACTIVE_DEVICES_SRC =
+  "https://github.com/clerk/javascript/blob/a1d96f181f0d58d70e0bb2720f30f5bbf2e95a7b/packages/ui/src/components/UserProfile/ActiveDevicesSection.tsx";
+const CLERK_PASSWORD_FORM_SRC =
+  "https://github.com/clerk/javascript/blob/63864a8a9262f24b15bd4626b1a49f1dbab83989/packages/ui/src/components/UserProfile/PasswordForm.tsx";
+const CLERK_HOW = "https://clerk.com/docs/guides/how-clerk-works/overview";
+const CLERK_FIXATION = "https://clerk.com/docs/guides/secure/best-practices/fixation-protection";
+const CLERK_SESSION_OPTIONS = "https://clerk.com/docs/guides/secure/session-options";
+const CLERK_REVERIFICATION = "https://clerk.com/docs/guides/secure/reverification";
+const CLERK_PASSWORDS = "https://clerk.com/docs/guides/secure/password-protection-and-rules";
+const CLERK_LOCKOUT = "https://clerk.com/docs/guides/secure/user-lockout";
+const CLERK_LINKING = "https://clerk.com/docs/guides/configure/auth-strategies/social-connections/account-linking";
+const CLERK_SOCIAL = "https://clerk.com/docs/nextjs/guides/configure/auth-strategies/social-connections/overview";
+const CLERK_MFA_RECOVERY = "https://clerk.com/docs/guides/secure/mfa-recovery";
+const CLERK_USER = "https://clerk.com/docs/js-frontend/reference/objects/user";
+const CLERK_USER_BUTTON = "https://clerk.com/docs/nextjs/reference/components/user/user-button";
+const CLERK_UPDATE_USER = "https://clerk.com/docs/reference/backend/user/update-user";
+const CLERK_NEW_DEVICE = "https://clerk.com/docs/guides/secure/best-practices/unauthorized-sign-in";
+const CLERK_CODES = "https://clerk.com/docs/guides/configure/auth-strategies/sign-up-sign-in-options";
+const CLERK_FAPI_ERRORS = "https://clerk.com/docs/guides/development/errors/frontend-api";
+const NIST_800_63B = "https://pages.nist.gov/800-63-4/sp800-63b.html";
+
+// Needles used by several V6–V10 rows.
+const FIRST_FACTORS = "docs/spike/layer0-results.md#first_factors: [oauth_google, password, reset_password_email_code, ticket]";
+const SECOND_FACTORS = "docs/spike/layer0-results.md#second_factors: [backup_code, totp]";
+const PASSWORD_POLICY = "docs/spike/layer0-results.md#password minimum 15 characters, with HIBP";
+const AUD_CONVEX = "convex/auth.config.ts#applicationID: \"convex\"";
+const NOT_AS = "docs/superpowers/specs/2026-12-01-lendloop-design.md#V10.4 and 10.6 (we're not an authorization server or OpenID provider)";
+const ADAPTIVE_GAP = "docs/superpowers/specs/2026-12-01-lendloop-design.md#Adaptive or contextual controls (8.1.3, 8.1.4, 8.2.4)";
+
 export const MATRIX: Record<string, Row> = {
   // V1 Encoding and Sanitization
   "1.1.1": {
@@ -634,4 +672,683 @@ export const MATRIX: Record<string, Row> = {
   "5.4.1": { status: "N/A", reason: "No file is served for download, so no filename is taken from a user or set in Content-Disposition.", evidence: [] },
   "5.4.2": { status: "N/A", reason: "No file names are served: emails carry no attachments and responses no Content-Disposition.", evidence: [] },
   "5.4.3": { status: "N/A", reason: "No file from an untrusted source is stored or served.", evidence: [] },
+
+  // V6 Authentication. Clerk runs sign-in on its hosted pages, so most rows rest on Clerk: inherited needs a spike
+  // probe, a Clerk docs page or Clerk's UI source; anything else is gap, "inherited, unverified". Gap trackers: Layer 4
+  // for work in this repo (reading and recording Clerk settings, probes, documents); the production note for Clerk
+  // behaviour or plan limits that can't be changed here. docs/security/sessions.md holds the narrative.
+  "6.1.1": {
+    status: "gap",
+    reason:
+      "README turns on Clerk's bot protection and MFA is required, but no LendLoop doc states the lockout threshold (Clerk's default for new instances is 10 failures, then 1 hour; not read here) or how malicious lockout is avoided; tracked in Layer 4.",
+    evidence: ["README.md#Bot protection", CLERK_LOCKOUT],
+  },
+  "6.1.2": {
+    status: "gap",
+    reason:
+      "No list of context-specific words (LendLoop, its role and feature names) is documented, and Clerk's password docs offer no custom word list to enforce one with (6.2.11); writing the list is tracked in Layer 4.",
+    evidence: [CLERK_PASSWORDS],
+  },
+  "6.1.3": {
+    status: "owned",
+    reason:
+      "sessions.md lists every way in (password, Google, reset, Device Trust, sign-in tickets, Backend API sessions) with the factors each uses and where MFA is enforced, including the Backend API path that uses none.",
+    evidence: ["docs/security/sessions.md#Every way in", "tests/integration/helpers.ts#clerk.sessions.createSession({ userId: u.id })"],
+  },
+  "6.2.1": {
+    status: "inherited",
+    reason: "Clerk enforces a minimum length of 15 characters, set in README §4 and recorded on the instance by the spike (2026-12-01).",
+    evidence: [PASSWORD_POLICY, "README.md#Reject compromised passwords"],
+  },
+  "6.2.2": {
+    status: "inherited",
+    reason:
+      "Users change their password on Clerk's account page, reached from the user menu LendLoop shows on every signed-in page; Clerk's form runs the update through reverification (Clerk's UI source).",
+    evidence: [CLERK_PASSWORD_FORM_SRC, CLERK_USER_BUTTON, "app/(signed-in)/layout.tsx#<UserButton />"],
+  },
+  "6.2.3": {
+    status: "gap",
+    reason:
+      "Clerk's password form asks for the current password only while reverification is off (Clerk's UI source); this instance shows a 10-minute reverification window, so a change soon after sign-in needs neither (live form not observed); production note.",
+    evidence: [CLERK_PASSWORD_FORM_SRC, CLERK_REVERIFICATION, "docs/security/sessions.md#No current password on change"],
+  },
+  "6.2.4": {
+    status: "inherited",
+    reason:
+      "Clerk rejects a new or changed password found in HaveIBeenPwned's breach corpus (common passwords among them, inferred); the check is on (README §4, recorded in the spike) and the minimum length is 15.",
+    evidence: [PASSWORD_POLICY, CLERK_PASSWORDS],
+  },
+  "6.2.5": {
+    status: "gap",
+    reason:
+      "README §4 sets only length and the breach check, and the spike recorded no character-type rule, but Clerk's composition settings on this instance were never read (inherited, unverified); reading and recording them is tracked in Layer 4.",
+    evidence: [PASSWORD_POLICY],
+  },
+  "6.2.6": {
+    status: "inherited",
+    reason: "Clerk's password field is type=password, masked by default, with a button that shows the whole password (Clerk's UI source).",
+    evidence: [CLERK_PASSWORD_INPUT_SRC],
+  },
+  "6.2.7": {
+    status: "inherited",
+    reason:
+      "Clerk's password field is a plain type=password input with no paste or copy handler, so paste and password managers work (Clerk's UI source; not observed in a browser).",
+    evidence: [CLERK_PASSWORD_INPUT_SRC],
+  },
+  "6.2.8": {
+    status: "gap",
+    reason:
+      "Clerk refuses a password over its length limit with an error instead of cutting it (Frontend API errors), but whether it changes case or collapses spaces before checking is undocumented (inherited, unverified); production note.",
+    evidence: [CLERK_FAPI_ERRORS, CLERK_PASSWORDS],
+  },
+  "6.2.9": {
+    status: "gap",
+    reason:
+      "Clerk caps passwords by characters and by bytes, and documents neither value, so 64 characters were never shown to be allowed (inherited, unverified); tracked in the production note.",
+    evidence: [CLERK_FAPI_ERRORS],
+  },
+  "6.2.10": {
+    status: "inherited",
+    reason:
+      "No rotation is forced: README §4's Clerk settings set length and the breach check only, and Clerk asks for a new password when a correct one turns up in breach data at sign-in (Clerk docs).",
+    evidence: ["README.md#Reject compromised passwords", CLERK_PASSWORDS],
+  },
+  "6.2.11": {
+    status: "gap",
+    reason:
+      "No context-specific word list exists (6.1.2), and Clerk's password docs offer no way to enforce one beyond the breach check (inherited, unverified); tracked in the production note.",
+    evidence: [CLERK_PASSWORDS],
+  },
+  "6.2.12": {
+    status: "inherited",
+    reason:
+      "Clerk checks every new or changed password against HaveIBeenPwned and rejects a breached one, and makes a user whose correct password turns up there reset it; the check is on (README §4, recorded in the spike).",
+    evidence: [PASSWORD_POLICY, CLERK_PASSWORDS],
+  },
+  "6.3.1": {
+    status: "gap",
+    reason:
+      "Clerk's protection runs (bot protection on per README §4; Clerk locks an account after repeated failed passwords and codes), but its settings on this instance were not read and LendLoop documents none (6.1.1); tracked in Layer 4.",
+    evidence: ["README.md#Bot protection", CLERK_LOCKOUT],
+  },
+  "6.3.2": {
+    status: "owned",
+    reason:
+      "No account exists by default: users come only from Clerk (sign-up, or the Backend API for test users), users.ensure never sets a role, the first admin is promoted by the operator's setRole, and the operator creates n8n's owner account with a generated password.",
+    evidence: [
+      "README.md#Promote yourself",
+      "README.md#create the n8n owner account yourself",
+      "docs/security/authorization.md#Never sets role, trustedLender or suspension fields",
+    ],
+  },
+  "6.3.3": {
+    status: "gap",
+    reason:
+      "Every user sign-in needs TOTP or a backup code before the app opens (README §4, P9), but neither is the phishing-resistant hardware factor L3 needs (production note), and Convex sees only session status, not the factors used (fva gap, R22; Layer 4).",
+    evidence: [
+      "README.md#Require multi-factor authentication",
+      "docs/spike/layer0-results.md#P9",
+      "convex/lib/authz.ts#isActiveSession",
+      "docs/security/sessions.md#The fva gap",
+    ],
+  },
+  "6.3.4": {
+    status: "gap",
+    reason:
+      "sessions.md documents every pathway, but strength differs: a session made with Clerk's Backend API is active with no factor used, and Convex, which sees only session status, lets it through (R22); tracked in Layer 4.",
+    evidence: ["docs/security/sessions.md#Every way in", "tests/integration/helpers.ts#its token carries sts \"active\""],
+  },
+  "6.3.5": {
+    status: "gap",
+    reason:
+      "Clerk emails the account owner after a sign-in from an unrecognized device (Clerk docs; unobserved, as test addresses get no mail, P8), but nothing reports failed or one-factor attempts; tracked in the production note.",
+    evidence: [CLERK_NEW_DEVICE, "docs/spike/layer0-results.md#Clerk notification emails"],
+  },
+  "6.3.6": {
+    status: "gap",
+    reason:
+      "Email still reaches authentication in five places (sign-up code, Device Trust code before TOTP, reset code, email change, reverification by reset code), each inferred from Clerk taking the prepare call on a test address (P8); production note.",
+    evidence: ["docs/spike/layer0-results.md#five email paths remain", "docs/security/sessions.md#Email still reaches authentication in five places"],
+  },
+  "6.3.7": {
+    status: "gap",
+    reason:
+      "No notice after a password, email or MFA change is documented by Clerk (its new-device email covers sign-ins) or sent by LendLoop, and Clerk's emails can't be observed with test addresses (P8); tracked in the production note.",
+    evidence: [CLERK_NEW_DEVICE, "docs/spike/layer0-results.md#Clerk notification emails"],
+  },
+  "6.3.8": {
+    status: "gap",
+    reason:
+      "Clerk's sign-in names a missing account (form_identifier_not_found) unless its enumeration protection is on, and that setting and the sign-up and reset answers were not read or probed here (inherited, unverified); tracked in Layer 4.",
+    evidence: [CLERK_FAPI_ERRORS, "docs/spike/layer0-results.md#P8"],
+  },
+  "6.4.1": {
+    status: "gap",
+    reason:
+      "LendLoop issues no initial passwords; Clerk's sign-up email code stays valid 10 minutes (Clerk docs), but how it is generated and whether it is single-use is undocumented (inherited, unverified); tracked in the production note.",
+    evidence: [CLERK_CODES, "docs/spike/layer0-results.md#P8"],
+  },
+  "6.4.2": {
+    status: "inherited",
+    reason:
+      "No hints or secret questions exist: the instance's factors are password, the reset email code, Google and sign-in tickets, then TOTP or backup codes (FAPI environment, 2026-12-01), and LendLoop stores no recovery data.",
+    evidence: [FIRST_FACTORS, SECOND_FACTORS],
+  },
+  "6.4.3": {
+    status: "inherited",
+    reason:
+      "Clerk's reset (email code, then a new password) still asks a TOTP user for the authenticator code before sign-in completes (P8 (c)), so it doesn't bypass MFA; the email code itself is the 6.3.6 gap.",
+    evidence: ["docs/spike/layer0-results.md#P8"],
+  },
+  "6.4.4": {
+    status: "gap",
+    reason:
+      "A user who lost the authenticator signs in with a backup code, or the operator resets their MFA in Clerk (Clerk docs), but no identity-proofing step at enrolment strength is defined for that reset; tracked in the production note.",
+    evidence: [CLERK_MFA_RECOVERY],
+  },
+  "6.4.5": {
+    status: "N/A",
+    reason: "No authenticator expires: passwords stay valid until found breached (6.2.10), and LendLoop configures no expiry for TOTP or backup codes, so nothing needs renewing.",
+    evidence: [],
+  },
+  "6.4.6": {
+    status: "gap",
+    reason:
+      "LendLoop's admins can't start a password reset at all, and the operator's Backend API sets a chosen password (updateUser takes one) rather than starting a reset; tracked in the production note.",
+    evidence: [CLERK_UPDATE_USER],
+  },
+  "6.5.1": {
+    status: "gap",
+    reason:
+      "Backup codes are single-use (Clerk docs), but whether Clerk refuses a TOTP code reused in its window was not tested (P9), and email codes' single use is undocumented (inherited, unverified); a TOTP-reuse probe is tracked in Layer 4.",
+    evidence: [CLERK_MFA_RECOVERY, "docs/spike/layer0-results.md#whether Clerk rejects a TOTP code reused within the same window"],
+  },
+  "6.5.2": {
+    status: "gap",
+    reason: "Backup codes are lookup secrets that Clerk stores, and how (hash, salt) is undocumented (inherited, unverified); LendLoop stores none; tracked in the production note.",
+    evidence: [],
+  },
+  "6.5.3": {
+    status: "gap",
+    reason:
+      "Clerk generates backup codes, email codes and TOTP seeds and does not document its generator (inherited, unverified); LendLoop's own TOTP seeds, for test users only, come from Node's randomBytes; production note.",
+    evidence: ["tests/e2e/harness.ts#base32(randomBytes(20))"],
+  },
+  "6.5.4": {
+    status: "gap",
+    reason:
+      "Clerk's email codes are 6 digits, about 20 bits (inferred from its 6-digit test code, P8), but backup-code length and entropy are undocumented (inherited, unverified); tracked in the production note.",
+    evidence: ["docs/spike/layer0-results.md#P8"],
+  },
+  "6.5.5": {
+    status: "gap",
+    reason:
+      "Clerk's email codes stay valid 10 minutes (Clerk docs) and TOTP uses 30 s steps (P9's RFC 6238 codes), but how many steps Clerk accepts around now, and so a code's real lifetime, is undocumented (inherited, unverified); production note.",
+    evidence: [CLERK_CODES, "docs/spike/layer0-results.md#P9"],
+  },
+  "6.5.6": {
+    status: "inherited",
+    reason:
+      "Each factor can be revoked: users can remove their authenticator and regenerate backup codes, the operator can remove MFA in Clerk's dashboard or Backend API, and a password is replaced by a reset (Clerk docs).",
+    evidence: [CLERK_USER, CLERK_MFA_RECOVERY],
+  },
+  "6.5.7": {
+    status: "N/A",
+    reason: "No biometric factor exists: the instance offers no passkeys, only password, Google and tickets, then TOTP or backup codes (FAPI environment, 2026-12-01).",
+    evidence: [FIRST_FACTORS, SECOND_FACTORS],
+  },
+  "6.5.8": {
+    status: "inherited",
+    reason: "Clerk checks TOTP codes on its own servers: the sign-in call sends only the code, never a client time (P9's attemptSecondFactor), so the time source is Clerk's.",
+    evidence: ["docs/spike/layer0-results.md#attemptSecondFactor({ strategy: \"totp\", code })"],
+  },
+  "6.6.1": {
+    status: "inherited",
+    reason: "No phone or SMS factor is offered, as L3 requires: SMS is off and the instance's second factors are TOTP and backup codes only (FAPI environment, 2026-12-01; README §4).",
+    evidence: ["docs/spike/layer0-results.md#authenticator app and backup codes on; SMS off", SECOND_FACTORS],
+  },
+  "6.6.2": {
+    status: "gap",
+    reason:
+      "Clerk's email codes (reset, Device Trust, sign-up) are prepared and attempted on one sign-in or sign-up object (P8), but whether a code is refused on another attempt is undocumented and untested (inherited, unverified); production note.",
+    evidence: ["docs/spike/layer0-results.md#P8"],
+  },
+  "6.6.3": {
+    status: "gap",
+    reason:
+      "Clerk counts failed email codes toward its account lockout (Clerk docs), but this instance's lockout values were not read (6.1.1) and the attempts allowed per code are undocumented (inherited, unverified); tracked in Layer 4.",
+    evidence: [CLERK_LOCKOUT],
+  },
+  "6.6.4": {
+    status: "N/A",
+    reason: "No push-notification factor exists: the instance's second factors are TOTP and backup codes (FAPI environment, 2026-12-01).",
+    evidence: [SECOND_FACTORS],
+  },
+  "6.7.1": {
+    status: "N/A",
+    reason: "No cryptographic authenticator (passkey, security key or smart card) is offered, so no certificate verifies an authentication assertion (FAPI environment, 2026-12-01).",
+    evidence: [FIRST_FACTORS, SECOND_FACTORS],
+  },
+  "6.7.2": {
+    status: "N/A",
+    reason: "No cryptographic authenticator exists to send a challenge nonce to: the instance offers no passkeys or security keys (FAPI environment, 2026-12-01).",
+    evidence: [FIRST_FACTORS, SECOND_FACTORS],
+  },
+  "6.8.1": {
+    status: "inherited",
+    reason:
+      "LendLoop sees one identity provider, Clerk, and keys users on its issuer and subject; Clerk joins a Google sign-in to an existing account only when both emails are verified, or after verifying it (Clerk docs).",
+    evidence: ["convex/lib/authz.ts#identity.tokenIdentifier", CLERK_LINKING],
+  },
+  "6.8.2": {
+    status: "gap",
+    reason:
+      "Convex verifies the signature of every Clerk JWT with keys from Clerk's discovery document (Convex source), but how Clerk checks Google's assertions is undocumented and untested (inherited, unverified); tracked in the production note.",
+    evidence: [CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#Could not verify OIDC token claim"],
+  },
+  "6.8.3": { status: "N/A", reason: "No SAML anywhere: Clerk's tokens are JWTs and Google sign-in is OAuth.", evidence: [] },
+  "6.8.4": {
+    status: "gap",
+    reason:
+      "LendLoop expects MFA, but Convex strips Clerk's fva claim, so it checks only that a session is active and treats it as MFA-complete, not as the weakest method; compensating controls are in sessions.md (R22), and a probe is tracked in Layer 4.",
+    evidence: ["convex/lib/authz.ts#isActiveSession", CONVEX_IDENTITY, "docs/security/sessions.md#The fva gap"],
+  },
+
+  // V7 Session Management. Clerk holds the session; Convex holds none and checks the JWT on every call. The session
+  // values (7 days, no inactivity timeout, 10-minute reverification) were read in the Clerk Dashboard on 2026-12-03 and
+  // are recorded in docs/security/sessions.md, not here.
+  "7.1.1": {
+    status: "gap",
+    reason:
+      "sessions.md states both values against NIST SP 800-63B-4 (AAL2: 24 h, 1 h idle), but 7 days and no inactivity timeout are a Clerk plan limit, not a risk-based choice, so they are not shown appropriate; Clerk Pro is tracked in the production note.",
+    evidence: ["docs/security/sessions.md#Lifetime and inactivity", NIST_800_63B],
+  },
+  "7.1.2": {
+    status: "gap",
+    reason:
+      "No limit on concurrent sessions per account is set or decided, and nothing is defined for reaching one: each browser gets its own Clerk session and E2E holds two for one account at once; a documented decision is tracked in Layer 4.",
+    evidence: ["docs/security/sessions.md#Concurrent sessions"],
+  },
+  "7.1.3": {
+    status: "owned",
+    reason:
+      "sessions.md names every system with a part in a session (Clerk, which alone holds it; Google, which only proves identity to Clerk; Convex and the Next server, which check each token) and how lifetimes and sign-out relate.",
+    evidence: ["docs/security/sessions.md#Who manages sessions"],
+  },
+  "7.2.1": {
+    status: "inherited",
+    reason:
+      "Tokens are checked only on servers: Convex verifies every Clerk JWT on each call (signature, iss, aud, exp; Convex source, P5, P17), and the Next server gates pages through Clerk's middleware; no browser check decides access.",
+    evidence: [AUD_CONVEX, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#P5", "proxy.ts#await auth.protect()"],
+  },
+  "7.2.2": {
+    status: "inherited",
+    reason:
+      "The session token is a JWT Clerk mints per session and refreshes about every 50 s, living 60 s (Clerk docs; exp − iat measured in P17); no static key stands for a user.",
+    evidence: [CLERK_HOW, "docs/spike/layer0-results.md#P17"],
+  },
+  "7.2.3": {
+    status: "N/A",
+    reason:
+      "No reference token represents a session: the session is a self-contained JWT (P5's claim list), and Clerk's longer-lived client cookie is a Clerk-signed JWT that only Clerk checks (Clerk docs).",
+    evidence: ["docs/spike/layer0-results.md#P5", CLERK_HOW],
+  },
+  "7.2.4": {
+    status: "inherited",
+    reason:
+      "Clerk resets the session token on each sign-in and sign-out and invalidates the old one, and rotates its client token's anti-fixation value on every sign-in (Clerk docs); LendLoop creates no session of its own.",
+    evidence: [CLERK_FIXATION, CLERK_HOW],
+  },
+  "7.3.1": {
+    status: "gap",
+    reason:
+      "There is no inactivity timeout: it is off and needs Clerk Pro (Clerk Dashboard, read 2026-12-03; sessions.md); Clerk Pro with a timeout of at most 1 hour (NIST AAL2) is tracked in the production note.",
+    evidence: ["docs/security/sessions.md#Inactivity timeout", CLERK_SESSION_OPTIONS],
+  },
+  "7.3.2": {
+    status: "gap",
+    reason:
+      "A 7-day absolute lifetime is in force (Clerk Dashboard, read 2026-12-03), but it is Clerk's locked Hobby default, not a value set by risk analysis, and above NIST AAL2's 24 h; Clerk Pro and a shorter value are tracked in the production note.",
+    evidence: ["docs/security/sessions.md#Maximum session lifetime", CLERK_SESSION_OPTIONS],
+  },
+  "7.4.1": {
+    status: "gap",
+    reason:
+      "Sign-out removes the Clerk session, which then mints no token (tested), but a token captured before sign-out stays valid at Convex up to 60 s (P17) with no list of ended sessions; a deny check fed by Clerk's events is tracked in the production note.",
+    evidence: ["tests/e2e/signout.spec.ts#Revoked (7.4.1): Clerk mints no new token for the session", "docs/spike/layer0-results.md#P17"],
+  },
+  "7.4.2": {
+    status: "owned",
+    reason:
+      "Suspension sets a Convex flag that refuses the user's very next call (closing P17's 60 s token window), then the admin page bans them in Clerk, ending their sessions; the operator path leaves the ban as a README step, and deletion starts in Clerk.",
+    evidence: [
+      "convex/lib/authz.ts#assertNotSuspended",
+      "tests/convex/admin.test.ts#suspended user is refused on their very next call",
+      "app/(signed-in)/admin/actions.ts#users.banUser",
+      "tests/e2e/flows.spec.ts#suspension locks the user out",
+    ],
+  },
+  "7.4.3": {
+    status: "inherited",
+    reason:
+      "Clerk's password form offers to sign out all other devices, checked by default, and its account page lists active sessions and signs out any other one, after an MFA change too (Clerk's UI source); the user menu is on every signed-in page.",
+    evidence: [CLERK_PASSWORD_FORM_SRC, CLERK_ACTIVE_DEVICES_SRC, CLERK_USER_BUTTON, "app/(signed-in)/layout.tsx#<UserButton />"],
+  },
+  "7.4.4": {
+    status: "owned",
+    reason:
+      "Every signed-in page carries Clerk's user menu with Sign out, in the layout's header outside EnsureUser, so it stays reachable while suspended or on an error; E2E signs out through it.",
+    evidence: [
+      "app/(signed-in)/layout.tsx#sign-out stays reachable on every page",
+      "tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back",
+    ],
+  },
+  "7.4.5": {
+    status: "owned",
+    reason:
+      "An admin ends one user's sessions by suspending them: the flag stops their tokens at once and the Clerk ban revokes the sessions (owner decision 2026-12-02); there is no end-all-sessions control, and a direct admin.suspendUser call skips the ban (Layer 4).",
+    evidence: [
+      "tasks/todo.md#Covered in Layer 1 by account suspension through the Clerk ban",
+      "app/(signed-in)/admin/actions.ts#users.banUser",
+      "tests/e2e/flows.spec.ts#suspension locks the user out",
+    ],
+  },
+  "7.5.1": {
+    status: "gap",
+    reason:
+      "Clerk's account page asks for reverification before email, password and MFA changes at the 'strongest available' level once 10 minutes have passed (Clerk docs), but that is not shown to be every factor and can be the reset email code (P8); production note.",
+    evidence: [CLERK_REVERIFICATION, "docs/spike/layer0-results.md#P8"],
+  },
+  "7.5.2": {
+    status: "inherited",
+    reason:
+      "Clerk's account page lists the user's active sessions and signs out any other one behind reverification (Clerk's UI source), which asks again once 10 minutes have passed since the last sign-in or reverification (Clerk docs).",
+    evidence: [CLERK_ACTIVE_DEVICES_SRC, CLERK_REVERIFICATION],
+  },
+  "7.5.3": {
+    status: "gap",
+    reason:
+      "Admin actions (suspend, remove a listing, Trusted Lender) need the admin role and an active session but no step-up: Clerk reverification plus a signed single-use assertion is Layer 4, and TOTP step-up is unproven (P6 covered only a password user).",
+    evidence: ["tasks/todo.md#Admin step-up (Clerk reverification plus a signed single-use assertion)", "docs/spike/layer0-results.md#P6"],
+  },
+  "7.6.1": {
+    status: "inherited",
+    reason:
+      "A Clerk session's end reaches Convex within one 60 s token, as sessions.md says: after a ban or sign-out Clerk mints no token, and Convex refuses one past exp (P17, sign-out E2E); Clerk's 7-day expiry was not observed.",
+    evidence: [
+      "docs/spike/layer0-results.md#P17",
+      "tests/e2e/signout.spec.ts#Revoked (7.4.1): Clerk mints no new token for the session",
+      CLERK_SESSION_OPTIONS,
+    ],
+  },
+  "7.6.2": {
+    status: "inherited",
+    reason:
+      "A user's session starts only from an explicit sign-in on Clerk's hosted pages ending in their TOTP code (P9), and a signed-out visit is sent there; the one exception, a Backend API session, needs CLERK_SECRET_KEY (tests, operator).",
+    evidence: ["docs/spike/layer0-results.md#P9", "proxy.ts#await auth.protect()", "tests/integration/helpers.ts#clerk.sessions.createSession({ userId: u.id })"],
+  },
+
+  // V8 Authorization
+  "8.1.1": {
+    status: "owned",
+    reason:
+      "authorization.md defines, for every function, who may call it by role and by ownership of the tool or loan, with the deny code each other caller gets, and the authorization matrix test asserts every cell.",
+    evidence: ["docs/security/authorization.md#Every cell below is asserted by", "tests/convex/authz-matrix.test.ts#describe.each(MATRIX)"],
+  },
+  "8.1.2": {
+    status: "owned",
+    reason:
+      "authorization.md's rules name the fields each function returns and may write, and the status they depend on: for example users.ensure never sets role, trustedLender or suspension fields, and no result a user or admin can call carries email.",
+    evidence: ["docs/security/authorization.md#Never sets role, trustedLender or suspension fields", "docs/security/authorization.md#(never email)"],
+  },
+  "8.1.3": {
+    status: "gap",
+    reason:
+      "The only contextual inputs are the client IP for the / limit (README §8) and token times; no document lists them as security-decision attributes, and adaptive controls are a gap accepted in spec §6.3 (no device or location signal).",
+    evidence: [ADAPTIVE_GAP, "lib/publicLimit.ts#x-forwarded-for is client-controlled"],
+  },
+  "8.1.4": {
+    status: "gap",
+    reason:
+      "No document sets how environmental or contextual factors feed decisions (attributes, thresholds, challenge or step-up), as none do beyond the per-IP / limit; adaptive controls are a gap accepted in spec §6.3.",
+    evidence: [ADAPTIVE_GAP],
+  },
+  "8.2.1": {
+    status: "owned",
+    reason:
+      "Every public function is built by a wrapper that applies its rule before acting (admin wrappers read the role from the users table; the anonymous publicQuery only on an allow-list), a test fails any raw export, and the matrix test runs each function as all four roles.",
+    evidence: [
+      "convex/lib/authz.ts#export function assertAdmin",
+      "tests/convex/no-raw-exports.test.ts#every registered function in convex/ (public, internal or http) is built by a wrapper",
+      "tests/convex/authz-matrix.test.ts#publicQuery is allowed only on the explicit allow-list",
+      "tests/convex/authz-matrix.test.ts#describe.each(MATRIX)",
+    ],
+  },
+  "8.2.2": {
+    status: "owned",
+    reason:
+      "Tools and loans are reached only through ownership checks (assertToolOwner, assertLoanParty) that answer NOT_FOUND to anyone else, an admin included; the matrix test and E2E calls straight to the API show it.",
+    evidence: [
+      "convex/lib/authz.ts#export function assertToolOwner",
+      "convex/lib/authz.ts#export function assertLoanParty",
+      "tests/e2e/flows.spec.ts#non-owner cannot edit through the API",
+    ],
+  },
+  "8.2.3": {
+    status: "owned",
+    reason:
+      "User and admin reads return DTOs built field by field (no email in any; a counterparty is a display name and trustedLender), and writes take only validated arguments, so an extra field such as role is refused (E2E).",
+    evidence: [
+      "convex/lib/dto.ts#export function toPublicTool",
+      "docs/security/authorization.md#(never email)",
+      "tests/e2e/flows.spec.ts#unknown extra fields are rejected by the validator",
+    ],
+  },
+  "8.2.4": {
+    status: "gap",
+    reason:
+      "No adaptive control exists: the stack has no device posture or location signal, a gap accepted in spec §6.3 and on spec §7's known-gaps list for the production note; Clerk's bot protection is the only such signal, at sign-in.",
+    evidence: [ADAPTIVE_GAP, "docs/superpowers/specs/2026-12-01-lendloop-design.md#8.2.4 (adaptive authorization)"],
+  },
+  "8.3.1": {
+    status: "owned",
+    reason: "Every rule runs in Convex functions on the server; the UI only hides what the server refuses (the Admin link is UX only), and E2E calls the Convex API directly to show the refusals.",
+    evidence: ["app/(signed-in)/layout.tsx#The Admin link is UX only; Convex enforces the role", "tests/e2e/flows.spec.ts#non-owner cannot edit through the API"],
+  },
+  "8.3.2": {
+    status: "owned",
+    reason:
+      "Role and suspension are read from the users table on every call, never from token claims, so a change applies on the next call: a revoked admin and a suspended user are refused at once (tests).",
+    evidence: [
+      "convex/lib/authz.ts#never from token claims (ASVS 8.3.2)",
+      "tests/convex/admin.test.ts#revoked admin loses access immediately",
+      "tests/convex/admin.test.ts#suspended user is refused on their very next call",
+    ],
+  },
+  "8.3.3": {
+    status: "owned",
+    reason:
+      "Convex decides on the user's own JWT, which server actions pass on (no service token); n8n's routes act for no user; and the Clerk ban uses the secret key only after Convex approved the admin and named the target (E2E: a non-admin bans no one).",
+    evidence: [
+      "app/(signed-in)/admin/actions.ts#Clerk is called only after Convex returns ok",
+      "tests/e2e/flows.spec.ts#non-admin cannot use the suspend server action",
+      "docs/superpowers/specs/2026-12-01-lendloop-design.md#**Service subject (8.3.3).**",
+    ],
+  },
+  "8.4.1": { status: "N/A", reason: "LendLoop is single-tenant: one community shares one deployment, with no tenant boundary to cross.", evidence: [] },
+  "8.4.2": {
+    status: "gap",
+    reason:
+      "Admin functions need the database admin role and an active session (sts) on every call, but no step-up (Layer 4), device posture or contextual risk (accepted in spec §6.3); the Convex dashboard and n8n editor listen on localhost only.",
+    evidence: [
+      "convex/lib/authz.ts#export function assertAdmin",
+      "tasks/todo.md#Admin step-up (Clerk reverification plus a signed single-use assertion)",
+      "tasks/todo.md#ports bound to localhost only",
+      ADAPTIVE_GAP,
+    ],
+  },
+
+  // V9 Self-contained Tokens. The tokens LendLoop accepts are Clerk's session JWTs, verified by Convex through
+  // convex/auth.config.ts (inherited). The admin step-up assertion (spec §6.4) is not built: it is Layer 4, with its V9
+  // tests. The Convex–n8n envelope is request signing (4.1.5), not a token.
+  "9.1.1": {
+    status: "inherited",
+    reason:
+      "Convex verifies every Clerk JWT's signature with the keys from Clerk's OIDC discovery before accepting its claims (Convex source; P17's refusal names the check); the step-up token is not built (Layer 4).",
+    evidence: [CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#Could not verify OIDC token claim", "convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN"],
+  },
+  "9.1.2": {
+    status: "inherited",
+    reason:
+      "Convex's OIDC verifier allows only RS256 and EdDSA, both asymmetric, so 'none' and HMAC key confusion are refused (Convex source), and Clerk's tokens pass it (P5); the step-up token, HMAC by design, is Layer 4.",
+    evidence: [CONVEX_AUTH_SRC, OIDC_VERIFIER_SRC, "docs/spike/layer0-results.md#P5"],
+  },
+  "9.1.3": {
+    status: "inherited",
+    reason:
+      "Keys come only from the issuer set in auth.config.ts: Convex fetches that issuer's discovery document and verifies against that key set (Convex source; header keys such as jku are not consulted, inferred); the step-up token is Layer 4.",
+    evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN", CONVEX_AUTH_SRC],
+  },
+  "9.2.1": {
+    status: "gap",
+    reason:
+      "Convex refuses a Clerk JWT past its exp (P17: refused 5 s after it), but its OIDC verifier never checks nbf (Convex source; openidconnect has no nbf check), tracked in the production note; the step-up token is Layer 4.",
+    evidence: ["docs/spike/layer0-results.md#P17", CONVEX_AUTH_SRC, OIDC_VERIFIER_SRC],
+  },
+  "9.2.2": {
+    status: "gap",
+    reason:
+      "Convex takes any JWT from Clerk's issuer with aud 'convex', and LendLoop adds only the sts check; that no other Clerk token type (such as a JWT template) carries that audience was not checked (inherited, unverified); Layer 4, as is the step-up token.",
+    evidence: [AUD_CONVEX, "convex/lib/authz.ts#isActiveSession"],
+  },
+  "9.2.3": {
+    status: "inherited",
+    reason:
+      "Convex accepts only tokens whose aud is 'convex', the applicationID in auth.config.ts (Convex source requires the match; P5: a token without it got NoAuthProvider); the step-up token's binding is Layer 4.",
+    evidence: [AUD_CONVEX, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#No auth provider found matching the given token"],
+  },
+  "9.2.4": {
+    status: "inherited",
+    reason:
+      "Clerk signs the instance's tokens with one key set, and the session token carries aud 'convex' (README §4's claims; P5's claim list), so a service expecting another audience refuses it; the step-up token is Layer 4.",
+    evidence: ["README.md#{\"aud\":\"convex\"", "docs/spike/layer0-results.md#P5"],
+  },
+
+  // V10 OAuth and OIDC. LendLoop runs no OAuth flow of its own. Two relationships are classified: Convex verifies
+  // Clerk's session JWT as an OIDC token (convex/auth.config.ts), and Clerk is Google's OAuth client for Google sign-in,
+  // on Clerk's shared development credentials. Clerk's side of the Google flow is neither documented for social
+  // connections nor probed, so rows resting on it are gap, with the production note (the app's own Google client).
+  // LendLoop is not an authorization server or OpenID provider: 10.4, 10.6 and 10.7 are N/A.
+  "10.1.1": {
+    status: "gap",
+    reason:
+      "LendLoop sends the Clerk JWT only to the Next server (cookie) and Convex (bearer) and can't fetch Google's tokens (shared dev credentials), but the JWT is script-readable, the 3.3.4 gap accepted with the choice of Clerk (spec §6.9).",
+    evidence: [
+      "docs/spike/layer0-results.md#P7",
+      CLERK_SOCIAL,
+      "docs/superpowers/specs/2026-12-01-lendloop-design.md#any shortfall against 3.3.x is listed as **inherited/gap**",
+    ],
+  },
+  "10.1.2": {
+    status: "gap",
+    reason:
+      "Clerk, as Google's OAuth client, runs the whole Google flow on its hosted pages; whether it binds the answer to the browser with state, nonce or PKCE is not documented for social connections or probed (inherited, unverified); production note.",
+    evidence: [CLERK_SOCIAL],
+  },
+  "10.2.1": {
+    status: "gap",
+    reason:
+      "Google sign-in's code flow is Clerk's, and Clerk's social-connection docs don't say it uses PKCE or state against request forgery, nor was it probed (inherited, unverified); tracked in the production note with the app's own Google client.",
+    evidence: [CLERK_SOCIAL],
+  },
+  "10.2.2": {
+    status: "N/A",
+    reason: "Clerk talks to one authorization server only: Google is the instance's only OAuth sign-in (FAPI first factors, 2026-12-01), so there is no second server to mix up.",
+    evidence: [FIRST_FACTORS],
+  },
+  "10.2.3": {
+    status: "inherited",
+    reason: "On Clerk's shared development credentials Clerk asks Google only for its preset essential scopes (basic profile and email), and no others can be added (Clerk docs); sign-in needs exactly those.",
+    evidence: [CLERK_SOCIAL],
+  },
+  "10.3.1": {
+    status: "inherited",
+    reason:
+      "Convex, the resource server, accepts only tokens whose aud is 'convex', the applicationID in auth.config.ts (Convex source requires the match; P5: a token without that aud got NoAuthProvider).",
+    evidence: [AUD_CONVEX, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#No auth provider found matching the given token"],
+  },
+  "10.3.2": {
+    status: "owned",
+    reason:
+      "Decisions use the token's subject: the caller is found by tokenIdentifier (issuer and subject), and role and ownership come from Convex data; Clerk's session token has no scope or authorization_details claim to honour (P5).",
+    evidence: ["convex/lib/authz.ts#identity.tokenIdentifier", "docs/spike/layer0-results.md#P5"],
+  },
+  "10.3.3": {
+    status: "owned",
+    reason:
+      "Users are found by tokenIdentifier, which Convex builds from the token's issuer and subject (Convex docs), on a unique index; no other token claim, such as email or name, is used to find a user.",
+    evidence: ["convex/lib/authz.ts#identity.tokenIdentifier", CONVEX_IDENTITY],
+  },
+  "10.3.4": {
+    status: "gap",
+    reason:
+      "LendLoop requires MFA, but Convex strips Clerk's fva claim, so it checks only that the session is active, not which factors or how recently (R22; compensating controls in sessions.md); the probe is tracked in Layer 4.",
+    evidence: ["convex/lib/authz.ts#isActiveSession", CONVEX_IDENTITY, "docs/security/sessions.md#The fva gap"],
+  },
+  "10.3.5": {
+    status: "gap",
+    reason:
+      "Clerk's session JWT is a bearer token, bound to no sender by DPoP or mTLS; its 60 s lifetime (P17) limits replay, and the residual is tracked in the production note.",
+    evidence: ["docs/spike/layer0-results.md#P17"],
+  },
+  "10.4.1": { status: "N/A", reason: "LendLoop is not an authorization server: it registers no clients and checks no redirect URIs (spec §7).", evidence: [NOT_AS] },
+  "10.4.2": { status: "N/A", reason: "LendLoop issues no authorization codes; it is not an authorization server (spec §7).", evidence: [NOT_AS] },
+  "10.4.3": { status: "N/A", reason: "LendLoop issues no authorization codes, so none has a lifetime (spec §7).", evidence: [NOT_AS] },
+  "10.4.4": { status: "N/A", reason: "LendLoop allows no grants to any OAuth client; it is not an authorization server (spec §7).", evidence: [NOT_AS] },
+  "10.4.5": { status: "N/A", reason: "LendLoop issues no refresh tokens; it is not an authorization server (spec §7).", evidence: [NOT_AS] },
+  "10.4.6": { status: "N/A", reason: "LendLoop issues no codes, so it has no PKCE to require; it is not an authorization server (spec §7).", evidence: [NOT_AS] },
+  "10.4.7": { status: "N/A", reason: "LendLoop offers no dynamic client registration; it is not an authorization server (spec §7).", evidence: [NOT_AS] },
+  "10.4.8": { status: "N/A", reason: "LendLoop issues no refresh tokens to expire (spec §7).", evidence: [NOT_AS] },
+  "10.4.9": { status: "N/A", reason: "LendLoop issues no refresh or reference access tokens to revoke (spec §7).", evidence: [NOT_AS] },
+  "10.4.10": { status: "N/A", reason: "LendLoop has no token, PAR or revocation endpoint for a confidential client to call (spec §7).", evidence: [NOT_AS] },
+  "10.4.11": { status: "N/A", reason: "LendLoop assigns no scopes to OAuth clients; it is not an authorization server (spec §7).", evidence: [NOT_AS] },
+  "10.4.12": { status: "N/A", reason: "LendLoop takes no authorization requests, so it checks no response_mode (spec §7).", evidence: [NOT_AS] },
+  "10.4.13": { status: "N/A", reason: "LendLoop takes no code-grant requests, so it needs no PAR (spec §7).", evidence: [NOT_AS] },
+  "10.4.14": { status: "N/A", reason: "LendLoop issues no access tokens; Clerk issues the session JWT (spec §7).", evidence: [NOT_AS] },
+  "10.4.15": { status: "N/A", reason: "LendLoop takes no authorization requests carrying authorization_details (spec §7).", evidence: [NOT_AS] },
+  "10.4.16": { status: "N/A", reason: "LendLoop authenticates no OAuth clients; it is not an authorization server (spec §7).", evidence: [NOT_AS] },
+  "10.5.1": {
+    status: "gap",
+    reason:
+      "Clerk's check of the nonce in Google's ID token is undocumented and unprobed (inherited, unverified; production note), and Clerk's session JWT carries no nonce, so a captured one replays at Convex until exp, up to 60 s (P17).",
+    evidence: [CLERK_SOCIAL, "docs/spike/layer0-results.md#P17"],
+  },
+  "10.5.2": {
+    status: "gap",
+    reason:
+      "LendLoop keys users on the issuer and subject of Clerk's token, but Clerk joins a Google sign-in to an existing account by a matching verified email (Clerk docs), a claim that can be reassigned; tracked in the production note.",
+    evidence: ["convex/lib/authz.ts#identity.tokenIdentifier", CLERK_LINKING],
+  },
+  "10.5.3": {
+    status: "gap",
+    reason:
+      "Convex finds Clerk's keys through the configured issuer's discovery document and requires each token's iss to match (Convex source), but how Clerk loads Google's metadata is undocumented (inherited, unverified); tracked in the production note.",
+    evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN", CONVEX_AUTH_SRC],
+  },
+  "10.5.4": {
+    status: "gap",
+    reason:
+      "Convex requires aud to equal its applicationID 'convex' (Convex source; P5), but whether Clerk checks the aud of Google's ID tokens against its client ID is undocumented (inherited, unverified); tracked in the production note.",
+    evidence: [AUD_CONVEX, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#P5"],
+  },
+  "10.5.5": { status: "N/A", reason: "No OIDC back-channel logout is used: LendLoop receives no logout token from Clerk or anyone else.", evidence: [] },
+  "10.6.1": { status: "N/A", reason: "LendLoop is not an OpenID provider: Clerk issues the identity tokens, and Google runs its own provider (spec §7).", evidence: [NOT_AS] },
+  "10.6.2": { status: "N/A", reason: "LendLoop is not an OpenID provider, so it receives no relying party's logout requests (spec §7).", evidence: [NOT_AS] },
+  "10.7.1": {
+    status: "N/A",
+    reason: "LendLoop is not an authorization server and asks no user for OAuth consent; the consent screen for Clerk's Google client is Google's.",
+    evidence: [],
+  },
+  "10.7.2": { status: "N/A", reason: "LendLoop shows no OAuth consent prompt; it is not an authorization server.", evidence: [] },
+  "10.7.3": { status: "N/A", reason: "LendLoop grants no OAuth consents for users to review or revoke; it is not an authorization server.", evidence: [] },
 };
