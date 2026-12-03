@@ -1,5 +1,5 @@
 import { test, expect, type APIResponse } from "@playwright/test";
-import { cspViolations, openApp, statePath } from "./harness";
+import { flushedCspViolations, openApp, statePath } from "./harness";
 
 type Headers = Record<string, string>;
 
@@ -67,15 +67,17 @@ test("/ is not cacheable", async ({ request }) => {
   expect((await request.get("/")).headers()["cache-control"]).toContain("no-store");
 });
 
-// proxy.ts never sees static files, so next.config.ts's CSP is their only one.
-test("static files carry frame-ancestors 'none' and nosniff", async ({ request }) => {
+// proxy.ts never sees static files or paths its matcher skips, so next.config.ts's fallback CSP is their only one.
+// /missing.png is a skipped path that doesn't exist: Next serves its HTML 404 page there, without the proxy.
+test("responses the proxy skips carry the fallback CSP and nosniff", async ({ request }) => {
   const chunk = (await (await request.get("/")).text()).match(/<script[^>]*src="(\/_next\/static\/[^"]+)"/)![1];
-  for (const path of [chunk, "/favicon.ico"]) {
+  for (const [path, status] of [[chunk, 200], ["/favicon.ico", 200], ["/missing.png", 404]] as const) {
     const res = await request.get(path);
-    expect(res.status()).toBe(200);
-    expect(res.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
+    expect(res.status()).toBe(status);
+    expect(res.headers()["content-security-policy"]).toBe("frame-ancestors 'none'; object-src 'none'; base-uri 'none'; script-src 'none'");
     expect(res.headers()["x-content-type-options"]).toBe("nosniff");
   }
+  expect((await request.get("/missing.png")).headers()["content-type"]).toContain("text/html");
 });
 
 for (const prefix of ["/tools", "/listings", "/requests", "/incoming", "/admin"]) {
@@ -108,6 +110,7 @@ test("signed-in /tools response is no-store", async ({ browser }) => {
   expect(res.headers()["cache-control"]).toContain("no-store");
   expectBaselineHeaders(res.headers());
   await expectScriptsNonced(res);
-  expect(cspViolations(context)).toEqual([]);
+  await expect(page.locator(".cl-userButtonTrigger")).toBeVisible(); // Clerk's UI, which loads images, has rendered
+  expect(await flushedCspViolations(page)).toEqual([]);
   await context.close();
 });

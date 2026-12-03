@@ -112,6 +112,15 @@ export function cspViolations(context: BrowserContext): string[] {
   });
 }
 
+// cspViolations once every violation the page has already raised is in. Console events arrive in order, so a marker
+// logged now lands after them. The guard ignores the marker: it records only `csp-violation ` lines.
+export async function flushedCspViolations(page: Page): Promise<string[]> {
+  const flushed = page.waitForEvent("console", (m) => m.text() === "csp-flush");
+  await page.evaluate(() => console.error("csp-flush"));
+  await flushed;
+  return cspViolations(page.context());
+}
+
 const withTestingToken = new WeakSet<BrowserContext>();
 export async function openApp(page: Page, path = "/"): Promise<void> {
   const context = page.context();

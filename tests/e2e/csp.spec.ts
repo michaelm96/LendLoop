@@ -1,6 +1,6 @@
 // The nonce CSP in a real browser (ASVS 3.4.3), and the positive control for openApp's violation guard.
 import { test, expect } from "@playwright/test";
-import { cspViolations, openApp, statePath } from "./harness";
+import { cspViolations, flushedCspViolations, openApp, statePath } from "./harness";
 
 test("an injected inline script is refused and seen by the guard", async ({ browser }) => {
   const context = await browser.newContext();
@@ -27,7 +27,7 @@ test("Clerk's account modal opens without violations", async ({ browser }) => {
   await openApp(page, "/tools");
   await page.locator(".cl-userButtonTrigger").click();
   await page.locator(".cl-userButtonPopoverActionButton__manageAccount").click();
-  await expect(page.getByRole("dialog")).toBeVisible();
-  expect(cspViolations(context)).toEqual([]);
+  await expect(page.getByRole("dialog").locator(".cl-userPreviewAvatarImage")).toBeVisible(); // the modal's content, with its image
+  expect(await flushedCspViolations(page)).toEqual([]);
   await context.close();
 });
