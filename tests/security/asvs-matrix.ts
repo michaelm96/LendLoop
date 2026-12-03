@@ -7,7 +7,10 @@
 // the /n8n/* HTTP actions). Clerk's hosted pages and Frontend API are Clerk's; its cookies count, because they are set
 // on LendLoop's origin. A conditional requirement whose condition is false here is N/A, and the reason says why.
 export type Status = "owned" | "inherited" | "gap" | "N/A";
-export type Row = { status: Status; reason: string; evidence: string[] }; // evidence: "path#needle" | "path" | "https://…"
+// A gap's primary cause, the first that applies: app (a change in this repo closes some of it), unverified (a probe or
+// test written here would settle it), vendor (Clerk, Convex, n8n, Next.js, Mailpit or Postgres), hosting (production).
+export type Cause = "app" | "unverified" | "vendor" | "hosting";
+export type Row = { status: Status; reason: string; evidence: string[]; cause?: Cause }; // evidence: "path#needle" | "path" | "https://…"
 
 // Vendor sources for V6–V10, each fetched on 2026-12-03 to confirm the claim it backs. Source files are pinned to a
 // commit; the self-hosted Convex image and the Clerk UI build the app loads were not matched to those commits, so a
@@ -372,6 +375,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "2.4.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Every user and admin mutation is limited per user and / per client IP, but queries are not (tools.listPublic is callable directly on Convex with no per-IP limit), nor is /n8n/*, public on hosted Convex (R47: an edge per-source limit), both tracked in the production note.",
     evidence: [
@@ -383,6 +387,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "2.4.2": {
     status: "gap",
+    cause: "app",
     reason:
       "Every user and admin mutation shares a humanTiming bucket (one a second after a burst of 10), so up to 10 near-instant submissions pass with no minimum interval between them, tracked in Layer 4 (a minimum interval, or an owner acceptance).",
     evidence: [
@@ -394,12 +399,14 @@ export const MATRIX: Record<string, Row> = {
   // V3 Web Frontend Security
   "3.1.1": {
     status: "gap",
+    cause: "app",
     reason:
       "No document yet states the browser features LendLoop expects (HTTPS, HSTS, a nonce CSP, COOP, CORP) or what happens without them, though the headers exist (3.4.x); the statement is tracked in Layer 4.",
     evidence: [],
   },
   "3.2.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Responses the proxy skips carry a CSP with script-src 'none' (asserted for a JS chunk, /favicon.ico and the HTML 404; public SVGs only by the same /(.*) rule), but Convex's API and /n8n/* JSON have no nosniff, sandbox or Sec-Fetch check: Layer 4 (routes), production note (Convex's API).",
     evidence: ["next.config.ts#script-src 'none'", "tests/e2e/headers.spec.ts#responses the proxy skips carry the fallback CSP and nosniff"],
@@ -417,6 +424,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "3.3.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Clerk sets the cookies, and on the dev instance over http __session and __client_uat lack Secure and use no __Host- or __Secure- prefix (P7); a production instance's values are unverified and tracked in the production note.",
     evidence: ["docs/spike/layer0-results.md#P7"],
@@ -429,12 +437,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "3.3.3": {
     status: "gap",
+    cause: "vendor",
     reason:
       "No cookie uses the __Host- prefix on the dev instance (P7) and Clerk names its cookies itself; whether a production instance does is unverified and tracked in the production note.",
     evidence: ["docs/spike/layer0-results.md#No cookie uses a"],
   },
   "3.3.4": {
     status: "gap",
+    cause: "vendor",
     reason:
       "__session is script-readable by Clerk's design (P7) and the same token goes to Convex as a bearer value, with its 60 s lifetime (P17) as the compensating control, a gap accepted with the choice of Clerk, which owns the cookies (spec §6.9).",
     evidence: [
@@ -445,18 +455,21 @@ export const MATRIX: Record<string, Row> = {
   },
   "3.3.5": {
     status: "gap",
+    cause: "unverified",
     reason:
       "LendLoop's code writes no cookie, and Clerk's largest, __session, measured about 1,000 bytes for the E2E users on the dev instance, but its name and email claims were not measured at their maximum (inherited, unverified), so the check is tracked in the production note.",
     evidence: [],
   },
   "3.4.1": {
     status: "gap",
+    cause: "app",
     reason:
       "next.config.ts sets max-age=31536000; includeSubDomains for every Next.js response (asserted on pages, 404s and redirects; a no-op over plain http), but Convex's API and /n8n/* responses send none and a production Convex host's HSTS is unverified, tracked in the production note.",
     evidence: ["next.config.ts#max-age=31536000; includeSubDomains", "tests/e2e/headers.spec.ts#baseline security headers on /"],
   },
   "3.4.2": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Next.js sends no Access-Control-Allow-Origin, but Convex's API reflects any Origin with credentials allowed (seen with curl on the local backend), mitigated because its calls carry a bearer JWT, not a cookie; tracked in the production note.",
     evidence: [],
@@ -476,6 +489,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "3.4.4": {
     status: "gap",
+    cause: "app",
     reason:
       "next.config.ts sets nosniff for every Next.js response (asserted on pages, redirects, static files and 404s), but Convex's API and /n8n/* responses carry none, tracked in Layer 4 (the routes' own headers) and the production note (Convex's API).",
     evidence: ["next.config.ts#X-Content-Type-Options", "tests/e2e/headers.spec.ts#responses the proxy skips carry the fallback CSP and nosniff"],
@@ -488,12 +502,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "3.4.6": {
     status: "gap",
+    cause: "app",
     reason:
       "Every Next.js response carries frame-ancestors 'none', in Clerk's nonce policy or the fallback (asserted on pages, 404s, redirects and static files), but Convex's API and /n8n/* responses carry no CSP, tracked in Layer 4 (the routes) and the production note (Convex's API).",
     evidence: ["lib/csp.ts#\"frame-ancestors\": [\"none\"]", "next.config.ts#frame-ancestors 'none'", "tests/unit/csp.test.ts#sets the 3.4.3 and 3.4.6 floor"],
   },
   "3.4.7": {
     status: "gap",
+    cause: "app",
     reason:
       "The CSP names no report-to or report-uri, so real browsers report no violations (E2E tests catch them with a guard, in Chromium only), and violation reporting is tracked in Layer 4.",
     evidence: ["tests/e2e/harness.ts#cspViolations"],
@@ -531,6 +547,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "3.5.4": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Locally the app, Convex, its dashboard, n8n and Mailpit share 127.0.0.1 and differ only by port, and cookies ignore ports (D5), so separate hostnames are a production setting tracked in the production note.",
     evidence: ["app/signed-out/route.ts#cookies aren't port-scoped"],
@@ -563,6 +580,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "3.6.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Clerk's scripts (clerk-js and its UI, by major-version tag) and its bot-protection challenge load from Clerk and Cloudflare without SRI, with no per-resource decision written down, tracked in Layer 4.",
     evidence: ["app/layout.tsx#<ClerkProvider"],
@@ -590,11 +608,13 @@ export const MATRIX: Record<string, Row> = {
   },
   "3.7.4": {
     status: "gap",
+    cause: "hosting",
     reason: "Preloading needs a production domain with HSTS on every subdomain and localhost can't be preloaded, so it is hosting-level and tracked in the production note.",
     evidence: [],
   },
   "3.7.5": {
     status: "gap",
+    cause: "app",
     reason: "With no document stating what LendLoop expects of a browser (3.1.1) there is no documented behaviour to follow, and nothing warns a browser without CSP or COOP support; tracked in Layer 4.",
     evidence: [],
   },
@@ -602,30 +622,35 @@ export const MATRIX: Record<string, Row> = {
   // V4 API and Web Service
   "4.1.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Next.js pages, /signed-out and the 429 send charset=utf-8 and JSON needs none (RFC 8259 defines no charset parameter), but public SVGs are served as image/svg+xml with no charset, and Convex's own API responses were not checked; tracked in Layer 4.",
     evidence: ["app/signed-out/route.ts#text/html; charset=utf-8", "public/next.svg"],
   },
   "4.1.2": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Locally everything is plain http with no redirects, and which endpoints redirect to HTTPS in production is a hosting setting (the Next host and Convex Cloud), tracked in the production note.",
     evidence: [],
   },
   "4.1.3": {
     status: "gap",
+    cause: "hosting",
     reason:
       "The / limit keys on the first x-forwarded-for hop, which any client can set unless a proxy LendLoop controls overwrites it, and locally none does; tracked in the production note (carry 22).",
     evidence: ["lib/publicLimit.ts#x-forwarded-for is client-controlled", "tests/unit/public-limit.test.ts#without x-forwarded-for every request shares the"],
   },
   "4.1.4": {
     status: "gap",
+    cause: "app",
     reason:
       "The /n8n/* routes take POST only (Convex answers other methods 404) and /signed-out answers 405 to all but GET, HEAD and OPTIONS, but Next pages render for POST, PUT, DELETE and PATCH (seen on next dev); tracked in Layer 4.",
     evidence: ["convex/http.ts#POST only", "app/signed-out/route.ts#export function GET"],
   },
   "4.1.5": {
     status: "gap",
+    cause: "app",
     reason:
       "Convex and n8n sign every request to each other (HMAC-SHA256 over the raw body, a key per direction, nonce and time window), but the replies, such as /n8n/overdue's borrower list, are unsigned inside compose, tracked with the 12.3.x gap in the production note.",
     evidence: [
@@ -636,24 +661,28 @@ export const MATRIX: Record<string, Row> = {
   },
   "4.2.1": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Message framing is done by the platforms (Next's Node server, the Convex backend, n8n) and, in production, the hosting front, and none of their smuggling defences were verified (inherited, unverified); tracked in the production note.",
     evidence: [],
   },
   "4.2.2": {
     status: "gap",
+    cause: "unverified",
     reason:
       "LendLoop never sets Content-Length or Transfer-Encoding itself, so responses and Convex's outbound fetch get their framing from the runtime, which was not verified (inherited, unverified); tracked in the production note.",
     evidence: [],
   },
   "4.2.3": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Locally every hop is HTTP/1.1, and HTTP/2 and 3 exist only at a production hosting front whose handling of connection-specific header fields is unverified (inherited, unverified); tracked in the production note.",
     evidence: [],
   },
   "4.2.4": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Locally every hop is HTTP/1.1, and HTTP/2 and 3 exist only at a production hosting front whose refusal of CR and LF in header fields is unverified (inherited, unverified); tracked in the production note.",
     evidence: [],
@@ -672,12 +701,14 @@ export const MATRIX: Record<string, Row> = {
   "4.3.2": { status: "N/A", reason: "No GraphQL.", evidence: [] },
   "4.4.1": {
     status: "gap",
+    cause: "hosting",
     reason:
       "The Convex client's WebSocket is plain ws:// to self-hosted Convex locally (the CSP allows ws:// only for an http Convex URL), while Convex Cloud uses wss://, tracked in the production note.",
     evidence: ["lib/csp.ts#origin.replace(/^http/, \"ws\")", "tests/unit/csp.test.ts#wss://x.convex.cloud"],
   },
   "4.4.2": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Whether Convex's sync WebSocket checks Origin is unverified and its HTTP API reflects any Origin (3.4.2), though a foreign origin gains no user's access since auth is a JWT message, not a cookie; tracked in the production note.",
     evidence: [],
@@ -714,12 +745,14 @@ export const MATRIX: Record<string, Row> = {
   // behaviour or plan limits that can't be changed here. docs/security/sessions.md holds the narrative.
   "6.1.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "sessions.md now states Clerk's controls and values (Clerk Dashboard, read 2026-12-03: lockout after 10 failures for 1 hour, breach check, MFA), but the lockout counts per account, so anyone who knows an address can lock it hourly: malicious lockout is not prevented; production note.",
     evidence: ["docs/security/sessions.md#Malicious lockout is not prevented", CLERK_LOCKOUT],
   },
   "6.1.2": {
     status: "gap",
+    cause: "app",
     reason:
       "No list of context-specific words (LendLoop, its role and feature names) is documented, and Clerk's password docs offer no custom word list to enforce one with (6.2.11); writing the list is tracked in Layer 4.",
     evidence: [CLERK_PASSWORDS],
@@ -744,6 +777,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.2.3": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Clerk's password form asks for the current password only while its reverification flag is off (source at 63864a8, not matched to the running build); the flag being on here is inferred from the Clerk Dashboard (read 2026-12-03), so a change soon after sign-in needs neither; production note.",
     evidence: [CLERK_PASSWORD_FORM_SRC, CLERK_REVERIFICATION, "docs/security/sessions.md#No current password on change"],
@@ -762,24 +796,28 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.2.6": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk's password field is type=password, masked by default with a show button, but only from source at f50f48c, not matched to the running build, with no doc or probe (inherited, unverified); an E2E check of the hosted form is tracked in Layer 4.",
     evidence: [CLERK_PASSWORD_INPUT_SRC],
   },
   "6.2.7": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk's password field has no paste or copy handler, so paste and password managers should work, but only from source at f50f48c, not matched to the running build, with no doc or probe (inherited, unverified); an E2E check is tracked in Layer 4.",
     evidence: [CLERK_PASSWORD_INPUT_SRC],
   },
   "6.2.8": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk refuses a password over its length limit with an error instead of cutting it (Frontend API errors), but whether it changes case or collapses spaces before checking is undocumented (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: [CLERK_FAPI_ERRORS, CLERK_PASSWORDS],
   },
   "6.2.9": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk caps passwords by characters and by bytes, and documents neither value, so 64 characters were never shown to be allowed (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: [CLERK_FAPI_ERRORS],
@@ -792,6 +830,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.2.11": {
     status: "gap",
+    cause: "vendor",
     reason:
       "No context-specific word list exists (6.1.2), and Clerk's password docs offer no way to enforce one beyond the breach check (inherited, unverified); tracked in the production note.",
     evidence: [CLERK_PASSWORDS],
@@ -820,6 +859,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.3.3": {
     status: "gap",
+    cause: "app",
     reason:
       "Every user sign-in needs TOTP or a backup code before the app opens (README §4, P9), but neither is the phishing-resistant hardware factor L3 needs (production note), and Convex sees only session status, not the factors used (fva gap, R22; Layer 4).",
     evidence: [
@@ -831,36 +871,42 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.3.4": {
     status: "gap",
+    cause: "app",
     reason:
       "sessions.md documents every pathway, but strength differs: a session made with Clerk's Backend API is active with no factor used, and Convex, which sees only session status, lets it through (R22); tracked in Layer 4.",
     evidence: ["docs/security/sessions.md#Every way in", "tests/integration/helpers.ts#its token carries sts \"active\""],
   },
   "6.3.5": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Clerk emails the account owner after a sign-in from an unrecognized device (Clerk docs; unobserved, as test addresses get no mail, P8), but nothing reports failed or one-factor attempts; tracked in the production note.",
     evidence: [CLERK_NEW_DEVICE, "docs/spike/layer0-results.md#Clerk notification emails"],
   },
   "6.3.6": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Email still reaches authentication in five places (sign-up code, Device Trust code before TOTP, reset code, email change, reverification by reset code), each inferred from Clerk taking the prepare call on a test address (P8); production note.",
     evidence: ["docs/spike/layer0-results.md#five email paths remain", "docs/security/sessions.md#Email still reaches authentication in five places"],
   },
   "6.3.7": {
     status: "gap",
+    cause: "vendor",
     reason:
       "No notice after a password, email or MFA change is documented by Clerk (its new-device email covers sign-ins) or sent by LendLoop, and Clerk's emails can't be observed with test addresses (P8); tracked in the production note.",
     evidence: [CLERK_NEW_DEVICE, "docs/spike/layer0-results.md#Clerk notification emails"],
   },
   "6.3.8": {
     status: "gap",
+    cause: "app",
     reason:
       "Clerk's enumeration protection is at Bulk, not Strict (Clerk Dashboard, read 2026-12-03), and Clerk says targeted attacks against individual accounts are still possible; an owner decision on Strict is tracked in Layer 4; the reset flow and timing are undocumented (production note).",
     evidence: [CLERK_ENUMERATION, "docs/security/sessions.md#This instance is at Bulk, not Strict"],
   },
   "6.4.1": {
     status: "gap",
+    cause: "unverified",
     reason:
       "LendLoop issues no initial passwords; Clerk's sign-up email code stays valid 10 minutes (Clerk docs), but how it is generated and whether it is single-use is undocumented (inherited, unverified); tracked in the production note.",
     evidence: [CLERK_CODES, "docs/spike/layer0-results.md#P8"],
@@ -879,6 +925,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.4.4": {
     status: "gap",
+    cause: "app",
     reason:
       "A user who lost the authenticator signs in with a backup code, or the operator resets their MFA in Clerk (Clerk docs), but no identity-proofing step at enrolment strength is defined for that reset; tracked in the production note.",
     evidence: [CLERK_MFA_RECOVERY],
@@ -890,35 +937,41 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.4.6": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop's admins can't start a password reset at all, and the operator's Backend API sets a chosen password (updateUser takes one) rather than starting a reset; tracked in the production note.",
     evidence: [CLERK_UPDATE_USER],
   },
   "6.5.1": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Backup codes are single-use (Clerk docs), but whether Clerk refuses a TOTP code reused in its window was not tested (P9), and email codes' single use is undocumented (inherited, unverified); a TOTP-reuse probe is tracked in Layer 4.",
     evidence: [CLERK_MFA_RECOVERY, "docs/spike/layer0-results.md#whether Clerk rejects a TOTP code reused within the same window"],
   },
   "6.5.2": {
     status: "gap",
+    cause: "vendor",
     reason: "Backup codes are lookup secrets that Clerk stores, and how (hash, salt) is undocumented (inherited, unverified); LendLoop stores none; tracked in the production note.",
     evidence: [],
   },
   "6.5.3": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Clerk generates backup codes, email codes and TOTP seeds and does not document its generator (inherited, unverified); LendLoop's own TOTP seeds, for test users only, come from Node's randomBytes; production note.",
     evidence: ["tests/e2e/harness.ts#base32(randomBytes(20))"],
   },
   "6.5.4": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk's email codes are 6 digits, about 20 bits (inferred from its 6-digit test code, P8), but backup-code length and entropy are undocumented (inherited, unverified); tracked in the production note.",
     evidence: ["docs/spike/layer0-results.md#P8"],
   },
   "6.5.5": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk's email codes stay valid 10 minutes (Clerk docs) and TOTP uses 30 s steps (P9's RFC 6238 codes), but how many steps Clerk accepts around now, and so a code's real lifetime, is undocumented (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: [CLERK_CODES, "docs/spike/layer0-results.md#P9"],
@@ -946,12 +999,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.6.2": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk's email codes (reset, Device Trust, sign-up) are prepared and attempted on one sign-in or sign-up object (P8), but whether a code is refused on another attempt is undocumented and untested (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: ["docs/spike/layer0-results.md#P8"],
   },
   "6.6.3": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk's lockout is on (10 failures, 1 hour; Clerk Dashboard, read 2026-12-03) and counts email codes and resets during sign-in (Clerk docs), but reverification codes are not listed as counted (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: [CLERK_LOCKOUT, "docs/security/sessions.md#Lock accounts after failed sign-ins"],
@@ -979,6 +1034,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.8.2": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Convex validates every Clerk JWT against the JWKS from Clerk's discovery (Convex docs; source at d7c94a2, not matched to the running image), but how Clerk checks Google's assertions is undocumented and untested (inherited, unverified); production note.",
     evidence: [CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#Could not verify OIDC token claim"],
@@ -986,6 +1042,7 @@ export const MATRIX: Record<string, Row> = {
   "6.8.3": { status: "N/A", reason: "No SAML anywhere: Clerk's tokens are JWTs and Google sign-in is OAuth.", evidence: [] },
   "6.8.4": {
     status: "gap",
+    cause: "app",
     reason:
       "LendLoop expects MFA, but Convex strips Clerk's fva claim, so it checks only that a session is active and treats it as MFA-complete, not as the weakest method; compensating controls are in sessions.md (R22), and a probe is tracked in Layer 4.",
     evidence: ["convex/lib/authz.ts#isActiveSession", CONVEX_IDENTITY, "docs/security/sessions.md#The fva gap"],
@@ -996,12 +1053,14 @@ export const MATRIX: Record<string, Row> = {
   // are recorded in docs/security/sessions.md, not here.
   "7.1.1": {
     status: "gap",
+    cause: "app",
     reason:
       "sessions.md states both values against NIST SP 800-63B-4 (AAL2: 24 h, 1 h idle), but 7 days and no inactivity timeout are a Clerk plan limit, not a risk-based choice, so they are not shown appropriate; Clerk Pro is tracked in the production note.",
     evidence: ["docs/security/sessions.md#Lifetime and inactivity", NIST_800_63B],
   },
   "7.1.2": {
     status: "gap",
+    cause: "app",
     reason:
       "No limit on concurrent sessions per account is set or decided, and nothing is defined for reaching one: each browser gets its own Clerk session and E2E holds two for one account at once; a documented decision is tracked in Layer 4.",
     evidence: ["docs/security/sessions.md#Concurrent sessions"],
@@ -1032,36 +1091,42 @@ export const MATRIX: Record<string, Row> = {
   },
   "7.2.4": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk resets and invalidates the session token on each sign-in and sign-out (Clerk docs), but no doc or probe shows re-authentication (reverification on Clerk's account pages) issuing a new token or ending the prior one (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: [CLERK_FIXATION, CLERK_HOW, "docs/spike/layer0-results.md#P6"],
   },
   "7.3.1": {
     status: "gap",
+    cause: "app",
     reason:
       "There is no inactivity timeout: it is off and needs Clerk Pro (Clerk Dashboard, read 2026-12-03; sessions.md); Clerk Pro with a timeout of at most 1 hour (NIST AAL2) is tracked in the production note.",
     evidence: ["docs/security/sessions.md#Inactivity timeout", CLERK_SESSION_OPTIONS],
   },
   "7.3.2": {
     status: "gap",
+    cause: "app",
     reason:
       "A 7-day absolute lifetime is in force (Clerk Dashboard, read 2026-12-03), but it is Clerk's locked Hobby default, not a value set by risk analysis, and above NIST AAL2's 24 h; Clerk Pro and a shorter value are tracked in the production note.",
     evidence: ["docs/security/sessions.md#Maximum session lifetime", CLERK_SESSION_OPTIONS],
   },
   "7.4.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Sign-out removes the Clerk session, which then mints no token (tested), but a token captured before sign-out stays valid at Convex up to 60 s (P17) with no list of ended sessions; a deny check fed by Clerk's events is tracked in the production note.",
     evidence: ["tests/e2e/signout.spec.ts#Revoked (7.4.1): Clerk mints no new token for the session", "docs/spike/layer0-results.md#P17"],
   },
   "7.4.2": {
     status: "gap",
+    cause: "app",
     reason:
       "Disabling ends access: the Convex flag refuses the next call and the admin page's Clerk ban ends sessions (tests, P17), though a direct admin.suspendUser call skips the ban; deletion relies on Clerk ending a deleted user's sessions, neither documented nor probed; Layer 4.",
     evidence: ["convex/lib/authz.ts#assertNotSuspended", "tests/convex/admin.test.ts#suspended user is refused on their very next call", "app/(signed-in)/admin/actions.ts#users.banUser", "tests/e2e/flows.spec.ts#suspension locks the user out", "README.md#Delete the user in the Clerk dashboard first"],
   },
   "7.4.3": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk's account page can revoke other sessions behind reverification (Clerk docs), but the offer to sign out other devices after a password change is only in source at 63864a8, not matched, and none is shown after a reset or MFA recovery; an account-page E2E check is tracked in Layer 4.",
     evidence: [CLERK_REVERIFICATION, CLERK_PASSWORD_FORM_SRC, CLERK_MFA_RECOVERY],
@@ -1083,18 +1148,21 @@ export const MATRIX: Record<string, Row> = {
   },
   "7.5.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Clerk's account page asks for reverification before email, password and MFA changes at the 'strongest available' level once 10 minutes have passed (Clerk docs), but that is not shown to be every factor, and it offers the reset email code (P8); production note.",
     evidence: [CLERK_REVERIFICATION, "docs/spike/layer0-results.md#P8"],
   },
   "7.5.2": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Revoking a session on Clerk's account page needs reverification (Clerk docs), but that the page shows the user's active sessions is only in source at a1d96f1, not matched to the running build (inherited, unverified); an account-page E2E check is tracked in Layer 4.",
     evidence: [CLERK_REVERIFICATION, CLERK_ACTIVE_DEVICES_SRC],
   },
   "7.5.3": {
     status: "gap",
+    cause: "app",
     reason:
       "Admin actions (suspend, remove a listing, Trusted Lender) need the admin role and an active session but no step-up: Clerk reverification plus a signed single-use assertion is Layer 4, and TOTP step-up is unproven (P6 covered only a password user).",
     evidence: ["tasks/todo.md#Admin step-up (Clerk reverification plus a signed single-use assertion)", "docs/spike/layer0-results.md#P6"],
@@ -1131,12 +1199,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "8.1.3": {
     status: "gap",
+    cause: "app",
     reason:
       "The only contextual inputs are the client IP for the / limit (README §8) and token times; no document lists them as security-decision attributes, and adaptive controls are a gap accepted in spec §6.3 (no device or location signal).",
     evidence: [ADAPTIVE_GAP, "lib/publicLimit.ts#x-forwarded-for is client-controlled"],
   },
   "8.1.4": {
     status: "gap",
+    cause: "app",
     reason:
       "No document sets how environmental or contextual factors feed decisions (attributes, thresholds, challenge or step-up), as none do beyond the per-IP / limit; adaptive controls are a gap accepted in spec §6.3.",
     evidence: [ADAPTIVE_GAP],
@@ -1174,6 +1244,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "8.2.4": {
     status: "gap",
+    cause: "hosting",
     reason:
       "No adaptive control exists: the stack has no device posture or location signal, a gap accepted in spec §6.3 and on spec §7's known-gaps list for the production note; Clerk's bot protection is the only such signal, at sign-in.",
     evidence: [ADAPTIVE_GAP, "docs/superpowers/specs/2026-12-01-lendloop-design.md#8.2.4 (adaptive authorization)"],
@@ -1206,6 +1277,7 @@ export const MATRIX: Record<string, Row> = {
   "8.4.1": { status: "N/A", reason: "LendLoop is single-tenant: one community shares one deployment, with no tenant boundary to cross.", evidence: [] },
   "8.4.2": {
     status: "gap",
+    cause: "app",
     reason:
       "Admin functions need the database admin role and an active session (sts) on every call, but no step-up (Layer 4), device posture or contextual risk (accepted in spec §6.3); the Convex dashboard and n8n editor listen on localhost only.",
     evidence: [
@@ -1227,24 +1299,28 @@ export const MATRIX: Record<string, Row> = {
   },
   "9.1.2": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Convex's OIDC verifier allows only RS256 and EdDSA, refusing 'none' and HMAC key confusion, but only in source at d7c94a2, not matched to the running image, and Convex's docs don't say (inherited, unverified); a forged-token probe is tracked in Layer 4.",
     evidence: [CONVEX_AUTH_SRC, OIDC_VERIFIER_SRC, "docs/spike/layer0-results.md#P5"],
   },
   "9.1.3": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Keys come only from the issuer set in auth.config.ts, whose discovery and JWKS routes Convex requires (Convex docs), but that jku, x5u and jwk headers are ignored is only from source at d7c94a2, not matched to the running image (inherited, unverified); a forged-token probe is tracked in Layer 4.",
     evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN", CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC],
   },
   "9.2.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Convex refuses a Clerk JWT past exp (P17: refused 5 s after), but its OIDC verifier has no nbf check (source at d7c94a2 and openidconnect b83c7e2, not matched to the running image); production note: an upstream nbf check, or confirm hosted Convex.",
     evidence: ["docs/spike/layer0-results.md#P17", CONVEX_AUTH_SRC, OIDC_VERIFIER_SRC],
   },
   "9.2.2": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Convex takes any JWT from Clerk's issuer with aud 'convex', and LendLoop adds only the sts check; that no other Clerk token type (such as a JWT template) carries that audience was not checked (inherited, unverified); listing them is tracked in Layer 4.",
     evidence: [AUD_CONVEX, "convex/lib/authz.ts#isActiveSession"],
@@ -1269,6 +1345,7 @@ export const MATRIX: Record<string, Row> = {
   // LendLoop is not an authorization server or OpenID provider: 10.4, 10.6 and 10.7 are N/A.
   "10.1.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop sends the Clerk JWT only to the Next server (cookie) and Convex (bearer) and can't fetch Google's tokens (shared dev credentials), but the JWT is script-readable, the 3.3.4 gap accepted with the choice of Clerk (spec §6.9).",
     evidence: [
@@ -1279,12 +1356,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "10.1.2": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Clerk, as Google's OAuth client, runs the whole Google flow on its hosted pages; whether it binds the answer to the browser with state, nonce or PKCE is not documented for social connections or probed (inherited, unverified); production note.",
     evidence: [CLERK_SOCIAL],
   },
   "10.2.1": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Google sign-in's code flow is Clerk's, and Clerk's social-connection docs don't say it uses PKCE or state against request forgery, nor was it probed (inherited, unverified); tracked in the production note with the app's own Google client.",
     evidence: [CLERK_SOCIAL],
@@ -1319,12 +1398,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "10.3.4": {
     status: "gap",
+    cause: "app",
     reason:
       "LendLoop requires MFA, but Convex strips Clerk's fva claim, so it checks only that the session is active, not which factors or how recently (R22; compensating controls in sessions.md); the probe is tracked in Layer 4.",
     evidence: ["convex/lib/authz.ts#isActiveSession", CONVEX_IDENTITY, "docs/security/sessions.md#The fva gap"],
   },
   "10.3.5": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Clerk's session JWT is a bearer token, bound to no sender by DPoP or mTLS; its 60 s lifetime (P17) limits replay, and the residual is tracked in the production note.",
     evidence: ["docs/spike/layer0-results.md#P17"],
@@ -1347,24 +1428,28 @@ export const MATRIX: Record<string, Row> = {
   "10.4.16": { status: "N/A", reason: "LendLoop authenticates no OAuth clients; it is not an authorization server (spec §7).", evidence: [NOT_AS] },
   "10.5.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Clerk's check of the nonce in Google's ID token is undocumented and unprobed (inherited, unverified; production note), and Clerk's session JWT carries no nonce, so a captured one replays at Convex until exp, up to 60 s (P17).",
     evidence: [CLERK_SOCIAL, "docs/spike/layer0-results.md#P17"],
   },
   "10.5.2": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop keys users on the issuer and subject of Clerk's token, but Clerk joins a Google sign-in to an existing account by a matching verified email (Clerk docs), a claim that can be reassigned; tracked in the production note.",
     evidence: ["convex/lib/authz.ts#identity.tokenIdentifier", CLERK_LINKING],
   },
   "10.5.3": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Convex requires each token's iss to equal the configured domain and finds keys through its discovery (Convex docs; source at d7c94a2, not matched to the running image), but how Clerk loads Google's metadata is undocumented (inherited, unverified); production note.",
     evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN", CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC],
   },
   "10.5.4": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Convex requires aud to equal its applicationID 'convex' (Convex docs; P5), but whether Clerk checks the aud of Google's ID tokens against its client ID is undocumented (inherited, unverified); tracked in the production note.",
     evidence: [AUD_CONVEX, CONVEX_CUSTOM_AUTH, "docs/spike/layer0-results.md#P5"],
@@ -1387,12 +1472,14 @@ export const MATRIX: Record<string, Row> = {
   // document backs them, so no inherited row rests on them, and an undocumented platform internal is "inherited, unverified".
   "11.1.1": {
     status: "gap",
+    cause: "app",
     reason:
       "secrets-and-rotation.md gives each key's generation, storage, holders (each HMAC key only in the two services using it and the host's .env), rotation and revocation, but maps to no standard such as NIST SP 800-57 and rotation is a manual cut-over; both tracked in Layer 4.",
     evidence: [`${SECRETS}#This is the cut-over the scripts allow today`, `${SECRETS}#Each is held in three places`, KEY_ROTATION],
   },
   "11.1.2": {
     status: "gap",
+    cause: "app",
     reason:
       "crypto-inventory.md lists every key, algorithm and certificate seen, each LendLoop key's allowed use and protected data, and an update rule, but what Convex does with INSTANCE_SECRET and what n8n's internal keys protect are undocumented (inherited, unverified); production note.",
     evidence: [
@@ -1404,36 +1491,42 @@ export const MATRIX: Record<string, Row> = {
   },
   "11.1.3": {
     status: "gap",
+    cause: "app",
     reason:
       "The inventory comes from a manual search of the code, workflows and running images; no automated discovery finds a cryptographic call it does not list (the docs checker catches only removed ones), tracked in Layer 4 as a CI check of crypto APIs against the inventory.",
     evidence: [`${INV}#nothing yet detects a new cryptographic call that the table does not list`],
   },
   "11.1.4": {
     status: "gap",
+    cause: "app",
     reason:
       "The inventory is kept, and the signed body's v and keyId fields leave room to change the HMAC, but no documented plan covers a move to new or post-quantum standards, including the RS256 and TLS that Clerk and the hosts control; tracked in Layer 4.",
     evidence: [`${INV}#Update this table in the same change`, "convex/lib/signing.ts#export type Envelope = { v: 1; keyId: string"],
   },
   "11.2.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop implements no primitive: it calls Web Crypto in Convex, Node's crypto in n8n and the openssl CLI, but which library backs Convex's Web Crypto is undocumented (inherited, unverified; P3 shows only correct HMAC results); tracked in the production note.",
     evidence: ["convex/lib/signing.ts#crypto.subtle.importKey", "docs/spike/layer0-results.md#P3", "scripts/gen-secrets.sh#openssl rand -hex 32"],
   },
   "11.2.2": {
     status: "gap",
+    cause: "app",
     reason:
       "Signed bodies carry a version and key ID, and n8n can rotate its data keys, but the key IDs are fixed (c2n-1, n2c-1) and only the current key verifies, and changing the algorithm means changing Convex and every workflow at once; key rotation and signing v2 are tracked in Layer 4.",
     evidence: ["scripts/setup-automation.sh#The workflows pin these IDs", "tasks/todo.md#signing v2 with key rotation", N8N_ROTATE_DOC],
   },
   "11.2.3": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop's HMAC keys carry 256 bits and its nonces 128, and n8n uses AES-256, but Clerk signs the session JWTs Convex accepts with a 2048-bit RSA key (its JWKS, 2026-12-03), about 112 bits where 11.2.3 asks RSA 3072 for 128; tracked in the production note.",
     evidence: [INV_RS256, APPENDIX_C],
   },
   "11.2.4": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop's own checks compare in constant time (crypto.subtle.verify in Convex, timingSafeEqual in n8n, both pinned by tests), but Convex's admin-key check, n8n's runner token and sessions, Postgres SCRAM and the primitives have undocumented timing (inherited, unverified); production note.",
     evidence: [
@@ -1445,6 +1538,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "11.2.5": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop's signing fails closed (an empty key or bad header verifies false; callers get generic replies), but members can send Convex chosen pagination cursors that it decrypts under its instance key, and Convex's and n8n's failure handling is undocumented (inherited, unverified); production note.",
     evidence: [
@@ -1459,36 +1553,42 @@ export const MATRIX: Record<string, Row> = {
   },
   "11.3.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop encrypts nothing and uses no ECB, but the session JWTs Convex accepts are RS256, whose PKCS#1 v1.5 padding Appendix C disallows (Clerk offers only RS256 here), and the mode and padding of Convex's instance-key cipher are undocumented (inherited, unverified); production note.",
     evidence: [INV_RS256, APPENDIX_C, AUD_CONVEX, INV_CONVEX],
   },
   "11.3.2": {
     status: "gap",
+    cause: "vendor",
     reason:
       "n8n stores LendLoop's credentials with AES-256-GCM (running image, 2026-12-03), but keeps a callable AES-CBC path, legacy in Appendix C, for older records, and the cipher behind Convex's INSTANCE_SECRET is undocumented (inherited, unverified); tracked in the production note.",
     evidence: [INV_GCM, INV_CBC, INV_CONVEX, "convex/retention.ts#the instance key that encrypts", N8N_KEY_DOC, APPENDIX_C],
   },
   "11.3.3": {
     status: "gap",
+    cause: "vendor",
     reason:
       "n8n's credential records use AES-256-GCM, which is authenticated (running image, 2026-12-03), but its legacy CBC path has no MAC, and how Convex protects what it derives from INSTANCE_SECRET is undocumented (inherited, unverified); tracked in the production note.",
     evidence: [INV_GCM, INV_CBC, INV_CONVEX],
   },
   "11.3.4": {
     status: "gap",
+    cause: "vendor",
     reason:
       "n8n derives each credential record's GCM key and IV with HKDF from a fresh random salt (running image, 2026-12-03), but Convex's use of INSTANCE_SECRET is undocumented (inherited, unverified), tracked in the production note; LendLoop's own nonces are replay tokens, not IVs.",
     evidence: [INV_GCM, INV_CONVEX],
   },
   "11.3.5": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Every encryption seen is AEAD rather than an encryption-plus-MAC pair (n8n's credentials and Next's Server Actions key use AES-GCM), but whether Convex's instance-key cipher pairs encryption with a MAC, and in which order, is undocumented (inherited, unverified); production note.",
     evidence: [INV_GCM, `${INV}#for the arguments Next.js binds into server actions' closures`, INV_CONVEX],
   },
   "11.4.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop's HMAC and n8n's key derivation use SHA-256, but Clerk's TOTP is HMAC-SHA1 (Appendix C: legacy, not for HMAC) and n8n's legacy CBC path still derives keys with MD5, which no cryptographic use may; both vendor code, tracked in the production note.",
     evidence: [
@@ -1500,24 +1600,28 @@ export const MATRIX: Record<string, Row> = {
   },
   "11.4.2": {
     status: "gap",
+    cause: "app",
     reason:
       "LendLoop stores no password; Clerk holds users' passwords but documents no hashing on the pages checked (inherited, unverified), and n8n's Postgres role uses SCRAM-SHA-256 at 4,096 iterations, below Appendix C's 600,000 (its password is 192 random bits); production note.",
     evidence: [CLERK_PASSWORDS, `${INV}#SCRAM-SHA-256 with 4,096 iterations`, APPENDIX_C],
   },
   "11.4.3": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Every hash seen in signatures and integrity checks is SHA-256 (LendLoop's HMAC, Clerk's RS256, n8n's HKDF and key wrap, image digests), but how Convex authenticates what it derives from INSTANCE_SECRET is undocumented (inherited, unverified); production note.",
     evidence: ["convex/lib/signing.ts#{ name: \"HMAC\", hash: \"SHA-256\" }", INV_RS256, INV_CONVEX],
   },
   "11.4.4": {
     status: "gap",
+    cause: "app",
     reason:
       "LendLoop's keys are 256 random bits, not derived from passwords, but Postgres SCRAM derives n8n's login keys from its password with PBKDF2-HMAC-SHA-256 at 4,096 iterations, below Appendix C's 600,000 (the password is 192 random bits); tracked in the production note.",
     evidence: ["scripts/gen-secrets.sh#n8n_encryption_key=$(openssl rand -hex 32)", `${INV}#SCRAM-SHA-256 with 4,096 iterations`, APPENDIX_C],
   },
   "11.5.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop's keys come from openssl rand (192 to 256 bits), n8n's nonces from Node's randomBytes and Clerk's CSP nonce from getRandomValues (16 bytes each), but Convex's generator and the secrets n8n and Clerk mint (session and signing keys) are undocumented (inherited, unverified); production note.",
     evidence: [
@@ -1530,30 +1634,35 @@ export const MATRIX: Record<string, Row> = {
   },
   "11.5.2": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Nonces and keys come from OpenSSL's generator (n8n's randomBytes, the openssl CLI) and the Convex runtime's getRandomValues, but which generator backs Convex's is undocumented and none was checked under heavy demand (inherited, unverified); production note.",
     evidence: ["convex/lib/signing.ts#crypto.getRandomValues(new Uint8Array(16))"],
   },
   "11.6.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Keys come from openssl rand, an approved generator, but the only signatures LendLoop relies on, the session JWTs Convex accepts, are RS256 (RSASSA-PKCS1-v1_5, 2048-bit key), which Appendix C disallows; Clerk offers only RS256 here, tracked in the production note.",
     evidence: [INV_RS256, APPENDIX_C, "scripts/gen-automation-keys.sh#c2n_key=$(openssl rand -hex 32)"],
   },
   "11.6.2": {
     status: "gap",
+    cause: "hosting",
     reason:
       "LendLoop runs no key exchange of its own and nothing local uses TLS; the only TLS, to Clerk, negotiated X25519 with ECDSA certificates (openssl s_client, 2026-12-03), and production TLS parameters are a hosting setting, tracked in the production note.",
     evidence: [`${INV}#negotiated X25519`],
   },
   "11.7.1": {
     status: "gap",
+    cause: "hosting",
     reason:
       "No memory encryption: keys and personal data sit in plain process memory in Convex, n8n and Node.js on an ordinary Docker host; confidential computing is a hosting choice, on spec §7's known-gaps list for the production note.",
     evidence: [`${SPEC}#11.7.1 (memory encryption)`],
   },
   "11.7.2": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Processing is minimized (n8n gets only the fields each email needs, the overdue reply five fields, and successful n8n runs are not kept), but nothing is encrypted after use: Convex, Postgres and Mailpit store plain data; tracked in the production note.",
     evidence: [
@@ -1568,12 +1677,14 @@ export const MATRIX: Record<string, Row> = {
   // spec §7's 12.3.x gap, with an optional Caddy internal CA in Layer 4.
   "12.1.1": {
     status: "gap",
+    cause: "hosting",
     reason:
       "LendLoop serves no TLS: the app, Convex and n8n answer plain HTTP on 127.0.0.1, so TLS versions are the production hosts' setting (the Next.js host and Convex), unverified and tracked in the production note.",
     evidence: ["README.md#All ports bind to 127.0.0.1 only.", "docker-compose.yml#CONVEX_CLOUD_ORIGIN: http://127.0.0.1"],
   },
   "12.1.2": {
     status: "gap",
+    cause: "hosting",
     reason:
       "No TLS is served locally, so no cipher suites are configured; suite choice, order and forward secrecy at L3 depend on the production hosts (the Next.js host and Convex), unverified and tracked in the production note.",
     evidence: ["README.md#All ports bind to 127.0.0.1 only."],
@@ -1585,52 +1696,61 @@ export const MATRIX: Record<string, Row> = {
   },
   "12.1.4": {
     status: "gap",
+    cause: "hosting",
     reason: "No TLS is served locally, so there is nothing to staple; OCSP stapling is a hosting setting, on spec §7's known-gaps list for the production note.",
     evidence: [`${SPEC}#12.1.4 and 12.1.5 (OCSP stapling and ECH; hosting-level)`],
   },
   "12.1.5": {
     status: "gap",
+    cause: "hosting",
     reason: "No TLS is served locally; Encrypted Client Hello is a hosting and DNS setting, on spec §7's known-gaps list for the production note.",
     evidence: [`${SPEC}#12.1.4 and 12.1.5 (OCSP stapling and ECH; hosting-level)`],
   },
   "12.2.1": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Locally the browser reaches the app and Convex over plain http and ws on 127.0.0.1, with HTTPS only to Clerk; HTTPS with no fallback (and HSTS, 3.4.1) is the production hosts' job, tracked in the production note.",
     evidence: ["lib/csp.ts#origin.replace(/^http/, \"ws\")", "README.md#All ports bind to 127.0.0.1 only."],
   },
   "12.2.2": {
     status: "gap",
+    cause: "hosting",
     reason:
       "LendLoop has no certificate locally; Clerk's hosts present publicly trusted ECDSA certificates (Google Trust Services, openssl s_client 2026-12-03), and the app's and Convex's production certificates are hosting settings, tracked in the production note.",
     evidence: [`${INV}#presented ECDSA certificates from Google Trust Services`],
   },
   "12.3.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Calls to Clerk use HTTPS, but the Next.js server reaches Convex over plain HTTP, and inside compose Convex and n8n, n8n and Postgres (ssl off), n8n and Mailpit (SMTP) and the runners use plaintext; /n8n/overdue's reply is unsigned too (carry 19); Layer 4 (optional Caddy CA), production note.",
     evidence: [INV_CARRY19, ".env.local.example#NEXT_PUBLIC_CONVEX_URL=http://127.0.0.1", "n8n/workflows/lendloop-overdue.json#http://convex-backend:3211/n8n/overdue", "scripts/setup-automation.sh#\"secure\": false", CADDY, TLS_INSIDE],
   },
   "12.3.2": {
     status: "gap",
+    cause: "unverified",
     reason:
       "The Next.js server reaches Clerk with Node's fetch and nothing in the repo turns off certificate checks, but whether the Convex backend validates Clerk's certificate when it loads the JWKS is unverified (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN"],
   },
   "12.3.3": {
     status: "gap",
+    cause: "app",
     reason:
       "Every internal HTTP hop is plain: Convex to the n8n webhook, n8n to Convex's /n8n/* routes (signed requests, unsigned replies such as /n8n/overdue's borrower list, carry 19); spec §7's 12.3.x gap, tracked in Layer 4 (optional Caddy CA) and the production note.",
     evidence: ["convex/lib/outbox.ts#plain http to the host", INV_CARRY19, CADDY, TLS_INSIDE],
   },
   "12.3.4": {
     status: "gap",
+    cause: "app",
     reason:
       "No internal TLS exists, so no internal certificate is trusted or pinned; an internal CA trusted only by the services is the optional Caddy item in Layer 4, and the production setup goes in the production note (spec §7, 12.3.x).",
     evidence: [CADDY, TLS_INSIDE],
   },
   "12.3.5": {
     status: "gap",
+    cause: "app",
     reason:
       "Convex and n8n authenticate each request with HMAC per direction plus a nonce and ±300 s window (Convex stores nonces), but with shared keys, not PKI or TLS client auth; Postgres uses a password, the runners a shared token, Mailpit nothing; Layer 4, production note.",
     evidence: ["convex/lib/signing.ts#export async function verifySignature", "convex/lib/functions.ts#const NONCE_TTL_MS = 2 * WINDOW_MS", CADDY, TLS_INSIDE],
@@ -1640,18 +1760,21 @@ export const MATRIX: Record<string, Row> = {
   // 2026-12-03 against the local stack and `next dev`, not `next start`.
   "13.1.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Spec §6.1 and the crypto inventory's transport row name the hops between LendLoop's services, but no one document lists every communication need, including Clerk's third parties (Google, Cloudflare), and states that users supply no destination; tracked in Layer 4.",
     evidence: [`${SPEC}#6.1 Components and trust boundaries`, `${INV}#Every published port binds to 127.0.0.1.`],
   },
   "13.1.2": {
     status: "gap",
+    cause: "app",
     reason:
       "No document gives a connection limit for any service (Convex, n8n, Postgres, SMTP, Clerk) or what happens when it is reached; only per-run caps exist (outbox sweep 25 rows a minute, overdue list 200 loans); tracked in Layer 4.",
     evidence: ["convex/lib/outbox.ts#export const SWEEP_BATCH = 25"],
   },
   "13.1.3": {
     status: "gap",
+    cause: "app",
     reason:
       "Convex to n8n has a 60 s fetch timeout, five backoff steps with jitter and 120 s and 600 s leases (spec §6.6), and n8n's signed calls retry 3 or 5 times at most 5 s apart, but Clerk, Postgres and SMTP have no documented timeouts or release rules, and 60 s isn't short; Layer 4.",
     evidence: ["convex/lib/outbox.ts#export const FETCH_TIMEOUT_MS = 60_000", `${SPEC}#Failures retry with exponential backoff and jitter`],
@@ -1664,12 +1787,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "13.2.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Next.js calls Convex with the user's own short-lived JWT and Convex and n8n sign each request with a fresh nonce, but on unchanging keys, and the Postgres password, runner token, Clerk secret key and admin key are static (Mailpit takes none); Layer 4 (key rotation), production note.",
     evidence: ["app/(signed-in)/admin/actions.ts#{ token }", "convex/lib/signing.ts#export async function verifySignature", KEY_ROTATION],
   },
   "13.2.2": {
     status: "gap",
+    cause: "app",
     reason:
       "n8n reaches Convex only through narrow service routes (8.3.3), but n8n's Postgres role is a superuser (the image makes POSTGRES_USER one), and the Clerk secret key and Convex admin key carry full rights; Layer 4 (a non-superuser n8n role), production note.",
     evidence: ["docker-compose.yml#POSTGRES_USER: n8n", PG_IMAGE_DOC, `${SPEC}#**Service subject (8.3.3).**`, `${SECRETS}#Superuser access to n8n's database`],
@@ -1687,6 +1812,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "13.2.4": {
     status: "gap",
+    cause: "app",
     reason:
       "Convex functions fetch only the n8n webhook (webhookUrl checks every delivery) and the workflows call only Convex's /n8n/ routes and Mailpit (tested), but the Next.js server's calls and container egress follow no allowlist; an egress allowlist is tracked in the production note.",
     evidence: [
@@ -1698,18 +1824,21 @@ export const MATRIX: Record<string, Row> = {
   },
   "13.2.5": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Convex's delivery fetch is held to plain http to host n8n with no credentials, query or fragment and refuses redirects, and n8n's HTTP nodes never follow redirects, but the Next.js server has no such list; tracked in the production note (egress allowlist).",
     evidence: ["convex/lib/outbox.ts#u.hostname === \"n8n\"", "convex/outbox.ts#redirect: \"manual\""],
   },
   "13.2.6": {
     status: "gap",
+    cause: "app",
     reason:
       "With no documented per-connection settings (13.1.2) there is nothing to follow; the code's own settings (60 s fetch timeout, outbox backoff, n8n retries) match spec §6.6 but are not a per-service configuration; tracked in Layer 4.",
     evidence: ["convex/lib/outbox.ts#export const FETCH_TIMEOUT_MS = 60_000"],
   },
   "13.3.1": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Secrets sit in .env (mode 600), .env.local, the Convex env and n8n's encrypted credentials, never in source (tests and gitleaks check), but no vault or HSM creates, guards or destroys them, on spec §7's known-gaps list for the production note.",
     evidence: [
@@ -1721,6 +1850,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "13.3.2": {
     status: "gap",
+    cause: "app",
     reason:
       "Compose passes each container only the secrets it names and n8n's Code nodes can't read env, but one .env holds every compose secret, .env.local (Clerk secret key, admin key) is left at mode 644, and any Convex function reads every env var; Layer 4 (mode 600), production note (vault).",
     evidence: [
@@ -1733,54 +1863,63 @@ export const MATRIX: Record<string, Row> = {
   },
   "13.3.3": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Every cryptographic operation runs in ordinary processes with the key in memory (the Convex runtime, n8n's Node.js, the openssl CLI), not in a vault or HSM, on spec §7's known-gaps list for the production note.",
     evidence: [`${INV}#every cryptographic operation runs inside the Convex, n8n, Node.js or openssl process`, `${SPEC}#13.3.3 (crypto in an isolated security module)`],
   },
   "13.3.4": {
     status: "gap",
+    cause: "app",
     reason:
       "No secret expires: rotation is manual, by the steps in secrets-and-rotation.md, and the HMAC keys can't overlap (fixed key IDs, current key only); scheduled rotation with a previous-key window is tracked in Layer 4.",
     evidence: [`${SECRETS}#So a new key reuses the old key ID, and the two can never be valid at once.`, KEY_ROTATION],
   },
   "13.4.1": {
     status: "gap",
+    cause: "app",
     reason:
       ".git is never served (on next dev /.git/HEAD and /.git/config gave 404; Convex gets bundled functions only), but locally Next.js runs from the git checkout, which it can read; Layer 4 (run it from a container of build output only), production note (ship build output).",
     evidence: [OBSERVED, "README.md#npm run build && npm run start"],
   },
   "13.4.2": {
     status: "gap",
+    cause: "app",
     reason:
       "Convex redacts errors to clients (REDACT_LOGS_TO_CLIENT) and n8n's diagnostics are off, but the README's local run is next dev, and production modes (next start on a host, Convex's hosted service) are hosting settings, unverified; tracked in the production note.",
     evidence: ["docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"", "docker-compose.yml#N8N_DIAGNOSTICS_ENABLED: \"false\"", "README.md#npm run dev"],
   },
   "13.4.3": {
     status: "gap",
+    cause: "unverified",
     reason:
       "No directory is listed: on next dev /public/, /_next/ and /_next/static/ answer 404, and Convex and n8n serve no file tree, but next start and the production host were not checked and Next.js documents no such guarantee; an E2E check is tracked in Layer 4.",
     evidence: [OBSERVED],
   },
   "13.4.4": {
     status: "gap",
+    cause: "app",
     reason:
       "Nothing echoes TRACE locally (Convex and Mailpit 405, n8n 404, next dev 500, the Convex dashboard renders its page), but Next.js and the dashboard don't refuse it and production fronts are unverified; tracked in Layer 4 with 4.1.4's method handling.",
     evidence: [OBSERVED],
   },
   "13.4.5": {
     status: "gap",
+    cause: "app",
     reason:
       "Convex's metrics endpoint is off and n8n's /metrics answers 404, but n8n's Swagger UI and OpenAPI file and Mailpit's /api/v1/swagger.json answer 200 without sign-in (localhost only); disabling n8n's and putting Mailpit behind a login are tracked in Layer 4.",
     evidence: ["docker-compose.yml#DISABLE_METRICS_ENDPOINT: \"true\"", OBSERVED],
   },
   "13.4.6": {
     status: "gap",
+    cause: "app",
     reason:
       "Next.js gives every page its version (16.4.6) as window.next.version, which no setting removes, n8n's editor page names n8n@3.4.1 and Mailpit's API v1.34.1 (both localhost only); production note (a vendor shortfall for Next; keep n8n and Mailpit off public networks).",
     evidence: ["node_modules/next/dist/client/app-bootstrap.js#const version = \"16.4.6\"", "next.config.ts#poweredByHeader: false", OBSERVED],
   },
   "13.4.7": {
     status: "gap",
+    cause: "app",
     reason:
       "Next.js serves any file placed in public/ (only SVGs today) and its build output under /_next/static, with no configured extension allowlist; an allowlist is tracked in Layer 4.",
     evidence: ["public/next.svg"],
@@ -1802,6 +1941,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "14.2.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop sends tokens and personal data only in headers and bodies (Convex auth, signed POST bodies, a query-free webhook URL), but Clerk's handshake redirect puts the session token, and on dev the dev-browser token, in a URL query (installed source); production note.",
     evidence: [
@@ -1813,6 +1953,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "14.2.2": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Signed-in pages and / are no-store and no proxy or CDN sits in front of the app locally, but Convex keeps query results in its own server cache, purged on rules not checked here (Layer 4), and a production CDN is unverified (production note).",
     evidence: ["next.config.ts#Signed-in pages must never be cached (ASVS 14.3.2)", "tests/e2e/headers.spec.ts#signed-in /tools response is no-store", `${LOGS}#Cached queries leave no allow line (carry 2)`],
@@ -1830,18 +1971,21 @@ export const MATRIX: Record<string, Row> = {
   },
   "14.2.4": {
     status: "gap",
+    cause: "app",
     reason:
       "Retention and minimal payloads run as data-classification.md sets them (tested), but its access and logging rules only in part (Mailpit, Postgres, Convex's argument echo) and its encryption rules not at all: unencrypted volumes, plain compose hops; production note, Layer 4.",
     evidence: [`${DC}#Where the rules are not met locally`, NO_PII_LOGS, "tests/unit/compose-retention.test.ts#retention outside Convex"],
   },
   "14.2.5": {
     status: "gap",
+    cause: "hosting",
     reason:
       "No cache sits in front of the app locally, signed-in pages are no-store and a missing file answers 404 (tested for /missing.png), but no cache is set to store only expected content types and a production CDN's rules are unverified; production note.",
     evidence: ["tests/e2e/headers.spec.ts#responses the proxy skips carry the fallback CSP and nosniff", "next.config.ts#Signed-in pages must never be cached (ASVS 14.3.2)"],
   },
   "14.2.6": {
     status: "gap",
+    cause: "app",
     reason:
       "Queries return field-by-field DTOs with no email and n8n gets only the §6.7 fields (tested), but n8n shows failed runs' full payloads to its owner for up to about 170 h (accepted, R16) and Mailpit's sign-in-free UI every email; Layer 4 (Mailpit login).",
     evidence: [
@@ -1854,6 +1998,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "14.2.7": {
     status: "gap",
+    cause: "app",
     reason:
       "A daily job deletes or anonymizes every Convex table on spec §6.8's schedule and n8n runs and Mailpit age out (tested), but Clerk accounts of automatically anonymized users are never deleted and annotated n8n runs are never pruned; Layer 4.",
     evidence: [
@@ -1866,6 +2011,7 @@ export const MATRIX: Record<string, Row> = {
   "14.2.8": { status: "N/A", reason: "LendLoop accepts no user-submitted file, so there is no file metadata to strip (V5 is N/A).", evidence: [] },
   "14.3.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Menu and suspended-panel sign-outs reach /signed-out: Clear-Site-Data \"cache\", \"storage\" and a full load (storage, heap cleared in Chromium E2E, menu path). Not covered: expiry, ban, no server; MFA-setup link; other tabs; cache effect; other browsers; cross-site visits clear storage only; Layer 4.",
     evidence: [
@@ -1877,6 +2023,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "14.3.2": {
     status: "gap",
+    cause: "app",
     reason:
       "Next.js sends no-store on signed-in pages, their redirects, / and /signed-out, and /n8n/* replies carry it (tested), but Mailpit's API, which lists every email's recipients, sends no Cache-Control and n8n's signed-in API was not checked; Layer 4.",
     evidence: [
@@ -1889,6 +2036,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "14.3.3": {
     status: "gap",
+    cause: "vendor",
     reason:
       "LendLoop's code writes no browser storage and the Convex client keeps results in memory, but Clerk's script keeps a bot-protection token and what is inferred to be a persistent visitor id in localStorage beside its session cookies (E2E storage state); production note.",
     evidence: [`${DC}#Browser storage after sign-in`],
@@ -1904,12 +2052,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.1.2": {
     status: "gap",
+    cause: "app",
     reason:
       "package-lock.json pins all 540 npm packages with integrity hashes, all from registry.npmjs.org, and compose pins each image by digest, but no SBOM lists what the images bundle; tracked in Layer 4 (SBOM).",
     evidence: ["package-lock.json", `${RISKY}#All 540 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
   },
   "15.1.3": {
     status: "gap",
+    cause: "app",
     reason:
       "README §8 and spec §6.6 document the per-run caps (outbox 25 a minute, overdue list 200, retention 500 a pass) and the 60 s delivery timeout, but no document lists every resource-heavy function with its defence, such as the unbounded overdue scan; Layer 4.",
     evidence: ["README.md#Each table step deletes at most 500 rows per transaction.", `${SPEC}#Per-run caps: outbox sweep 25 rows a minute`, "convex/n8n.ts#shortcut: the scan is unbounded"],
@@ -1928,12 +2078,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.2.1": {
     status: "gap",
+    cause: "app",
     reason:
       "npm audit finds no advisory in the lockfile (none at any severity on 2026-12-03; CI fails on high, weekly too), but no image or the unpinned Clerk script is ever scanned, so whether they meet the time frames is unknown; Layer 4 (image scanning).",
     evidence: [`${RISKY}#reported 0 vulnerabilities at every severity`, ".github/workflows/ci.yml#npm audit --audit-level=high", `${RISKY}#no image was scanned for known vulnerabilities`],
   },
   "15.2.2": {
     status: "gap",
+    cause: "app",
     reason:
       "Every user and admin mutation is rate-limited, every job is capped per run and /n8n/* bodies stop at 16 KiB, but queries and /n8n/* are not limited (2.4.1) and the overdue list scan is unbounded; production note (edge limits), Layer 4 (the scan).",
     evidence: [
@@ -1944,6 +2096,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.2.3": {
     status: "gap",
+    cause: "app",
     reason:
       "Convex deploys only wrapper-built functions and no test code (tested), but the README runs next dev, the overdue workflow keeps a Manual Trigger for tests, n8n serves its API docs and Mailpit is a dev tool; production note (next start, no Mailpit), Layer 4 (API docs).",
     evidence: [
@@ -1955,12 +2108,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.2.4": {
     status: "gap",
+    cause: "app",
     reason:
       "All 540 npm packages resolve to registry.npmjs.org with integrity hashes, CI checks registry signatures and no internal package name exists to confuse, but what the images bundle, pinned only by image digest, was never inventoried; Layer 4 (SBOM).",
     evidence: [".github/workflows/ci.yml#npm audit signatures", `${RISKY}#All 540 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
   },
   "15.2.5": {
     status: "gap",
+    cause: "app",
     reason:
       "n8n's Code nodes run in a separate runner container (no env, only crypto, no code generation) and each service is its own container on localhost-only ports, but the compose network is flat, n8n's database role is a superuser and the admin key runs anything; Layer 4, production note.",
     evidence: [
@@ -1982,6 +2137,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.3.2": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Convex's delivery fetch refuses redirects and n8n's HTTP nodes never follow them (tested), but the Next.js server's Clerk and Convex SDK calls use fetch's default and follow them (installed sources set no option), to fixed vendor hosts; production note (egress allowlist).",
     evidence: ["convex/outbox.ts#redirect: \"manual\"", "tests/unit/workflow-exports.test.ts#every HTTP Request is a signed raw POST to a Convex /n8n/ route that never follows redirects"],
@@ -1999,12 +2155,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.3.4": {
     status: "gap",
+    cause: "hosting",
     reason:
       "The / limit keys on the first x-forwarded-for hop, which a client can spoof without a proxy that overwrites it, and requests with no header share one bucket; only the Convex backend's access log records an address; production note (edge or WAF limit).",
     evidence: ["lib/publicLimit.ts#so this limit can be bypassed by spoofing the header", "README.md#Production needs an edge or WAF limit."],
   },
   "15.3.5": {
     status: "gap",
+    cause: "app",
     reason:
       "Every entry point checks runtime types (Convex validators, n8n field checks) under strict TypeScript, and a search finds no loose == or != in the code or the n8n Code nodes, but no lint rule enforces strict equality; Layer 4 (eqeqeq).",
     evidence: ["tsconfig.json#\"strict\": true", "convex/lib/routeFields.ts#strict positive checks"],
@@ -2034,6 +2192,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.4.2": {
     status: "gap",
+    cause: "app",
     reason:
       "Each check and its effect run in one serializable Convex mutation, and n8n's claim re-checks deliverability in the transaction that takes the row, but n8n mails the address it was given before the claim (R78); Layer 4 (the claim reply carries the address).",
     evidence: [
@@ -2055,6 +2214,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.4.4": {
     status: "gap",
+    cause: "unverified",
     reason:
       "Per-user rate limits and per-run caps keep one user or job from monopolizing Convex, but how self-hosted Convex and n8n's runner share their threads between requests is undocumented and unprobed (inherited, unverified); Layer 4 (source at 4133a70, runner concurrency), production note.",
     evidence: ["convex/lib/limits.ts#export const RATE_LIMITS", "convex/lib/outbox.ts#export const SWEEP_BATCH = 25"],
@@ -2064,18 +2224,21 @@ export const MATRIX: Record<string, Row> = {
   // carries 1, 2, 18 and 23. LendLoop's function log lines live only in the backend's bounded log window.
   "16.1.1": {
     status: "gap",
+    cause: "app",
     reason:
       "logging-inventory.md gives each layer's events, format, place, use, readers and retention (Next.js, Convex's function logs, the audit table, container output, n8n, the browser), but what Clerk records and how long it keeps it was not checked; Layer 4.",
     evidence: [`${LOGS}#Summary`, `${LOGS}#Observed on the running stack (2026-12-03)`],
   },
   "16.2.1": {
     status: "gap",
+    cause: "app",
     reason:
       "Convex log lines and audit rows carry a UTC time, requestId, function, actor and decision, but function logs hold no source address and the Next.js server writes no line of its own (a 429 on / or a failed Clerk ban leaves none); Layer 4.",
     evidence: [LOG_AT, "tests/convex/wrappers.test.ts#deny log line carries the same requestId as the audit row", `${LOGS}#Not logged:`],
   },
   "16.2.2": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Every timestamp LendLoop writes is UTC (ISO with Z in log lines, epoch ms in audit rows, n8n on GENERIC_TIMEZONE=UTC), but the containers and Next.js use the host's clock, whose synchronization is the host's and unchecked; production note.",
     evidence: [LOG_AT, "docker-compose.yml#GENERIC_TIMEZONE: UTC", `${LOGS}#Clocks and time zones`],
@@ -2088,6 +2251,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "16.2.4": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Convex writes one JSON object per line, sharing requestId with its audit rows and across an /n8n/* request, but n8n, Next.js and Convex's own error lines use other formats and no log processor is in use (16.4.3); production note (Datadog).",
     evidence: [
@@ -2097,6 +2261,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "16.2.5": {
     status: "gap",
+    cause: "app",
     reason:
       "LendLoop's lines log ids and categorical reasons, never a body, email, token, key or nonce (tested), but Convex's own validator errors echo the caller's arguments and admin-written reasons enter audit rows verbatim (carry 8); Layer 4.",
     evidence: [
@@ -2108,12 +2273,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "16.3.1": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Convex logs each call's token outcome (missing, invalid or pending is an authz.deny) and audits a first sign-in, but sign-in happens at Clerk, whose logging of successes, failures and factors was not checked (inherited, unverified); Layer 4.",
     evidence: ["convex/lib/functions.ts#reason: \"session_pending\"", "convex/users.ts#user.first_seen"],
   },
   "16.3.2": {
     status: "gap",
+    cause: "vendor",
     reason:
       "Every decision a function makes is recorded (deny lines, allow lines for queries, audit rows for mutations), but Convex answers cached queries without running them, so those reads leave no allow line (carry 2), short of the L3 clause's every decision; production note.",
     evidence: [
@@ -2124,12 +2291,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "16.3.3": {
     status: "gap",
+    cause: "app",
     reason:
       "Wrapper denies (validation, business rules, rate limits), n8n signature failures and retention are logged as logging-inventory.md defines, and Convex logs its own validator refusals, but a 429 on / and CSP violations are not logged; Layer 4.",
     evidence: [`${LOGS}#Security events`, GENERIC_N8N, CONVEX_ECHO],
   },
   "16.3.4": {
     status: "gap",
+    cause: "app",
     reason:
       "Convex logs every unexpected error by name with its requestId and records failed deliveries and n8n's error reports as automation events, but browser-side errors and the Next.js server's failed Clerk calls are logged nowhere; Layer 4 (client error reporting).",
     evidence: [
@@ -2140,12 +2309,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "16.4.1": {
     status: "gap",
+    cause: "app",
     reason:
       "LendLoop's lines all go through one encoder that escapes every control and format character inside JSON (tested), but Convex's own validator errors echo the caller's arguments outside it and n8n's and Next.js's loggers were not checked; Layer 4.",
     evidence: ["convex/lib/log.ts#The single log encoder (ASVS 16.4.1)", "tests/convex/wrappers.test.ts#escapes the backslash, so the encoding round-trips unambiguously", CONVEX_ECHO],
   },
   "16.4.2": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Audit rows are append-only to every function but the retention job, and reading any log takes the admin key or Docker access, yet holders of either can edit or delete them (dashboard, npx convex import) and no copy leaves the host; production note.",
     evidence: [
@@ -2156,12 +2327,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "16.4.3": {
     status: "gap",
+    cause: "hosting",
     reason:
       "Every log stays on the host or inside the backend and nothing ships them to a separate system, on spec §7's known-gaps list; the production note names Convex log streams to Datadog.",
     evidence: [`${SPEC}#The production note names Convex log streams → Datadog.`, `${LOGS}#No separate log system`],
   },
   "16.5.1": {
     status: "gap",
+    cause: "app",
     reason:
       "The UI and error boundaries show fixed text, /n8n/* answers generic bodies (tested), and Convex hides other errors only because REDACT_LOGS_TO_CLIENT is set (carry 1), but the README's next dev shows stack traces in its overlay; production note (next start).",
     evidence: ["docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"", `${LOGS}#Generic errors to clients (carry 1)`, "app/error.tsx#never error.message", GENERIC_N8N],
@@ -2190,6 +2363,7 @@ export const MATRIX: Record<string, Row> = {
   },
   "16.5.4": {
     status: "gap",
+    cause: "app",
     reason:
       "app/error.tsx, global-error.tsx, Convex's wrappers and n8n's error workflow catch everything and keep each process up, but the browser boundaries record nothing, so a client-side error's details are lost; Layer 4 (client error reporting).",
     evidence: ["app/error.tsx#Last-resort boundary", "app/global-error.tsx#Replaces the root layout when it fails", ROLLBACK],

@@ -2,7 +2,7 @@
 // Regenerate with: UPDATE_DOCS=1 npx vitest run tests/unit/asvs-matrix.test.ts
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { MATRIX, type Row, type Status } from "../security/asvs-matrix";
+import { MATRIX, type Cause, type Row, type Status } from "../security/asvs-matrix";
 
 const ROOT = new URL("../../", import.meta.url);
 const DOC = new URL("docs/security/asvs-matrix.md", ROOT);
@@ -25,6 +25,14 @@ const CHAPTERS = [
   "Security Logging and Error Handling", "WebRTC",
 ];
 const STATUSES: Status[] = ["owned", "inherited", "gap", "N/A"];
+// In priority order: a gap takes the first cause that applies.
+const CAUSES: Cause[] = ["app", "unverified", "vendor", "hosting"];
+const CAUSE_MEANING: Record<Cause, string> = {
+  app: "a change to LendLoop's own code, configuration, compose file, scripts or docs can close at least part of the gap.",
+  unverified: "no repo change is needed if a platform does what it probably does, and a probe or test written in this repo would settle it.",
+  vendor: "the shortfall is in Clerk, Convex, n8n, Next.js, Mailpit or Postgres behaviour that LendLoop can't change from this repo.",
+  hosting: "closing it needs production infrastructure: TLS and certificates, HSTS preload, a CDN, an edge or WAF limit, a vault or HSM, log shipping, or separate hostnames.",
+};
 
 // Fixed by spec §7 and the Layer 3 authoring rules.
 const FIXED_GAP = ["4.4.1", "7.5.3", "3.4.7", "3.3.4", "8.2.4", "11.7.1", "12.1.4", "12.1.5", "13.3.1", "13.3.3", "14.3.1", "16.4.3"];
@@ -59,6 +67,10 @@ function renderMatrixDoc(matrix: Record<string, Row>): string {
   const count = (level: number | null, status: Status) => TSV.filter((r) => (level === null || r.level === level) && matrix[r.id].status === status).length;
   const levelRow = (label: string, level: number | null) =>
     `| ${label} | ${STATUSES.map((s) => count(level, s)).join(" | ")} | ${TSV.filter((r) => level === null || r.level === level).length} |`;
+  const gaps = (level: number | null, cause: Cause | null) =>
+    TSV.filter((r) => (level === null || r.level === level) && matrix[r.id].status === "gap" && (cause === null || matrix[r.id].cause === cause)).length;
+  const causeRow = (label: string, cause: Cause | null) => `| ${label} | ${[1, 2, 3, null].map((l) => gaps(l, cause)).join(" | ")} |`;
+  const status = (row: Row) => (row.status === "gap" ? `gap (${row.cause})` : row.status);
   return [
     "# ASVS 5.0 matrix",
     "",
@@ -68,7 +80,7 @@ function renderMatrixDoc(matrix: Record<string, Row>): string {
     "",
     "- **owned**: LendLoop's own code or configuration does it. Evidence cites the file that enforces it and, where one exists, the test that proves it.",
     "- **inherited**: a platform does it (Clerk, Convex, Next.js, n8n or the browser). Evidence cites a spike probe in `docs/spike/layer0-results.md` or the vendor's documentation.",
-    "- **gap**: not met, or only partly met. The reason says what is covered and where the rest is tracked: Layer 4, the production note, or an accepted decision.",
+    "- **gap**: not met, or only partly met. The reason says what is covered and where the rest is tracked: Layer 4, the production note, or an accepted decision. The Status cell also names the gap's cause (see Gaps by cause): **app** and **unverified** gaps are the ones this repo can still close, in whole or in part; **vendor** and **hosting** gaps are not.",
     "- **N/A**: the feature the requirement is about does not exist in LendLoop (for example file uploads, GraphQL or WebRTC).",
     "",
     "L is the requirement's ASVS level. Evidence is `path#needle`: a file, and text that occurs in it (a symbol or a test title); `tests/unit/asvs-matrix.test.ts` checks that every one resolves. End-to-end evidence comes from Playwright in Chromium only.",
@@ -81,6 +93,17 @@ function renderMatrixDoc(matrix: Record<string, Row>): string {
     levelRow("L2", 2),
     levelRow("L3", 3),
     levelRow("All", null),
+    "",
+    "## Gaps by cause",
+    "",
+    "Each gap takes the first of these causes that applies, in this order:",
+    "",
+    ...CAUSES.map((c) => `- **${c}**: ${CAUSE_MEANING[c]}`),
+    "",
+    "| Cause | L1 | L2 | L3 | All |",
+    "|---|---|---|---|---|",
+    ...CAUSES.map((c) => causeRow(c, c)),
+    causeRow("All gaps", null),
     ...CHAPTERS.flatMap((name, i) => {
       const reqs = TSV.filter((r) => r.id.split(".")[0] === String(i + 1));
       return [
@@ -91,7 +114,7 @@ function renderMatrixDoc(matrix: Record<string, Row>): string {
         "|---|---|---|---|---|---|",
         ...reqs.map((r) => {
           const row = matrix[r.id];
-          return `| ${r.id} | ${r.level} | ${cell(requirement(r.text))} | ${row.status} | ${cell(row.reason)} | ${cell(evidence(row))} |`;
+          return `| ${r.id} | ${r.level} | ${cell(requirement(r.text))} | ${status(row)} | ${cell(row.reason)} | ${cell(evidence(row))} |`;
         }),
       ];
     }),
@@ -143,6 +166,11 @@ describe("ASVS matrix rows", () => {
       expect(e).not.toMatch(/[`|]/); // they would break the rendered code span
       if (!isUrl(e)) expect(resolves(e), e).toBe(true);
     }
+  });
+
+  it.each(ROWS)("%s: a gap row has exactly one cause, and no other row has one", (_id, row) => {
+    if (row.status === "gap") expect(CAUSES).toContain(row.cause);
+    else expect(row).not.toHaveProperty("cause");
   });
 
   it.each(ROWS)("%s: status has the evidence or tracking it needs", (_id, row) => {
