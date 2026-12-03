@@ -21,10 +21,6 @@ const OIDC_VERIFIER_SRC =
   "https://github.com/ramosbugs/openidconnect-rs/blob/b83c7e2d0ed177f6126ae6c60dbda23e1b5bf51b/src/verification/mod.rs";
 const CONVEX_IDENTITY = "https://docs.convex.dev/auth/functions-auth";
 const CONVEX_CUSTOM_AUTH = "https://docs.convex.dev/auth/advanced/custom-auth";
-const CLERK_PASSWORD_INPUT_SRC =
-  "https://github.com/clerk/javascript/blob/f50f48cf3c67807c8def30d4a6d29d6c7bf904d2/packages/ui/src/elements/PasswordInput.tsx";
-const CLERK_ACTIVE_DEVICES_SRC =
-  "https://github.com/clerk/javascript/blob/a1d96f181f0d58d70e0bb2720f30f5bbf2e95a7b/packages/ui/src/components/UserProfile/ActiveDevicesSection.tsx";
 const CLERK_PASSWORD_FORM_SRC =
   "https://github.com/clerk/javascript/blob/63864a8a9262f24b15bd4626b1a49f1dbab83989/packages/ui/src/components/UserProfile/PasswordForm.tsx";
 const CLERK_HOW = "https://clerk.com/docs/guides/how-clerk-works/overview";
@@ -44,6 +40,10 @@ const CLERK_NEW_DEVICE = "https://clerk.com/docs/guides/secure/best-practices/un
 const CLERK_CODES = "https://clerk.com/docs/guides/configure/auth-strategies/sign-up-sign-in-options";
 const CLERK_FAPI_ERRORS = "https://clerk.com/docs/guides/development/errors/frontend-api";
 const NIST_800_63B = "https://pages.nist.gov/800-63-4/sp800-63b.html";
+// C9: probes of Clerk's behaviour on the dev instance (E2E, 2026-12-04), cited by test title; write-up in sessions.md.
+const PROBES = "tests/e2e/clerk-probes.spec.ts";
+const ACCOUNT_PAGE = "tests/e2e/account-page.spec.ts";
+const C9 = "docs/security/sessions.md#Clerk probes (C9)";
 
 // Needles used by several V6–V10 rows.
 const FIRST_FACTORS = "docs/spike/layer0-results.md#first_factors: [oauth_google, password, reset_password_email_code, ticket]";
@@ -462,11 +462,10 @@ export const MATRIX: Record<string, Row> = {
     ],
   },
   "3.3.5": {
-    status: "gap",
-    cause: "unverified",
+    status: "inherited",
     reason:
-      "LendLoop's code writes no cookie, and Clerk's largest, __session, measured about 1,000 bytes for the E2E users on the dev instance, but its name and email claims were not measured at their maximum (inherited, unverified), so the check is tracked in the production note.",
-    evidence: [],
+      "LendLoop writes no cookie; Clerk's largest on its origin, __session, measured 3,548 bytes (name plus value) with the name and email claims at Clerk's caps, in the characters its JSON encodes longest (E2E probe, 2026-12-04), so under 4096.",
+    evidence: [`${PROBES}#3.3.5: Clerk's cookies stay under 4096 bytes`, C9],
   },
   "3.4.1": {
     status: "gap",
@@ -841,32 +840,41 @@ export const MATRIX: Record<string, Row> = {
     evidence: [CLERK_PASSWORDS, "docs/security/sessions.md#Password rules (character composition)"],
   },
   "6.2.6": {
-    status: "gap",
-    cause: "unverified",
+    status: "inherited",
     reason:
-      "Clerk's password field is type=password, masked by default with a show button, but only from source at f50f48c, not matched to the running build, with no doc or probe (inherited, unverified); an E2E check of the hosted form is tracked in Layer 4.",
-    evidence: [CLERK_PASSWORD_INPUT_SRC],
+      "Clerk's hosted sign-in password field is type=password and its Show button turns it to text and back (E2E probe of the running build, 2026-12-04); the account page's new-password and confirm fields are type=password too.",
+    evidence: [
+      `${PROBES}#6.2.6 and 6.2.7: the hosted password field is masked`,
+      `${ACCOUNT_PAGE}#newPassword: "password"`,
+      C9,
+    ],
   },
   "6.2.7": {
-    status: "gap",
-    cause: "unverified",
+    status: "inherited",
     reason:
-      "Clerk's password field has no paste or copy handler, so paste and password managers should work, but only from source at f50f48c, not matched to the running build, with no doc or probe (inherited, unverified); an E2E check is tracked in Layer 4.",
-    evidence: [CLERK_PASSWORD_INPUT_SRC],
+      "A password pasted through the clipboard into Clerk's hosted field fills it and signs in, and the field sets no autocomplete attribute, so autofill is not turned off (E2E probe, 2026-12-04); a real password manager was not run.",
+    evidence: [`${PROBES}#takes a pasted password and does not turn autofill off`, C9],
   },
   "6.2.8": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Clerk refuses a password over its length limit with an error instead of cutting it (Frontend API errors), but whether it changes case or collapses spaces before checking is undocumented (inherited, unverified); a probe is tracked in Layer 4.",
-    evidence: [CLERK_FAPI_ERRORS, CLERK_PASSWORDS],
+      "Clerk refuses changed case or spacing, but at sign-in it ignores input past 72 bytes: with a 72-byte password set, that password plus more characters signs in (E2E probe, 2026-12-04), so the input is cut before it is checked; tracked in the production note.",
+    evidence: [
+      `${PROBES}#6.2.8: changed case or spacing is refused, but sign-in ignores whatever follows a 72-byte password`,
+      C9,
+    ],
   },
   "6.2.9": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Clerk caps passwords by characters and by bytes, and documents neither value, so 64 characters were never shown to be allowed (inherited, unverified); a probe is tracked in Layer 4.",
-    evidence: [CLERK_FAPI_ERRORS],
+      "64 ASCII characters are permitted, but Clerk caps passwords at 72 UTF-8 bytes, so a 64-character password with nine two-byte letters is refused (form_password_size_in_bytes_exceeded; E2E probe, 2026-12-04); tracked in the production note.",
+    evidence: [
+      `${PROBES}#6.2.9: passwords of 64 ASCII characters are permitted`,
+      C9,
+      CLERK_FAPI_ERRORS,
+    ],
   },
   "6.2.10": {
     status: "inherited",
@@ -953,17 +961,25 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.3.8": {
     status: "gap",
-    cause: "app",
+    cause: "vendor",
     reason:
-      "Clerk's enumeration protection is at Bulk, not Strict (Clerk Dashboard, read 2026-12-03), and Clerk says targeted attacks against individual accounts are still possible; an owner decision on Strict is tracked in Layer 4; the reset flow and timing are undocumented (production note).",
-    evidence: [CLERK_ENUMERATION, "docs/security/sessions.md#This instance is at Bulk, not Strict"],
+      "At Bulk, Clerk answers known and unknown addresses differently at sign-in, after a wrong password and at sign-up, so reset too (E2E probe, 2026-12-04); keeping Bulk is accepted by owner decision 2026-12-03 (D8); timing was not measured; production note.",
+    evidence: [
+      `${PROBES}#6.3.8: what Bulk enumeration protection reveals about an address`,
+      CLERK_ENUMERATION,
+      "docs/security/sessions.md#This instance is at Bulk, not Strict",
+    ],
   },
   "6.4.1": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "LendLoop issues no initial passwords; Clerk's sign-up email code stays valid 10 minutes (Clerk docs), but how it is generated and whether it is single-use is undocumented (inherited, unverified); tracked in the production note.",
-    evidence: [CLERK_CODES, "docs/spike/layer0-results.md#P8"],
+      "LendLoop issues no initial passwords; Clerk's sign-up code is issued for 600 s and refused once used (E2E probe, 2026-12-04), but test addresses get a fixed code, so how real codes are generated can't be seen from this repo; production note.",
+    evidence: [
+      `${PROBES}#email codes are issued for 10 minutes, and a used code is not accepted again`,
+      C9,
+      CLERK_CODES,
+    ],
   },
   "6.4.2": {
     status: "inherited",
@@ -980,8 +996,13 @@ export const MATRIX: Record<string, Row> = {
   "6.4.4": {
     status: "owned",
     reason:
-      "sessions.md sets the operator's MFA reset: a one-time code to the verified address on file, then factors removed and sessions revoked; it rests on control of that address, as sign-up did (P8), or on Google; equal, at email's weak level (6.3.6); untested.",
-    evidence: ["docs/security/sessions.md#MFA reset by the operator", "docs/spike/layer0-results.md#P8", CLERK_MFA_RECOVERY],
+      "sessions.md sets the operator's MFA reset: a one-time code to the verified address, then factors removed and sessions revoked; it rests on control of that address, as enrolment did (P8); steps 3 to 5 are tested end to end, and the code step is by hand.",
+    evidence: [
+      "docs/security/sessions.md#MFA reset by the operator",
+      `${PROBES}#6.4.4: the operator's MFA reset removes the factors`,
+      "docs/spike/layer0-results.md#P8",
+      CLERK_MFA_RECOVERY,
+    ],
   },
   "6.4.5": {
     status: "N/A",
@@ -996,11 +1017,15 @@ export const MATRIX: Record<string, Row> = {
     evidence: [CLERK_UPDATE_USER],
   },
   "6.5.1": {
-    status: "gap",
-    cause: "unverified",
+    status: "inherited",
     reason:
-      "Backup codes are single-use (Clerk docs), but whether Clerk refuses a TOTP code reused in its window was not tested (P9), and email codes' single use is undocumented (inherited, unverified); a TOTP-reuse probe is tracked in Layer 4.",
-    evidence: [CLERK_MFA_RECOVERY, "docs/spike/layer0-results.md#whether Clerk rejects a TOTP code reused within the same window"],
+      "Each is usable once (E2E probes, 2026-12-04): a used TOTP code is refused in its own step and the next, a used backup code is refused while another still works, and a used email code is refused by its verification.",
+    evidence: [
+      `${PROBES}#6.5.1: a TOTP code is accepted once`,
+      `${PROBES}#6.5.1 and 6.5.4: backup codes are single-use`,
+      `${PROBES}#email codes are issued for 10 minutes, and a used code is not accepted again`,
+      C9,
+    ],
   },
   "6.5.2": {
     status: "gap",
@@ -1017,17 +1042,25 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.5.4": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Clerk's email codes are 6 digits, about 20 bits (inferred from its 6-digit test code, P8), but backup-code length and entropy are undocumented (inherited, unverified); tracked in the production note.",
-    evidence: ["docs/spike/layer0-results.md#P8"],
+      "Clerk's backup codes are 8 lower-case letters and digits, about 41 bits if drawn uniformly (inferred), and its email codes 6 digits, but test addresses get a fixed code and neither generator can be observed from this repo; production note.",
+    evidence: [
+      `${PROBES}#6.5.1 and 6.5.4: backup codes are single-use`,
+      C9,
+      "docs/spike/layer0-results.md#P8",
+    ],
   },
   "6.5.5": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Clerk's email codes stay valid 10 minutes (Clerk docs) and TOTP uses 30 s steps (P9's RFC 6238 codes), but how many steps Clerk accepts around now, and so a code's real lifetime, is undocumented (inherited, unverified); a probe is tracked in Layer 4.",
-    evidence: [CLERK_CODES, "docs/spike/layer0-results.md#P9"],
+      "Clerk accepts TOTP codes from the steps before and after the current one, so a code works for up to 90 s, not 30 s (E2E probe, 2026-12-04); email codes are issued for 600 s, within the 10-minute limit; tracked in the production note.",
+    evidence: [
+      `${PROBES}#6.5.5: Clerk accepts TOTP codes from neighbouring 30 s steps`,
+      `${PROBES}#email codes are issued for 10 minutes`,
+      C9,
+    ],
   },
   "6.5.6": {
     status: "inherited",
@@ -1052,17 +1085,24 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.6.2": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Clerk's email codes (reset, Device Trust, sign-up) are prepared and attempted on one sign-in or sign-up object (P8), but whether a code is refused on another attempt is undocumented and untested (inherited, unverified); a probe is tracked in Layer 4.",
-    evidence: ["docs/spike/layer0-results.md#P8"],
+      "A reset code is refused by a sign-in that hasn't sent one (E2E probe, 2026-12-04), but test addresses get the same fixed code for every request, so whether a real code works only for its own request can't be seen from this repo; production note.",
+    evidence: [
+      `${PROBES}#email codes are issued for 10 minutes, and a used code is not accepted again`,
+      C9,
+    ],
   },
   "6.6.3": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Clerk's lockout is on (10 failures, 1 hour; Clerk Dashboard, read 2026-12-03) and counts email codes and resets during sign-in (Clerk docs), but reverification codes are not listed as counted (inherited, unverified); a probe is tracked in Layer 4.",
-    evidence: [CLERK_LOCKOUT, "docs/security/sessions.md#Lock accounts after failed sign-ins"],
+      "Each email code takes three wrong tries, and ten wrong sign-in codes lock the account for an hour, but wrong reverification codes don't count: eleven neither warned nor locked (E2E probe, 2026-12-04), so new codes allow more tries; production note.",
+    evidence: [
+      `${PROBES}#6.6.3: a code takes three wrong tries`,
+      CLERK_LOCKOUT,
+      C9,
+    ],
   },
   "6.6.4": {
     status: "N/A",
@@ -1151,10 +1191,14 @@ export const MATRIX: Record<string, Row> = {
   },
   "7.2.4": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Clerk resets and invalidates the session token on each sign-in and sign-out (Clerk docs), but no doc or probe shows re-authentication (reverification on Clerk's account pages) issuing a new token or ending the prior one (inherited, unverified); a probe is tracked in Layer 4.",
-    evidence: [CLERK_FIXATION, CLERK_HOW, "docs/spike/layer0-results.md#P6"],
+      "Each sign-in makes a new Clerk session and sign-out removes the old one, but Clerk's reverification (re-authentication) keeps the same session, and a token minted before it still reaches Convex (E2E probe, 2026-12-04); production note.",
+    evidence: [
+      `${PROBES}#7.2.4: each sign-in makes a new session, but reverification keeps the same one`,
+      CLERK_FIXATION,
+      C9,
+    ],
   },
   "7.3.1": {
     status: "gap",
@@ -1200,10 +1244,15 @@ export const MATRIX: Record<string, Row> = {
   },
   "7.4.3": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Clerk's account page can revoke other sessions behind reverification (Clerk docs), but the offer to sign out other devices after a password change is only in source at 63864a8, not matched, and none is shown after a reset or MFA recovery; an account-page E2E check is tracked in Layer 4.",
-    evidence: [CLERK_REVERIFICATION, CLERK_PASSWORD_FORM_SRC, CLERK_MFA_RECOVERY],
+      "After a password change on the account page or a hosted reset, Clerk offers Sign out of all other devices, checked by default, and it ends them; after an MFA change (adding backup codes) nothing is offered and they stay (E2E probes, 2026-12-04); production note.",
+    evidence: [
+      `${ACCOUNT_PAGE}#7.4.3: changing the password offers to sign out of other devices`,
+      `${ACCOUNT_PAGE}#7.4.3: the hosted password reset offers to sign out of other devices`,
+      `${ACCOUNT_PAGE}#7.4.3: adding backup codes (an MFA change) offers no sign-out of other devices`,
+      C9,
+    ],
   },
   "7.4.4": {
     status: "owned",
@@ -1228,11 +1277,14 @@ export const MATRIX: Record<string, Row> = {
     evidence: [CLERK_REVERIFICATION, "docs/spike/layer0-results.md#P8"],
   },
   "7.5.2": {
-    status: "gap",
-    cause: "unverified",
+    status: "inherited",
     reason:
-      "Revoking a session on Clerk's account page needs reverification (Clerk docs), but that the page shows the user's active sessions is only in source at a1d96f1, not matched to the running build (inherited, unverified); an account-page E2E check is tracked in Layer 4.",
-    evidence: [CLERK_REVERIFICATION, CLERK_ACTIVE_DEVICES_SRC],
+      "Clerk's account page lists the user's active sessions and signs another one out, which ends it (E2E probe, 2026-12-04); Clerk asks for reverification first once 10 minutes have passed since the last verification (Clerk docs), and nothing more inside that window.",
+    evidence: [
+      `${ACCOUNT_PAGE}#7.5.2: the account page lists the user's active sessions`,
+      CLERK_REVERIFICATION,
+      C9,
+    ],
   },
   "7.5.3": {
     status: "gap",
@@ -1434,17 +1486,25 @@ export const MATRIX: Record<string, Row> = {
   },
   "10.1.2": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Clerk, as Google's OAuth client, runs the whole Google flow on its hosted pages; whether it binds the answer to the browser with state, nonce or PKCE is not documented for social connections or probed (inherited, unverified); production note.",
-    evidence: [CLERK_SOCIAL],
+      "On Clerk's shared dev credentials, Google sign-in sends a 40-character state, new each time, but no PKCE challenge or nonce (E2E probe, 2026-12-04), and whether Clerk binds the state to the browser can't be seen without a Google sign-in; production note.",
+    evidence: [
+      `${PROBES}#10.1.2 and 10.2.1: Google sign-in starts with a fresh state`,
+      CLERK_SOCIAL,
+      C9,
+    ],
   },
   "10.2.1": {
     status: "gap",
-    cause: "unverified",
+    cause: "vendor",
     reason:
-      "Google sign-in's code flow is Clerk's, and Clerk's social-connection docs don't say it uses PKCE or state against request forgery, nor was it probed (inherited, unverified); tracked in the production note with the app's own Google client.",
-    evidence: [CLERK_SOCIAL],
+      "Clerk's Google request carries a fresh 40-character state but no PKCE challenge (E2E probe, 2026-12-04, shared dev credentials), and that Clerk checks the state on return can't be seen without a Google sign-in; tracked in the production note.",
+    evidence: [
+      `${PROBES}#10.1.2 and 10.2.1: Google sign-in starts with a fresh state`,
+      CLERK_SOCIAL,
+      C9,
+    ],
   },
   "10.2.2": {
     status: "N/A",

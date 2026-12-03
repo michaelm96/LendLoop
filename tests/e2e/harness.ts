@@ -6,7 +6,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createClerkClient } from "@clerk/nextjs/server";
 import { clerk, setupClerkTestingToken } from "@clerk/testing/playwright";
-import { test, type BrowserContext, type Page } from "@playwright/test";
+import { test, type Browser, type BrowserContext, type BrowserContextOptions, type Page } from "@playwright/test";
 import { ConvexHttpClient } from "convex/browser";
 import { ConvexError } from "convex/values";
 
@@ -166,14 +166,19 @@ export async function openApp(page: Page, path = "/"): Promise<void> {
 // callers can assert a ban.
 export async function signIn(page: Page, role: Role): Promise<SignInResult> {
   const u = runUser(role);
+  return ticketSignIn(page, u.clerkId, u.secret ? () => freshCode(role) : null);
+}
+
+// The P9 recipe for any Clerk user: a sign-in token as a ticket, then the TOTP code `code()` returns, if any.
+export async function ticketSignIn(page: Page, clerkId: string, code: (() => Promise<string>) | null): Promise<SignInResult> {
   await openApp(page);
   let ticket: string;
   try {
-    ticket = (await clerkApi().signInTokens.createSignInToken({ userId: u.clerkId, expiresInSeconds: 300 })).token;
+    ticket = (await clerkApi().signInTokens.createSignInToken({ userId: clerkId, expiresInSeconds: 300 })).token;
   } catch (e) {
     return { ok: false, step: "createSignInToken", codes: clerkCodes(e) };
   }
-  const code = u.secret ? await freshCode(role) : null;
+  const totpCode = code ? await code() : null;
   return page.evaluate(
     async ({ ticket, code }) => {
       const C = window.Clerk;
@@ -203,7 +208,7 @@ export async function signIn(page: Page, role: Role): Promise<SignInResult> {
       }
       return { ok: true as const, sessionStatus: C.session?.status ?? null, task: C.session?.currentTask?.key ?? null };
     },
-    { ticket, code },
+    { ticket, code: totpCode },
   );
 }
 
@@ -230,3 +235,112 @@ export async function deniedCode(p: Promise<unknown>): Promise<string> {
   }
   return "no-throw";
 }
+
+// ---- Probes of Clerk's behaviour (tests/e2e/clerk-probes.spec.ts, tests/e2e/account-page.spec.ts) ----
+// Probe users are +clerk_test addresses a spec creates and deletes itself, never a run role: probes lock accounts,
+// reuse codes, change passwords and end sessions. Passwords and TOTP secrets stay in this process's memory.
+export const PROBE_PREFIX = "e2e-probe-";
+export type ProbeUser = { id: string; email: string; password: string; secret: string; lastStep?: number };
+const probeIds: string[] = [];
+export const trackProbeUser = (id: string) => void probeIds.push(id);
+
+export async function probeUser(tag: string, opts: { firstName?: string; email?: string } = {}): Promise<ProbeUser> {
+  const email = opts.email ?? `${PROBE_PREFIX}${tag}-${Date.now().toString(36)}+clerk_test@example.com`;
+  const password = newPassword();
+  const secret = newSecret();
+  const u = await clerkApi().users.createUser({ emailAddress: [email], password, firstName: opts.firstName ?? "Probe", totpSecret: secret });
+  trackProbeUser(u.id);
+  return { id: u.id, email, password, secret };
+}
+
+// For afterAll: deletes every probe user this worker made, each in its own try, so one failure strands no other.
+export async function deleteProbeUsers(): Promise<void> {
+  const failed: string[] = [];
+  for (const id of probeIds.splice(0)) {
+    try {
+      await clerkApi().users.deleteUser(id);
+    } catch (e) {
+      if ((e as { status?: number }).status !== 404) failed.push(id);
+    }
+  }
+  if (failed.length > 0) throw new Error(`could not delete ${failed.length} probe users`);
+}
+
+export const stepNow = () => step();
+export const totpAtStep = (secret: string, s: number) => hotp(unbase32(secret), s);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// Waits for a 30 s step with at least `need` ms left in it, and returns that step.
+export async function stepWithRoom(need: number): Promise<number> {
+  const left = () => 30_000 - (Date.now() % 30_000);
+  if (left() < need) await sleep(left() + 200);
+  return step();
+}
+
+// A TOTP code from a step this probe user hasn't used yet: a reused code is a probe of its own.
+export async function freshProbeCode(u: ProbeUser): Promise<string> {
+  while (u.lastStep !== undefined && step() <= u.lastStep) await sleep(1000);
+  u.lastStep = step();
+  return totp(u.secret);
+}
+
+// Clerk's Frontend API allows 5 sign-in creations and 3 sign-in attempts per 10 s per IP
+// (https://clerk.com/docs/guides/how-clerk-works/system-limits), and every context here shares this machine's IP. So
+// each worker makes one call every 4 s. A 429 is no data: wait Clerk's window out and ask again.
+const FAPI_GAP_MS = 4_000;
+let lastFapi = 0;
+async function paceFapi(): Promise<void> {
+  const wait = lastFapi + FAPI_GAP_MS - Date.now();
+  if (wait > 0) await sleep(wait);
+  lastFapi = Date.now();
+}
+
+export type Tried<V> = { ok: true; v: V } | { ok: false; status: number | null; codes: string[] };
+// The client's resources, typed from window.Clerk (@clerk/testing's declaration), so no transitive package is imported.
+type ClerkClient = NonNullable<Window["Clerk"]["client"]>;
+declare global {
+  interface Window {
+    __try: <V>(f: () => Promise<V>) => Promise<Tried<V>>;
+    __si: ClerkClient["signIn"];
+    __su: ClerkClient["signUp"];
+  }
+}
+
+// One Frontend API request from the page: `fn` wraps it in window.__try, which returns Clerk's error codes and HTTP
+// status instead of throwing.
+export async function fapi<A, V>(page: Page, fn: (a: A) => Promise<Tried<V>>, arg: A): Promise<Tried<V>> {
+  for (let i = 0; ; i++) {
+    await paceFapi();
+    const r = await page.evaluate(fn as (a: unknown) => Promise<Tried<V>>, arg);
+    if (r.ok || r.status !== 429 || i === 3) return r;
+    console.log("clerk-probe: 429 from Clerk's Frontend API, waiting 11 s to ask again");
+    await sleep(11_000);
+  }
+}
+
+// A fresh context on the app for Frontend API calls. Init scripts run outside the page's CSP.
+export async function probePage(browser: Browser, options: BrowserContextOptions = {}): Promise<Page> {
+  const context = await browser.newContext(options);
+  await context.addInitScript(() => {
+    window.__try = async <V,>(f: () => Promise<V>): Promise<Tried<V>> => {
+      try {
+        return { ok: true, v: await f() };
+      } catch (e) {
+        const x = e as { status?: number; errors?: { code?: string }[] } | null;
+        return { ok: false, status: x?.status ?? null, codes: Array.isArray(x?.errors) ? x.errors.map((c) => String(c.code)) : [String((e as Error)?.name ?? e)] };
+      }
+    };
+  });
+  const page = await context.newPage();
+  await openApp(page);
+  return page;
+}
+
+// Ticket then TOTP (P9) for a probe user, paced like fapi: it makes one creation and one attempt.
+export async function probeSignIn(page: Page, u: ProbeUser): Promise<SignInResult> {
+  await paceFapi();
+  return ticketSignIn(page, u.id, () => freshProbeCode(u));
+}
+
+// A JWT's payload, for claim checks. Callers compare claims; they never print the token.
+export const jwtClaims = (jwt: string) => JSON.parse(Buffer.from(jwt.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;

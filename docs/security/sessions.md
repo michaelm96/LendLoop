@@ -25,7 +25,7 @@ Evidence is cited as `path#needle`. Spike probes P5–P17 are in `docs/spike/lay
   - Whether this instance allows several accounts in one browser (multi-session) was not read.
   - **At a new sign-in** nothing happens to the account's other sessions: there is no maximum to reach, so a new session neither ends nor is refused because of the others.
   - **Why no limit.** People use LendLoop on a phone and a computer. A cap counts sessions; it doesn't tell the owner's from a thief's, and ending the oldest could sign out the owner instead. What bounds a session is MFA at every sign-in and the lifetime limits (Lifetime and inactivity, below); a captured token is bounded by its 60 s lifetime.
-  - **How sessions end instead:** the user revokes other devices on Clerk's account page (Users ending their own sessions, below; unverified, matrix 7.4.3); an admin suspends the user, which ends every session (Suspension, below); and, once closure task C5b lands, Convex refuses a session idle for 30 minutes or older than 12 hours (`docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md#C5b: Sessions at Convex`).
+  - **How sessions end instead:** the user signs other devices out on Clerk's account page (Users ending their own sessions, below; tested 2026-12-04, matrix 7.5.2); an admin suspends the user, which ends every session (Suspension, below); and, once closure task C5b lands, Convex refuses a session idle for 30 minutes or older than 12 hours (`docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md#C5b: Sessions at Convex`).
 
 ## Lifetime and inactivity
 
@@ -86,15 +86,15 @@ This covers ASVS 6.1.1 and 6.3.1.
   - A user whose correct password turns up there must reset it before sign-in completes. If the user has no way to reset it, the sign-in continues as normal ([Clerk: passwords](https://clerk.com/docs/guides/secure/password-protection-and-rules)).
   - A correct stolen password still needs the user's TOTP code or a backup code (see MFA enforcement).
 - **Brute force.**
-  - During sign-in, the lockout counts failed password attempts, password resets, backup-code requests, email and phone codes, and TOTP attempts ([Clerk: lockout](https://clerk.com/docs/guides/secure/user-lockout)). Reverification is not on that list.
+  - During sign-in, the lockout counts failed password attempts, password resets, backup-code requests, email and phone codes, and TOTP attempts ([Clerk: lockout](https://clerk.com/docs/guides/secure/user-lockout)). Reverification is not on that list, and a probe on 2026-12-04 found wrong reverification codes don't count (Clerk probes (C9), below).
   - After 10 failures the account is locked for an hour.
   - The 15-character minimum and the breach check rule out short and known passwords.
 - **Enumeration.**
   - Clerk's bulk protection is always on and rate-limits checking many addresses ([Clerk: user enumeration protection](https://clerk.com/docs/guides/secure/user-enumeration-protection)).
   - This instance is at Bulk, not Strict. Clerk says that with Bulk "Targeted attacks against individual accounts are still possible" ([Clerk: user enumeration protection](https://clerk.com/docs/guides/secure/user-enumeration-protection)).
-  - Strict hides whether an address has an account until the user proves who they are. Turning it on is an owner decision, tracked in Layer 4.
+  - Strict hides whether an address has an account until the user proves who they are. The owner decided on 2026-12-03 to keep Bulk (decision D8).
   - Strict has limits on combined sign-in-or-up flows: the instance must be in Open access mode, password can't be the starting strategy, and username identifiers aren't supported (same page).
-  - Clerk's docs cover neither the forgot-password flow nor response timing (matrix 6.3.8).
+  - Clerk's docs cover neither the forgot-password flow nor response timing (matrix 6.3.8). What Bulk reveals was probed on 2026-12-04: sign-in and sign-up both tell a known address from an unknown one (Enumeration at Bulk, below).
 - **Composition.** No character rules and no strength score are enforced. Any password of 15 or more characters that isn't breached is accepted (matrix 6.2.5).
 
 ### Context-specific words
@@ -190,10 +190,11 @@ Suspension is how an account is disabled.
 
 ### Users ending their own sessions
 
-- Clerk's account page (user menu, then "Manage account") lets the user revoke a session, behind reverification ([Clerk: reverification](https://clerk.com/docs/guides/secure/reverification)).
-- The list of active devices, with sign-out offered for every session but the current one, comes from [Clerk's UI source](https://github.com/clerk/javascript/blob/a1d96f181f0d58d70e0bb2720f30f5bbf2e95a7b/packages/ui/src/components/UserProfile/ActiveDevicesSection.tsx) at `a1d96f1`. That commit was not matched to the build the app loads.
-- Changing the password offers "sign out of all other devices", checked by default. This is from [Clerk's UI source](https://github.com/clerk/javascript/blob/63864a8a9262f24b15bd4626b1a49f1dbab83989/packages/ui/src/components/UserProfile/PasswordForm.tsx) at `63864a8`, also not matched.
-- No Clerk docs page states the session list or the sign-out offer, and nothing shows an offer to end other sessions after a password reset or MFA recovery. So matrix 7.4.3 and 7.5.2 are gaps until an E2E check of the account page (Layer 4) shows them.
+Checked on Clerk's account page (user menu, then "Manage account") on 2026-12-04 by `tests/e2e/account-page.spec.ts` (Clerk probes (C9), below):
+- **The session list.** Security, then Active devices, lists each of the user's sessions, with the current one marked This device. Sign out of device ends another session, and Clerk mints no more tokens for it (matrix 7.5.2).
+- **Re-authentication first.** Clerk asks for reverification before revoking a session once 10 minutes have passed since the last sign-in or reverification ([Clerk: reverification](https://clerk.com/docs/guides/secure/reverification)). The probe ran inside that window, so it saw no prompt; the prompt itself is from Clerk's docs.
+- **After a password change or reset,** Clerk offers Sign out of all other devices, checked by default, and it ends the other sessions.
+- **After an MFA change,** nothing is offered, and other sessions stay signed in (matrix 7.4.3).
 
 ## MFA enforcement
 
@@ -258,7 +259,7 @@ So enrolment rests on control of the account's verified email address, or on the
 
 **What the reset rests on: control of the verified address, as enrolment did.** Step 2 checks it, and for a password user it is also enough on its own. Once step 3 removes TOTP, whoever controls the mailbox can reset the password by email code, which Clerk offers as a first factor (P8 (c)), and enrol their own authenticator. That is inferred: P8 tried reset-then-TOTP only for a user with TOTP enrolled. So enrolment and the reset match, at a weak level: email is a weak channel (matrix 6.3.6). A Google user signs in through Google after the reset, as at enrolment.
 
-**Not run.** The procedure is untested: removing a real user's factors is a Clerk change. That re-enrolment is required after a reset, and that Device Trust still applies, comes from Clerk's page. No LendLoop audit row records a reset, because it happens in Clerk. Clerk's own logs are in `docs/security/logging-inventory.md#Summary`.
+**Tested in part, on 2026-12-04.** Steps 3 to 5 ran end to end on a `+clerk_test` user (`tests/e2e/clerk-probes.spec.ts#6.4.4: the operator's MFA reset removes the factors`; Clerk probes (C9), below): the factors were gone, the old session was revoked, and the next sign-in met Device Trust and stayed pending until a new authenticator is enrolled, which Convex refuses. Step 2, the code sent by hand, is not automated. No LendLoop audit row records a reset, because it happens in Clerk. Clerk's own logs are in `docs/security/logging-inventory.md#Summary`.
 
 ## Step-up
 
@@ -278,7 +279,7 @@ So enrolment rests on control of the account's verified email address, or on the
   - revoking a session;
   - deleting the account.
 
-  Whether that level means every factor was not checked. Reverification also offers the reset-password email code as a factor (P8 (d): Clerk accepted the `prepare` call; completing it was not tested). See matrix 7.5.1.
+  Whether that level means every factor was not checked. Reverification also offers the reset-password email code as a factor (P8 (d)). On 2026-12-04 it completed with the test code, and Clerk takes that code only together with a new password, so it resets the password too (Clerk probes (C9), below). See matrix 7.5.1.
 
 ## The fva gap (R22)
 
@@ -370,6 +371,77 @@ On 2026-12-03 the instance has no JWT templates, no OAuth applications and no ma
 
 See Deletion, above (matrix 7.4.2).
 
+## Clerk probes (C9)
+
+Run on 2026-12-04 against the development instance by `tests/e2e/clerk-probes.spec.ts` and `tests/e2e/account-page.spec.ts`, in Chromium.
+- Each test creates its own `+clerk_test` users and deletes them afterwards. None is an E2E run user.
+- Every refusal has a positive control in the same test: the right password or code is accepted.
+- No Clerk setting was changed. Passwords, codes, secrets, tokens and session ids were never printed; the tests compare statuses, Clerk's error codes, lengths and hashes.
+- A test that shows Clerk falling short asserts what Clerk did and says so in a comment.
+
+**What test addresses hide.** A `+clerk_test` address gets Clerk's fixed code instead of an email (P8). So for email codes these probes see the lifetime Clerk issues, single use and the limits on wrong tries. They cannot see how real codes are generated, how much entropy they carry, or whether a real code works only for the request it was sent for (matrix 6.4.1, 6.5.4, 6.6.2).
+
+### Passwords
+
+| Probe | Observed | Matrix |
+|---|---|---|
+| Length cap, set through the user's own password change | 72 UTF-8 bytes. 73 ASCII characters are refused with `form_password_size_in_bytes_exceeded`. 64 ASCII characters are set and then sign in. A 64-character password with nine two-byte letters (73 bytes) is refused; with eight (72 bytes) it is set. | 6.2.9: gap (vendor) |
+| Input past the cap at sign-in | With a 72-byte password set, that password plus one character, and plus 28 characters, both sign in. Changing its 72nd byte is refused. So Clerk cuts sign-in input to 72 bytes before checking it (bcrypt's limit, inferred). | 6.2.8: gap (vendor) |
+| Other changes at sign-in | Swapped case, a double space collapsed to one, a leading space and a trailing space are each refused with `form_password_incorrect`; the exact password signs in. | 6.2.8 |
+| The hosted sign-in field | `type=password`. Show password turns it to `text`, and Hide password back. A password put on the clipboard and pasted with the paste shortcut fills the field, and Clerk then asks for the authenticator code, so it was accepted. The field has no `autocomplete` attribute, so autofill is not turned off. No real password manager was run. | 6.2.6, 6.2.7: inherited |
+| The account page's password form | New password and confirm are `type=password`. No current-password field is shown (6.2.3, below). | 6.2.6 |
+
+### One-time codes
+
+| Probe | Observed | Matrix |
+|---|---|---|
+| TOTP window | Codes from the step before and the step after the current one are accepted; two steps away they are refused (`form_code_incorrect`); the current code is accepted. Each offset used its own user, and Clerk's clock was within 3 s of ours. So a code is accepted for up to 90 s. | 6.5.5: gap (vendor) |
+| TOTP reuse | After a code completes a sign-in, the same code is refused in the same 30 s step and in the next one, where Clerk still takes that step's codes. The next step's new code is accepted. | 6.5.1 |
+| Backup codes | `createBackupCode` returns 10 distinct codes of 8 characters, lower-case letters and digits: about 41 bits each if drawn uniformly, which is inferred. A used code is refused (`form_code_incorrect`); another code still signs in. | 6.5.1, 6.5.4 |
+| Email codes: lifetime and single use | The sign-up code and the sign-in reset code are each issued for 600 s (the verification's `expireAt`, as Clerk returned it; waiting 10 minutes to see a late code refused was not run). A wrong code is refused. After the right code, the same code is refused (`client_state_invalid` for the finished sign-up, `verification_not_sent` for the reset). | 6.4.1, 6.5.1, 6.5.5 |
+| Email codes: binding | A reset code sent to a sign-in that never asked for one is refused (`verification_not_sent`). With one fixed code for every request, nothing more can be seen. | 6.6.2: gap (vendor) |
+| Wrong email codes | Each code takes three wrong tries; the next answer is `verification_failed`, and a new code must be sent. At sign-in, ten wrong reset codes lock the account (the last ones carry `account_lockout_warning`, then `user_locked`), and the right password is then refused with `user_locked`. Eleven wrong reverification codes (Clerk's step-up) neither warn nor lock, and the password still works. | 6.6.3: gap (vendor) |
+
+So the lockout doesn't count reverification codes, as Clerk's lockout page suggests by leaving reverification off its list. Each new code allows three more tries there.
+
+### Enumeration at Bulk
+
+| Call | Known address | Unknown address |
+|---|---|---|
+| Sign-in with the address only | `needs_first_factor` | `form_identifier_not_found` |
+| Sign-in with a wrong password | `form_password_incorrect` | `form_identifier_not_found` |
+| Sign-up with the address | `form_identifier_exists` | `missing_requirements` |
+
+The reset starts from the sign-in, so it reveals the same. Response times were not measured. Positive control: the right password reaches `needs_second_factor`. Keeping Bulk is the owner's decision D8 (matrix 6.3.8).
+
+### Sessions
+
+- **New session at sign-in, not at re-authentication** (7.2.4: gap (vendor)).
+  - Signing in, out and in again in one browser gives a new session id, and the old session is `removed`.
+  - Reverification with the password completes (the positive control), but the session id stays the same.
+  - A token minted before the reverification still reaches Convex afterwards: Convex answered `NOT_PROVISIONED` for the probe user, not `UNAUTHENTICATED`.
+  - The dev-browser token (`__clerk_db_jwt`) does not change at sign-in. That is a development-instance cookie; production's `__client` cookie can't be seen here.
+- **Cookie size** (3.3.5: inherited). Clerk's caps, read from Backend API refusals: first name 256 bytes, email address 254 characters. A user at both caps, in the characters Clerk's JSON encodes longest (`<` in the name, `&` in the address), signed in. Its `__session` carried both claims in full, and the largest cookie on localhost, a `__session`, was 3,548 bytes, name and value together.
+- **The account page lists sessions and ends them** (7.5.2). With one user signed in in two browsers, Active devices shows two entries, one marked This device. Sign out of device on the other one ends it: Clerk reports it `revoked`, and the Backend API mints no token for it (404), while the current session still gets one.
+- **Ending other sessions after a factor changes** (7.4.3: gap (vendor)).
+  - Password change on the account page: Sign out of all other devices is shown and checked by default. Saving with it checked ends the other session (`ended`), keeps the current one, and the new password signs in while the old one is refused.
+  - Password reset on the hosted sign-in (email code, new password, then the authenticator code): the same checkbox, checked by default. The other session ends (`revoked`), and the new password signs in.
+  - MFA change: with MFA required and one authenticator, the account page offers no way to remove it (its row has no menu). Adding backup codes, the change it does offer, shows no offer to end other sessions, and the other browser stays `active`.
+- **MFA reset by the operator, steps 3 to 5** (6.4.4). Before: a password sign-in asks for TOTP.
+  - After `disableUserMFA`, the user has no TOTP, no backup codes and no second factor.
+  - Revoking the one active session leaves the lost device's session `revoked`.
+  - A new password sign-in then meets Device Trust (`needs_client_trust`). The email code leads to a session that is `pending` with the `setup-mfa` task, and Convex refuses its token (`UNAUTHENTICATED`).
+  - Step 2, the code the operator sends by hand, is not automated.
+
+### Google sign-in (10.1.2, 10.2.1)
+
+Started twice from Clerk's hosted sign-in. The browser's request to `accounts.google.com` was caught and aborted, so nothing reached Google and nothing signed in there.
+- The request is a code flow (`response_type=code`) with Clerk's shared development client. Its `redirect_uri` is on `clerk.shared.lcl.dev`.
+- It carries a 40-character `state`, different each time.
+- It carries no `code_challenge` (PKCE) and no `nonce`. Its parameters are `access_type`, `claims`, `client_id`, `prompt`, `redirect_uri`, `response_type`, `scope` and `state`.
+- Whether Clerk's callback checks the `state` against this browser can't be seen without completing a Google sign-in, which Google blocks for automation.
+- A production instance uses the app's own Google client, which may behave differently. That is tracked in the production note.
+
 ## Known gaps
 
 - **`__session` is script-readable** by Clerk's design (P7; matrix 3.3.4). The same token goes to Convex as a bearer value. Its 60 s lifetime is the compensating control.
@@ -389,7 +461,15 @@ See Deletion, above (matrix 7.4.2).
 - **No current password on change.**
   - Clerk's password form asks for the current password only when reverification is off. This is from Clerk's UI source at `63864a8`, not matched to the running build.
   - The flag the form reads is `useEnvironment().authConfig.reverification`. That it is on here is inferred: the dashboard shows a 10-minute reverification window and "Reverification with password: on" (read 2026-12-03), but neither was shown to be that flag.
-  - So a password change within 10 minutes of sign-in asks for nothing more (6.2.3).
+  - So a password change within 10 minutes of sign-in asks for nothing more (6.2.3). Observed on 2026-12-04: the account page's password form showed no current-password field and saved the change without asking for anything (Clerk probes (C9)).
 - **Malicious lockout is not prevented** (6.1.1; production note).
-- **Clerk's password field is unverified.** That it is masked and allows paste is known only from Clerk's UI source at `f50f48c`, not matched to the running build (6.2.6, 6.2.7). An E2E check of the hosted form is tracked in Layer 4.
+- **Clerk shortfalls the C9 probes observed** (Clerk probes (C9), above; each tracked in the production note):
+  - sign-in cuts password input to 72 bytes, so the set password plus anything after it signs in (6.2.8);
+  - passwords are capped at 72 UTF-8 bytes, so some 64-character passwords are refused (6.2.9);
+  - TOTP codes from the neighbouring steps are accepted, so a code lives up to 90 s (6.5.5);
+  - wrong reverification codes don't count toward the lockout (6.6.3);
+  - reverification keeps the same session, and earlier tokens stay valid (7.2.4);
+  - nothing offers to end other sessions after an MFA change (7.4.3);
+  - Google sign-in, on the shared development credentials, sends no PKCE challenge and no nonce (10.1.2, 10.2.1);
+  - at Bulk, sign-in and sign-up tell a known address from an unknown one (6.3.8, kept by owner decision D8).
 - **No concurrent-session limit**, by design (7.1.2; Concurrent sessions, above).
