@@ -119,7 +119,7 @@ Closure task C6's layout was tried on a separate compose project (`lendloop-c6`)
 
 - **Postgres 17:**
   - `n8n` has `rolsuper`, `rolcreatedb`, `rolcreaterole`, `rolreplication` and `rolbypassrls` all false, owns database `n8n` (its ACL holds only `n8n`), and owns all 196 of n8n's tables, on both runs.
-  - Both stored verifiers, `n8n`'s and `postgres`'s, read `SCRAM-SHA-256$100000`.
+  - Both stored verifiers, `n8n`'s and `postgres`'s, read `SCRAM-SHA-256$100000` on these two runs, before `init.sql` set the superuser's to 600,000 (the rehearsal below).
   - With `scram_iterations=600000`, both verifiers read `SCRAM-SHA-256$600000`, and n8n then failed to start: "iteration count 600000 exceeds scramMaxIterations of 100000", from its pg client (pg 8.21.0, lib/crypto/sasl.js, read in the image). n8n's database settings pass no `scramMaxIterations`.
   - On the earlier layout, where `n8n` is the bootstrap superuser, `ALTER ROLE n8n NOSUPERUSER` (in a transaction, rolled back) failed: "The bootstrap superuser must have the SUPERUSER attribute." Hence the migration's new cluster.
 - **Rotating n8n's password:** psql's `\password n8n`, re-setting the same value, made a new verifier (its digest changed) that read `SCRAM-SHA-256$100000`, and n8n started and logged in again after a restart.
@@ -140,3 +140,11 @@ Closure task C6's layout was tried on a separate compose project (`lendloop-c6`)
     - n8n reached Mailpit's SMTP port, Postgres, the Convex backend and 1.1.1.1.
 - **`scripts/smoke-infra.sh`:** 13 of 13 checks passed, on both runs.
 - **The integration suite (`npm run test:integration`)**, against the fresh run: 2 files, 26 of 26 tests passed (812 s), Mailpit read through its proxy with the login and every email delivered over the internal network.
+- **The migration script itself, rehearsed for real** on a second throwaway project, `lendloop-c6m`. It was started from `bd4aa66`'s layout, with an `.env` holding no C6 secret, an owner, 3 workflows, 3 credentials and 196 tables, and `n8n` the superuser at `SCRAM-SHA-256$4096`.
+  - **A forced failure.** A `curl` stub on the script's `PATH` made its last check see n8n's setup screen open. The script exited 1 and stopped n8n and its runners, and `.env` got no `LENDLOOP_C6_LAYOUT`. It printed the way back and the retry steps, and compose then refused the new file: "LENDLOOP_C6_LAYOUT is missing a value".
+  - **The printed way back**, run with the rehearsal's port override added, removed the proxy container and brought the old stack back healthy, on `n8n-pg`. It kept the owner, the 3 workflows and 3 credentials, and refused an unsigned notify with 401. Two tables had grown since the dump, written by n8n's own restart: `workflow_dependency` (62 to 124) and `workflow_publication_outbox` (3 to 4).
+  - **The retry.** A second run refused while `n8n-db` existed, and printed the exact `docker volume rm`. After that removal, a third run succeeded.
+  - **The clean run** found every one of the 196 tables' row counts equal before n8n started. The owner was kept, and all tables are owned by `n8n`. The verifiers read `n8n false SCRAM-SHA-256$100000, postgres true SCRAM-SHA-256$600000`. `n8n-pg` kept its creation time, and no container uses it. `.env` and `.env.local` are mode 600.
+  - **The superuser's rotation:** `SET scram_iterations = 600000;` and then `\password postgres`, with the same value, made a new verifier at `SCRAM-SHA-256$600000`.
+  - **As `n8n`:** connecting to database `postgres` failed ("User does not have CONNECT privilege"), `ALTER ROLE n8n SUPERUSER` failed, and `CREATE DATABASE` failed.
+  - `scripts/smoke-infra.sh` passed 13 of 13 checks. The integration suite against the migrated stack: 2 files, 26 of 26 tests passed (844 s).

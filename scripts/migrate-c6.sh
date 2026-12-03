@@ -19,8 +19,8 @@
 # demote. <project>_n8n-pg is never touched. The way back, at any step, removes containers and never volumes: with the
 # docker-compose.yml from before C6 (saved as backups/docker-compose.pre-c6.yml), `docker compose up -d --force-recreate
 # --remove-orphans`. A failure prints it, and how to try again. Keep n8n-pg until the integration suite passes: under
-# the new file, `docker compose down -v` removes n8n-db, the migrated data, and every other volume of the project,
-# n8n-pg included, and `docker volume prune` deletes n8n-pg, which no container uses once this has run.
+# the new file, `docker compose down -v` removes n8n-db, the migrated data (it also removed n8n-pg on one throwaway run
+# and not on another), and `docker volume prune` deletes n8n-pg, which no container uses once this has run.
 # Rehearsed on throwaway projects (2026-12-03). Refuses to run without --yes. Never prints a secret.
 set -euo pipefail
 [ "${1:-}" = --yes ] || { echo "usage: bash scripts/migrate-c6.sh --yes (it moves n8n to a new database: read the steps at its top first)" >&2; exit 2; }
