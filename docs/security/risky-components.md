@@ -147,6 +147,22 @@ The suspend action bans the user in Clerk with `CLERK_SECRET_KEY`, which carries
 
 - **Protections:** the action calls Clerk only after Convex has approved the admin and named the target (`app/(signed-in)/admin/actions.ts#Clerk is called only after Convex returns ok`), and asks Convex again before a retry.
 
+## External scripts without SRI
+
+ASVS 3.6.1 allows a script, stylesheet or font from another origin only if it is static, versioned and checked with Subresource Integrity (SRI). Otherwise each resource needs a written decision. These are the decisions.
+
+LendLoop's own code loads nothing from another origin. Its scripts and styles are Next's build output, served from its own origin, and it uses no web fonts. Everything below comes with Clerk, and none of it carries an `integrity` attribute. The installed SDK writes none on the script tags it renders, and has no option for one (`node_modules/@clerk/nextjs/dist/esm/utils/clerk-script-tags.js#crossOrigin: "anonymous"`). Under the nonce CSP with `'strict-dynamic'`, anything a nonced Clerk script loads runs too, so the CSP doesn't narrow these hosts.
+
+| Resource | Loaded from | Static and versioned? | Decision |
+|---|---|---|---|
+| `@clerk/clerk-js`: clerk.browser.js and the chunks it loads | The instance's Frontend API host, path `/npm/@clerk/clerk-js@6/`, by the script tag `<ClerkProvider dynamic>` renders with the response's nonce | No. The major-version tag lets Clerk change the code without a LendLoop release (`node_modules/@clerk/shared/dist/versionSelector.mjs#Fallback to the major version of`) | Accepted, for three reasons. While the version floats, no hash can hold, and Clerk's SDK can't add one even to a pinned version (The pin, below). Clerk already holds every account and factor (Clerk, above), so the script adds no new party to trust. Its own chunks and the UI script would not be covered by a hash on the first tag anyway. Pinning an exact version (closure task C11) makes it versioned, not hashed. Serving it from LendLoop's own origin in production takes it out of 3.6.1's scope (production note). |
+| `@clerk/ui`: ui.browser.js | The same host, path `/npm/@clerk/ui@1/`, preloaded by a `<link rel="preload">` tag and run by clerk-js | No: the tag `@1` | The same as clerk-js. |
+| Clerk's abuse and fraud protection | `*.protect.clerk.com`, which Clerk lists for scripts and frames ([Clerk: CSP headers](https://clerk.com/docs/guides/secure/best-practices/csp-headers)) | Not documented | The same as clerk-js. Whether it loads on LendLoop's pages was not observed. |
+| Cloudflare's bot challenge (Turnstile): a script and an iframe | `challenges.cloudflare.com` | No, by design. Cloudflare says proxying or caching its script breaks Turnstile at Cloudflare's next update ([Cloudflare: client-side rendering](https://developers.cloudflare.com/turnstile/get-started/client-side-rendering/)), so no hash can hold | Accepted. Clerk runs it on sign-ups only, inside its sign-up form ([Clerk: bot protection](https://clerk.com/docs/guides/secure/bot-protection)). Both of LendLoop's sign-in buttons redirect to Clerk's hosted pages, so sign-up happens on Clerk's origin, which the matrix treats as Clerk's (`tests/security/asvs-matrix.ts#Clerk's hosted pages and Frontend API are Clerk's`). It would load on LendLoop's origin only if a Clerk sign-up form ran there, and LendLoop's pages render none. |
+| Stripe's and Google Maps' scripts | Allowed by Clerk's CSP defaults (decision D2) | Not applicable | Not used by LendLoop. Whether clerk-js ever loads them here was not observed. |
+
+**The pin.** `@clerk/nextjs` 7.10.11 takes the versions from `NEXT_PUBLIC_CLERK_JS_VERSION` and `NEXT_PUBLIC_CLERK_UI_VERSION` (`node_modules/@clerk/nextjs/dist/esm/utils/mergeNextClerkPropsWithEnv.js#process.env.NEXT_PUBLIC_CLERK_JS_VERSION`). The matching `__internal_clerkJSVersion` and `__internal_clerkUIVersion` props exist, but `@clerk/react` leaves them out of `ClerkProvider`'s public props. A pinned version is versioned, but still has no SRI. So until the scripts are served from LendLoop's own origin, matrix 3.6.1 stays a gap.
+
 ## Observed (2026-12-03)
 
 - `npm audit` on the lockfile reported 0 vulnerabilities at every severity.

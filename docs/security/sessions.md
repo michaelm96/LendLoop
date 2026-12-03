@@ -19,11 +19,13 @@ Evidence is cited as `path#needle`. Spike probes P5–P17 are in `docs/spike/lay
   - Google sign-in, through Clerk's shared development OAuth client, only proves identity to Clerk. Clerk then starts its own session with its own lifetime.
   - Signing out of LendLoop does not sign the user out of Google, and Google's session does not end Clerk's. This is not tested.
   - Convex, the Next.js server and n8n keep no session. A Clerk session's end reaches Convex within one token lifetime, at most 60 s, because Clerk stops minting tokens (next sections).
-- **Concurrent sessions.** No limit is set or decided.
+- **Concurrent sessions: no limit** (ASVS 7.1.2). One account may hold any number of sessions at once.
   - Each browser that signs in gets its own Clerk session. E2E holds two sessions for one account at once: `tests/e2e/signout.spec.ts#a visit to /signed-out while signed in does not sign the user out` uses the stored session after the first test signed the same account in and out in another context.
-  - Clerk documents no per-account cap ([Clerk: session options](https://clerk.com/docs/guides/secure/session-options)).
+  - Clerk documents no per-account cap ([Clerk: session options](https://clerk.com/docs/guides/secure/session-options)), and LendLoop adds none.
   - Whether this instance allows several accounts in one browser (multi-session) was not read.
-  - Matrix 7.1.2 stays a gap until the owner sets a limit, or records "no limit" as a decision with what happens instead.
+  - **At a new sign-in** nothing happens to the account's other sessions: there is no maximum to reach, so a new session neither ends nor is refused because of the others.
+  - **Why no limit.** People use LendLoop on a phone and a computer. A cap counts sessions; it doesn't tell the owner's from a thief's, and ending the oldest could sign out the owner instead. What bounds a session is MFA at every sign-in and the lifetime limits (Lifetime and inactivity, below); a captured token is bounded by its 60 s lifetime.
+  - **How sessions end instead:** the user revokes other devices on Clerk's account page (Users ending their own sessions, below; unverified, matrix 7.4.3); an admin suspends the user, which ends every session (Suspension, below); and, once closure task C5b lands, Convex refuses a session idle for 30 minutes or older than 12 hours (`docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md#C5b: Sessions at Convex`).
 
 ## Lifetime and inactivity
 
@@ -94,6 +96,25 @@ This covers ASVS 6.1.1 and 6.3.1.
   - Strict has limits on combined sign-in-or-up flows: the instance must be in Open access mode, password can't be the starting strategy, and username identifiers aren't supported (same page).
   - Clerk's docs cover neither the forgot-password flow nor response timing (matrix 6.3.8).
 - **Composition.** No character rules and no strength score are enforced. Any password of 15 or more characters that isn't breached is accepted (matrix 6.2.5).
+
+### Context-specific words
+
+This covers ASVS 6.1.2. These words make a LendLoop password easy to guess:
+
+| Kind | Words |
+|---|---|
+| Product | lendloop, also written "lend loop" or "lend-loop" |
+| Organization | fluence (LendLoop is a take-home for Fluence International) |
+| System names | moonjelly (the local compose project), convex, clerk, n8n, mailpit, postgres |
+| Roles | admin, administrator, operator, user, lender, borrower, trusted lender |
+| Features | tools, listings, requests, incoming, loans, automation |
+| Tool categories | power tools, hand tools, garden, kitchen, camping, cleaning |
+| Default display name | neighbor, neighbour |
+| The account itself | its email address, the part before the @, and its display name |
+
+**The rule.** Refuse a new or changed password that, ignoring case and the usual substitutions (0 for o, 1 for i or l, 3 for e, 4 or @ for a, 5 or $ for s, 7 for t), is made only of these words, digits, spaces and punctuation. "LendLoopAdmin2026!" is refused. A passphrase that merely contains one of these words is not.
+
+**Not enforced yet.** Clerk's password docs offer no custom word list ([Clerk: passwords](https://clerk.com/docs/guides/secure/password-protection-and-rules)), so today only the 15-character minimum and the breach check stand between these words and a password (matrix 6.2.11).
 
 ### Malicious lockout is not prevented
 
@@ -216,6 +237,29 @@ Neither creates a LendLoop session.
 
 Strength is not enforced the same on every row: the last one reaches Convex with no factor at all. That is the `fva` gap.
 
+## MFA reset by the operator
+
+This covers ASVS 6.4.4: when a second factor is lost, identity is proven as strongly as at enrolment. LendLoop has no reset of its own. Clerk holds the factors, and LendLoop's admins can't change them.
+
+**What enrolment proved.** TOTP is enrolled in a pending session (MFA enforcement, above). To reach that session:
+- a password user signed up with the password and an email code sent to the address (P8 (a));
+- a Google user signed in through Google.
+
+So enrolment rests on the password, or Google, plus control of the account's verified email address.
+
+**Self-service first.** A user who still has a backup code signs in with it, then enrols a new authenticator on Clerk's account page (user menu, then "Manage account", then Security) ([Clerk: MFA recovery](https://clerk.com/docs/guides/secure/mfa-recovery)). Backup codes were issued at enrolment, so this keeps enrolment strength.
+
+**The operator's reset,** for a user with neither the authenticator nor a backup code. Only the operator does it, with Clerk dashboard access or `CLERK_SECRET_KEY`.
+1. Find the account in the Clerk dashboard. From here on, use the verified email address Clerk holds for it, never an address or phone number given in the request.
+2. Send a one-time code to that address: random, at least 6 digits, used once, valid for 10 minutes. The message says it is for an MFA reset on LendLoop, and that the owner should report it if they didn't ask. The requester reads the code back. A wrong or late code ends the attempt, and a new attempt sends a new code. This proves control of the address, as the sign-up code did.
+3. Remove every second factor: in the dashboard, remove the authenticator app (removing the last factor also deletes the backup codes), or call the Backend API's `users.disableUserMFA(userId)` (same Clerk page). Don't change or set the password: the next sign-in must prove the existing one.
+4. Revoke the user's sessions, in the dashboard or with the Backend API's `sessions.getSessionList` and `sessions.revokeSession`. Clerk's reset doesn't revoke them (same page), and a session on a lost phone stays active for up to 7 days.
+5. The user signs in again: a password user with the existing password, plus Device Trust's email code on a new device; a Google user through Google. With "Require multi-factor authentication" on, Clerk asks the user to enrol again (same page), and until then the session is pending, which Convex refuses (MFA enforcement, above).
+
+So the reset asks for what enrolment did, the password or Google plus the email address (step 2), before a new factor is enrolled. It is no stronger than that: email is a weak channel (matrix 6.3.6).
+
+**Not run.** The procedure is untested: removing a real user's factors is a Clerk change. That re-enrolment is required after a reset, and that Device Trust still applies, comes from Clerk's page. No LendLoop audit row records a reset, because it happens in Clerk. Clerk's own logs are in `docs/security/logging-inventory.md#Summary`.
+
 ## Step-up
 
 - **Admin actions have no step-up yet.**
@@ -245,7 +289,7 @@ Strength is not enforced the same on every row: the last one reaches Convex with
 **What Convex checks instead:** `sts === "active"`.
 - A session made through the Backend API is created without any factor (`tests/integration/helpers.ts#clerk.sessions.createSession({ userId: u.id })`), yet it is active. Its token's `fva` second-factor age is −1 (`tests/integration/auth-probes.int.test.ts#fva's second-factor age is -1`).
 - Convex lets such a session through. That is how the integration suite signs in (`tests/integration/helpers.ts#its token carries sts "active"`).
-- So the fallback is the opposite of what ASVS asks: Convex treats every active session as if MFA was completed.
+- So `sts` says nothing about factors: Convex can't tell such a session from one that used MFA. How LendLoop counts it is The minimum-strength fallback, below.
 
 **Compensating controls:**
 1. Clerk requires MFA on every sign-in pathway a user can reach (the table above; README §4).
@@ -255,7 +299,17 @@ Strength is not enforced the same on every row: the last one reaches Convex with
 
 **Probed, and it stays.** The claim names that reach Convex were logged on the live backend on 2026-12-03 (`tasks/todo.md#probe: log the identity's claim names on the live backend`; Auth probes (C1), below). No second-factor claim is among them, so Convex has nothing to require today.
 - **Untried.** The scalar custom claims `sts`, `sid` and `v` do pass. A scalar second-factor claim set through Clerk's session-token customization might pass too. Trying it needs an owner-approved Clerk dashboard change, tracked in Layer 4 (`tasks/todo.md#Left: try a scalar second-factor claim`).
-- **The documented fallback.** ASVS 6.8.4 accepts a documented fallback that assumes the weakest method when the IdP's information doesn't arrive. Today's fallback assumes the opposite (above). Writing that fallback is a docs change in this repo, planned in the closure plan's C8a.
+- **The documented fallback.** ASVS 6.8.4 accepts a documented fallback that assumes the weakest method when the IdP's information doesn't arrive. LendLoop's is the next section.
+
+## The minimum-strength fallback
+
+This covers ASVS 6.8.4. No claim that says which factors a session used reaches Convex (The fva gap, above). So LendLoop assumes the weakest method: **every session that reaches Convex counts as signed in with a password alone**, one factor, whatever Clerk asked for at sign-in.
+- **What `sts: "active"` means here:** Clerk considers the session complete. LendLoop reads nothing about factors from it.
+- **No Convex function is granted on the strength of MFA.** Every rule in `docs/security/authorization.md` rests on the caller's identity, role, ownership and suspension, read from the token's subject and the `users` table, never on which factors the caller used.
+- **What that implies today.** Admin actions (suspending, removing a listing, setting Trusted Lender) run on what Convex must count as one factor. Nothing asks for more yet: there is no step-up (Step-up, above). Admin step-up, Clerk's reverification plus a signed, single-use assertion, is Layer 4 (matrix 7.5.3).
+- **MFA still guards sign-in.** Clerk requires it on every way in a user can reach (Every way in, above). That is Clerk's control, and Convex can't check it.
+- **Below even this:** a session made through the Backend API used no factor at all. It needs `CLERK_SECRET_KEY`, whose holder controls the Clerk instance anyway (Compensating controls, above).
+- **What would change it:** a second-factor claim that reaches Convex, untried (Layer 4). Until then, a function that needs more than a password must get it from step-up, not from the session.
 
 ## Auth probes (C1)
 
@@ -323,7 +377,7 @@ See Deletion, above (matrix 7.4.2).
 - **Maximum lifetime: 7 days**, locked on the Hobby plan (7.3.2). This and the inactivity timeout are in the production note.
 - **A captured token outlives sign-out** by up to 60 s (7.4.1; production note).
 - **Convex doesn't check `nbf`** (9.2.1; observed in Auth probes (C1)). The Clerk tokens seen carry `nbf` no later than `iat`, so the missing check doesn't touch them.
-- **The `fva` gap** (above): Convex drops `fva` (observed in Auth probes (C1)). A scalar claim through Clerk's session-token customization is untried (Layer 4), and the documented minimum-strength fallback is planned for C8a.
+- **The `fva` gap** (above): Convex drops `fva` (observed in Auth probes (C1)). A scalar claim through Clerk's session-token customization is untried (Layer 4). Until one arrives, Convex counts every session as password-only (The minimum-strength fallback, above).
 - **No phishing-resistant factor.** TOTP and backup codes only, so 6.3.3's Level 3 clause is not met (production note).
 - **Email still reaches authentication in five places** (P8; matrix 6.3.6). Each is inferred from Clerk accepting the `prepare` call on a test address:
   - sign-up verification;
@@ -338,4 +392,4 @@ See Deletion, above (matrix 7.4.2).
   - So a password change within 10 minutes of sign-in asks for nothing more (6.2.3).
 - **Malicious lockout is not prevented** (6.1.1; production note).
 - **Clerk's password field is unverified.** That it is masked and allows paste is known only from Clerk's UI source at `f50f48c`, not matched to the running build (6.2.6, 6.2.7). An E2E check of the hosted form is tracked in Layer 4.
-- **No concurrent-session limit** is defined (7.1.2).
+- **No concurrent-session limit**, by design (7.1.2; Concurrent sessions, above).

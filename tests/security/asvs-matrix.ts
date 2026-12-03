@@ -605,8 +605,8 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Clerk's scripts (clerk-js and its UI, by major-version tag) and its bot-protection challenge load from Clerk and Cloudflare without SRI, with no per-resource decision written down, tracked in Layer 4.",
-    evidence: ["app/layout.tsx#<ClerkProvider"],
+      "risky-components.md decides each external script without SRI (clerk-js and its UI by major-version tag, Clerk's protect scripts, Cloudflare's sign-up challenge); none can carry SRI, a pin (closure task C11) adds a version but no hash, and same-origin serving is in the production note.",
+    evidence: ["docs/security/risky-components.md#External scripts without SRI", "app/layout.tsx#<ClerkProvider"],
   },
   "3.7.1": {
     status: "owned",
@@ -790,11 +790,10 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["docs/security/sessions.md#Malicious lockout is not prevented", CLERK_LOCKOUT],
   },
   "6.1.2": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "No list of context-specific words (LendLoop, its role and feature names) is documented, and Clerk's password docs offer no custom word list to enforce one with (6.2.11); writing the list is tracked in Layer 4.",
-    evidence: [CLERK_PASSWORDS],
+      "sessions.md lists LendLoop's context-specific words (product, organization, system, role, feature and category names, the default display name, the account's own email and name) and the rule for refusing them; enforcing it is 6.2.11.",
+    evidence: ["docs/security/sessions.md#Context-specific words", "docs/security/sessions.md#is made only of these words, digits, spaces and punctuation"],
   },
   "6.1.3": {
     status: "owned",
@@ -871,8 +870,8 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "No context-specific word list exists (6.1.2), and Clerk's password docs offer no way to enforce one beyond the breach check (inherited, unverified); tracked in the production note.",
-    evidence: [CLERK_PASSWORDS],
+      "The context-specific word list (6.1.2) is documented but not enforced: Clerk's password docs offer no way to enforce one beyond the breach check (inherited, unverified); tracked in the production note.",
+    evidence: [CLERK_PASSWORDS, "docs/security/sessions.md#Not enforced yet."],
   },
   "6.2.12": {
     status: "inherited",
@@ -971,11 +970,10 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["docs/spike/layer0-results.md#P8"],
   },
   "6.4.4": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "A user who lost the authenticator signs in with a backup code, or the operator resets their MFA in Clerk (Clerk docs), but no identity-proofing step at enrolment strength is defined for that reset; tracked in the production note.",
-    evidence: [CLERK_MFA_RECOVERY],
+      "sessions.md sets the operator's MFA reset: a one-time code to the verified address on file, then factors removed, sessions revoked and the password kept, so re-enrolment (Clerk docs) needs the password or Google plus the email, as enrolment did; untested.",
+    evidence: ["docs/security/sessions.md#MFA reset by the operator", "docs/spike/layer0-results.md#P8", CLERK_MFA_RECOVERY],
   },
   "6.4.5": {
     status: "N/A",
@@ -1088,11 +1086,16 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.8.3": { status: "N/A", reason: "No SAML anywhere: Clerk's tokens are JWTs and Google sign-in is OAuth.", evidence: [] },
   "6.8.4": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "LendLoop expects MFA, but no factor claim reaches Convex (C1 probe: fva is dropped), and its fallback treats an active session as MFA-complete, not as the weakest method; the documented minimum-strength fallback ASVS allows is a docs change (closure plan, C8a); a factor claim is tracked in Layer 4.",
-    evidence: ["convex/lib/authz.ts#isActiveSession", CONVEX_IDENTITY, "docs/security/sessions.md#The fva gap", "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03", FACTOR_CLAIM_TODO],
+      "No factor claim reaches Convex (C1 probe), so sessions.md's documented fallback counts every session as password-only: no Convex function is granted on MFA, and admin actions run at that strength until step-up (7.5.3, Layer 4).",
+    evidence: [
+      "docs/security/sessions.md#The minimum-strength fallback",
+      "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03",
+      "convex/lib/authz.ts#isActiveSession",
+      CONVEX_IDENTITY,
+      FACTOR_CLAIM_TODO,
+    ],
   },
 
   // V7 Session Management. Clerk holds the session; Convex holds none and checks the JWT on every call. The session
@@ -1106,11 +1109,13 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["docs/security/sessions.md#Lifetime and inactivity", NIST_800_63B, "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03"],
   },
   "7.1.2": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "No limit on concurrent sessions per account is set or decided, and nothing is defined for reaching one: each browser gets its own Clerk session and E2E holds two for one account at once; a documented decision is tracked in Layer 4.",
-    evidence: ["docs/security/sessions.md#Concurrent sessions"],
+      "sessions.md defines no limit on concurrent sessions per account, with the reason, and what happens: a new sign-in neither ends nor is refused by the others; sessions end by the user's revocation, suspension or, after C5b, the idle and age limits.",
+    evidence: [
+      "docs/security/sessions.md#Concurrent sessions: no limit",
+      "tests/e2e/signout.spec.ts#a visit to /signed-out while signed in does not sign the user out",
+    ],
   },
   "7.1.3": {
     status: "owned",
@@ -1259,18 +1264,20 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["docs/security/authorization.md#Never sets role, trustedLender or suspension fields", "docs/security/authorization.md#(never email)"],
   },
   "8.1.3": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "The only contextual inputs are the client IP for the / limit (README §8) and token times; no document lists them as security-decision attributes, and adaptive controls are a gap accepted in spec §6.3 (no device or location signal).",
-    evidence: [ADAPTIVE_GAP, "lib/publicLimit.ts#x-forwarded-for is client-controlled"],
+      "authorization.md lists each contextual attribute in a security decision: the client address (the / limit), method and file extension, the token's iat, nbf and exp, its sts, sid once C5b lands, per-user call rates and the n8n envelope's time; no time of day, location or device.",
+    evidence: ["docs/security/authorization.md#Contextual attributes", "proxy.ts#allow(clientIp(", "lib/publicLimit.ts#export function allow"],
   },
   "8.1.4": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "No document sets how environmental or contextual factors feed decisions (attributes, thresholds, challenge or step-up), as none do beyond the per-IP / limit; adaptive controls are a gap accepted in spec §6.3.",
-    evidence: [ADAPTIVE_GAP],
+      "authorization.md gives each attribute's threshold and decision (allow, 429 with Retry-After, 405, 404, UNAUTHENTICATED, RATE_LIMITED, 401, sign-in redirect), states that LendLoop makes no challenge or step-up (Layer 4), and names Clerk's own.",
+    evidence: [
+      "docs/security/authorization.md#Contextual attributes",
+      "tests/unit/public-limit.test.ts#GET / passes 60 a minute per IP, then answers 429 with Retry-After and no-store",
+      "tests/unit/proxy.test.ts#a 405 writes one line: requestId, event, path, method, client; never the address",
+    ],
   },
   "8.2.1": {
     status: "owned",
@@ -2349,11 +2356,15 @@ export const MATRIX: Record<string, Row> = {
   // V16 Security Logging and Error Handling. docs/security/logging-inventory.md is the inventory (16.1.1) and holds
   // carries 1, 2, 18 and 23. LendLoop's function log lines live only in the backend's bounded log window.
   "16.1.1": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "logging-inventory.md gives each layer's events, format, place, use, readers and retention (Next.js, Convex's function logs, the audit table, container output, n8n, the browser), but what Clerk records and how long it keeps it was not checked; Layer 4.",
-    evidence: [`${LOGS}#Summary`, `${LOGS}#Observed on the running stack (2026-12-03)`],
+      "logging-inventory.md gives each layer's events, format, place, use, readers and retention: Next.js, Convex's function logs, the audit table, container output, n8n, the browser, and Clerk's Application Logs (1 day on Hobby, from Clerk's docs).",
+    evidence: [
+      `${LOGS}#Summary`,
+      `${LOGS}#Observed on the running stack (2026-12-03)`,
+      `${LOGS}#1 day on the Hobby plan this instance is on`,
+      "https://clerk.com/docs/guides/dashboard/logs/overview",
+    ],
   },
   "16.2.1": {
     status: "gap",
