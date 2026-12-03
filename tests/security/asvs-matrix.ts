@@ -1814,7 +1814,7 @@ export const MATRIX: Record<string, Row> = {
   "14.2.2": {
     status: "gap",
     reason:
-      "Signed-in pages and / are no-store and no proxy or CDN sits in front of the app locally, but Convex keeps query results in its own server cache, purged on rules not checked here, and a production CDN is unverified; production note.",
+      "Signed-in pages and / are no-store and no proxy or CDN sits in front of the app locally, but Convex keeps query results in its own server cache, purged on rules not checked here (Layer 4), and a production CDN is unverified (production note).",
     evidence: ["next.config.ts#Signed-in pages must never be cached (ASVS 14.3.2)", "tests/e2e/headers.spec.ts#signed-in /tools response is no-store", `${LOGS}#Cached queries leave no allow line (carry 2)`],
   },
   "14.2.3": {
@@ -1831,7 +1831,7 @@ export const MATRIX: Record<string, Row> = {
   "14.2.4": {
     status: "gap",
     reason:
-      "Retention, minimal payloads and access rules run as data-classification.md sets them (tested) and its logging rule only in part (Convex echoes refused arguments), but the Convex and Postgres volumes are unencrypted and compose hops are plain; production note, Layer 4.",
+      "Retention and minimal payloads run as data-classification.md sets them (tested), but its access and logging rules only in part (Mailpit, Postgres, Convex's argument echo) and its encryption rules not at all: unencrypted volumes, plain compose hops; production note, Layer 4.",
     evidence: [`${DC}#Where the rules are not met locally`, NO_PII_LOGS, "tests/unit/compose-retention.test.ts#retention outside Convex"],
   },
   "14.2.5": {
@@ -1843,7 +1843,7 @@ export const MATRIX: Record<string, Row> = {
   "14.2.6": {
     status: "gap",
     reason:
-      "Queries return field-by-field DTOs with no email and n8n gets only the §6.7 fields (tested), but n8n shows failed runs' full payloads to its owner for 7 days (R16) and Mailpit's sign-in-free UI every email; Layer 4 (Mailpit login), production note.",
+      "Queries return field-by-field DTOs with no email and n8n gets only the §6.7 fields (tested), but n8n shows failed runs' full payloads to its owner for 7 days (accepted, R16) and Mailpit's sign-in-free UI every email; Layer 4 (Mailpit login).",
     evidence: [
       NO_DTO_EMAIL,
       "tests/convex/loans.test.ts#myRequests and incoming never expose email",
@@ -1867,7 +1867,7 @@ export const MATRIX: Record<string, Row> = {
   "14.3.1": {
     status: "gap",
     reason:
-      "Sign-out from the user menu or the suspended panel lands on /signed-out, whose Clear-Site-Data \"cache\", \"storage\" and full page load cleared storage and heap in E2E (Chromium), but a session that expires, is banned or can't reach the server clears nothing; Layer 4.",
+      "Menu and suspended-panel sign-outs reach /signed-out: Clear-Site-Data \"cache\", \"storage\" and a full load (storage, heap cleared in Chromium E2E, menu path). Not covered: expiry, ban, no server; MFA-setup link; other tabs; cache effect; other browsers; cross-site visits clear storage only; Layer 4.",
     evidence: [
       "app/signed-out/route.ts#Clear-Site-Data",
       "tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back",
@@ -1905,8 +1905,8 @@ export const MATRIX: Record<string, Row> = {
   "15.1.2": {
     status: "gap",
     reason:
-      "package-lock.json pins all 539 npm packages with integrity hashes, all from registry.npmjs.org, and compose pins each image by digest, but no SBOM lists what the images bundle; tracked in Layer 4 (SBOM).",
-    evidence: ["package-lock.json", `${RISKY}#All 539 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
+      "package-lock.json pins all 540 npm packages with integrity hashes, all from registry.npmjs.org, and compose pins each image by digest, but no SBOM lists what the images bundle; tracked in Layer 4 (SBOM).",
+    evidence: ["package-lock.json", `${RISKY}#All 540 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
   },
   "15.1.3": {
     status: "gap",
@@ -1956,8 +1956,8 @@ export const MATRIX: Record<string, Row> = {
   "15.2.4": {
     status: "gap",
     reason:
-      "All 539 npm packages resolve to registry.npmjs.org with integrity hashes, CI checks registry signatures and no internal package name exists to confuse, but what the images bundle, pinned only by image digest, was never inventoried; Layer 4 (SBOM).",
-    evidence: [".github/workflows/ci.yml#npm audit signatures", `${RISKY}#All 539 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
+      "All 540 npm packages resolve to registry.npmjs.org with integrity hashes, CI checks registry signatures and no internal package name exists to confuse, but what the images bundle, pinned only by image digest, was never inventoried; Layer 4 (SBOM).",
+    evidence: [".github/workflows/ci.yml#npm audit signatures", `${RISKY}#All 540 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
   },
   "15.2.5": {
     status: "gap",
@@ -2056,7 +2056,7 @@ export const MATRIX: Record<string, Row> = {
   "15.4.4": {
     status: "gap",
     reason:
-      "Per-user rate limits and per-run caps keep one user or job from monopolizing Convex, but how self-hosted Convex and n8n's runner share their threads between requests is undocumented and unprobed (inherited, unverified); production note.",
+      "Per-user rate limits and per-run caps keep one user or job from monopolizing Convex, but how self-hosted Convex and n8n's runner share their threads between requests is undocumented and unprobed (inherited, unverified); Layer 4 (source at 4133a70, runner concurrency), production note.",
     evidence: ["convex/lib/limits.ts#export const RATE_LIMITS", "convex/lib/outbox.ts#export const SWEEP_BATCH = 25"],
   },
 

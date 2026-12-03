@@ -59,7 +59,7 @@ These apply to every third-party component: npm packages (direct and transitive)
 - **Mitigation:**
   - Code nodes run in a separate runner container, not in n8n's process (`docker-compose.yml#N8N_RUNNERS_MODE: external`). The runner starts Node.js with `--disallow-code-generation-from-strings` and `--disable-proto=delete`, passes it only a short allow-list of environment variables, and allows only the `crypto` built-in (`infra/n8n/n8n-task-runners.json#"NODE_FUNCTION_ALLOW_BUILTIN": "crypto"`); the Python runner allows no modules.
   - Code nodes can't read n8n's environment (`docker-compose.yml#N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"`, pinned by `tests/unit/compose-retention.test.ts#Code nodes cannot read the container's environment`).
-  - Diagnostics, templates and version notifications are off; payloads are capped at 64 KiB (`docker-compose.yml#N8N_PAYLOAD_SIZE_MAX: "0.0625"`); run data is pruned; every call between n8n and Convex is signed both ways.
+  - Diagnostics, templates and version notifications are off; payloads are capped at 64 KiB (`docker-compose.yml#N8N_PAYLOAD_SIZE_MAX: "0.0625"`); run data is pruned; every call between n8n and Convex is signed both ways (the `/n8n/overdue` reply is not; carry 19).
   - The workflows are committed, checked by `tests/unit/workflow-exports.test.ts` and re-imported by `scripts/setup-automation.sh`.
 - **Update policy:** the time frames above. n8n and the runner image move together, at the same version. An update re-runs the workflow-export tests and the integration suite, and re-checks the environment pins, because n8n's settings have changed meaning between versions (R70: 3.4.1 dropped the inline binary mode).
 
@@ -125,7 +125,11 @@ Operator-written JavaScript that runs on each notification and reminder: it veri
 `setRole`, `suspendUser`, `unsuspendUser`, `anonymizeUser` and `closeLoan` (`docs/security/authorization.md#Operator-only functions`): role grants, suspensions of anyone (admins included), erasure, and closing loans for a lender.
 
 - **Why dangerous:** each one changes another person's access or data, and `anonymizeUser` cannot be undone.
-- **Protections:** internal only, so no session can call them; addressed by exact email, failing loudly on no match or several; audited with actor `operator`; the same checks as the admin path (no double suspension, refusal while the user lends a loan in progress).
+- **Protections:**
+  - Internal only, so no session can call them; each is audited with actor `operator`.
+  - `setRole`, `suspendUser` and `unsuspendUser` find their target by exact email and fail loudly on no match or on several.
+  - `anonymizeUser` takes a `userId` and `closeLoan` a `loanId` (`convex/internal/admin.ts#args: { userId: v.id("users") }`). They act on whatever id the operator pastes, with no lookup to catch the wrong one. So the one irreversible command has no name check: the README erasure steps are the only guard.
+  - The same state checks as the admin path apply: no double suspension, and `anonymizeUser` refuses while the user lends a loan in progress.
 
 ### The retention job's deletes
 
@@ -146,6 +150,6 @@ The suspend action bans the user in Clerk with `CLERK_SECRET_KEY`, which carries
 ## Observed (2026-12-03)
 
 - `npm audit` on the lockfile reported 0 vulnerabilities at every severity.
-- All 539 packages in `package-lock.json` resolve to `https://registry.npmjs.org/` and carry an integrity hash; there is no `.npmrc`. CI also runs `npm audit signatures` on every run (`.github/workflows/ci.yml#npm audit signatures`).
+- All 540 packages in `package-lock.json` resolve to `https://registry.npmjs.org/` and carry an integrity hash; there is no `.npmrc`. CI also runs `npm audit signatures` on every run (`.github/workflows/ci.yml#npm audit signatures`).
 - The installed `@clerk/shared` picks the browser script's version as the major version of its bundled default (6.48.0, so `@6`), unless the app sets one; LendLoop sets none.
 - The six images are pinned by digest; no image was scanned for known vulnerabilities.

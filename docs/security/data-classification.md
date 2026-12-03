@@ -12,7 +12,7 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 |---|---|
 | **Public** | Shown to anyone: the name and category of live, available tools on `/`, and the app's own pages and files. |
 | **Internal** | Shown only to signed-in parties or the operator: loans, tool details, roles, flags, automation events, audit rows, and identifiers (Convex ids, Clerk user ids, `tokenIdentifier`). An identifier names no one by itself, but it links records to one person, so erasure lists where identifiers stay. |
-| **Personal** | Identifies or describes a person: email, display name, and free text an admin writes about a person or listing (suspension and removal reasons). Clerk's profile data, and the value Clerk's script keeps as `__clerk_protect_pid`, inferred from its name and shape to be a persistent visitor id. |
+| **Personal** | Identifies or describes a person: email, display name, and free text an admin writes about a person or listing (suspension and removal reasons). Clerk's profile data, the value Clerk's script keeps as `__clerk_protect_pid` (inferred from its name and shape to be a persistent visitor id), and client IP addresses. |
 | **Secret** | Grants access: keys, passwords and their hashes, TOTP secrets, session and dev-browser tokens, Clerk's bot-protection token, request nonces before use. |
 
 ### Rules per level
@@ -23,7 +23,7 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 | At rest, database level | None needed. | The host's volume encryption. | Encrypted at rest (volume or provider encryption). | An encrypted store (n8n encrypts its credentials; a vault in production, ASVS 13.3.1). |
 | Integrity | Convex transactions. | Convex transactions; HMAC-signed when it crosses between Convex and n8n. | As Internal. | As Internal; the HMAC keys are what make the signatures checkable. |
 | Retention | While listed. | The retention table below. | The retention table; anonymized after 365 days without activity, or on request. | Until rotated (`docs/security/secrets-and-rotation.md`). |
-| Logging | May be logged. | Ids, actions and categorical reasons may be logged. | Never in a log line or an audit row. Known exceptions: n8n's failed runs, admin-written reasons, the n8n owner's own email in n8n's event log, and whatever a caller puts in arguments Convex's validator refuses (Convex echoes them). | Never logged in any form, hashed or masked included. |
+| Logging | May be logged. | Ids, actions and categorical reasons may be logged. | Never in a log line or an audit row. Known exceptions: n8n's failed runs, admin-written reasons, the n8n owner's own email in n8n's event log, client IP addresses in the Convex backend's access log, and whatever a caller puts in arguments Convex's validator refuses (Convex echoes them). | Never logged in any form, hashed or masked included. |
 | Who may read the logs that hold it | The operator. | The operator (Convex admin key). | The operator only; n8n's failed runs only the n8n owner. | Not applicable: never logged. |
 | Shown to | Anyone. | The parties and admins, as `docs/security/authorization.md` sets. | The person, and the systems that mail them (n8n, the mail server). Admins and other users see display names, never an email. | Nobody; each service holds its own. |
 | Privacy measures | None needed. | Pseudonymous ids in logs; the outbox stores references only. | Minimal payloads (below); email in no DTO (`convex/lib/dto.ts#Email is in no DTO`); anonymization. | Not applicable. |
@@ -31,6 +31,7 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 **Where the rules are not met locally** (matrix 14.2.4):
 - The Convex volume and Postgres are not encrypted at rest, and every hop inside compose is plain HTTP or SMTP (matrix 12.3.x). Both are tracked in the production note.
 - The logging rules hold for LendLoop's own lines, not for everything the stack logs. Convex echoes the arguments of a call its validator refuses, so an admin's free-text reason sent with one stray field lands in the function log (matrix 16.2.5, Layer 4). Convex's own snapshot import puts an upload token in the URL, which the backend's access log records (below).
+- The access rules are not met for two copies of Personal data. Mailpit lets anyone who can reach port 8025 read every email, addresses included, with no sign-in (a login is a Layer 4 item, matrix 13.4.5). Anyone with the Postgres password can read n8n's failed runs, not only the n8n owner (production note).
 
 ## Field inventory
 
@@ -41,9 +42,10 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 | Field | Level | Who can read it | Sent to | Retention |
 |---|---|---|---|---|
 | `users.email` | Personal | The operator. No DTO returns it (`convex/schema.ts#PII: only ever sent to n8n as a recipient, never in a DTO`). | n8n, as the recipient of that user's own emails. | Wiped by anonymization. |
-| `users.displayName` | Personal | Signed-in users who share a loan or listing; admins; the user. | n8n, in emails to the user and their counterparty. | Wiped by anonymization. |
+| `users.displayName` | Personal | Every signed-in user, for each owner of a live listing (on the browse cards); the user's loan counterparties; admins; the user. | n8n, in emails to the user and their counterparty. | Wiped by anonymization. |
 | `users.suspensionReason` | Personal (admin free text) | The operator. | Nobody. | Wiped by anonymization; its audit row keeps a copy (see erasure). |
-| `users.tokenIdentifier`, `users.clerkUserId` | Internal | The operator. | Nobody (the Clerk id is in log lines as `subject`). | Kept on the anonymized row. |
+| `users.tokenIdentifier` | Internal | The operator. | Nobody. | Kept on the anonymized row. |
+| `users.clerkUserId` | Internal | The operator; admins, from `admin.suspendUser`, `admin.unsuspendUser` and `admin.confirmSuspended`, which return it to the admin server action. The operator's `suspendUser` and `unsuspendUser` return it too. | Clerk, from the admin server action's ban and unban calls. It also appears in log lines as `subject`. | Kept on the anonymized row. |
 | `users.role`, `trustedLender`, `suspendedAt`, `suspendedBy`, `anonymizedAt`, `createdAt`, `lastSeenAt` | Internal | Admins (role, badge, flags); the user (role, badge). | Nobody. | Kept; anonymization resets role and badge. |
 | `tools.name`, `tools.category` | Public while live and available, else Internal | Anyone on `/`; signed-in users. | n8n (tool name, in emails to the parties). | 30 days after removal, once no loan references the tool. |
 | `tools.description`, `tools.condition`, `ownerId`, timestamps | Internal (user-written text can hold anything) | Signed-in users. | Nobody. | As the tool. |
@@ -69,9 +71,9 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 | Notification payload | Personal | In flight, Convex to n8n (below). | n8n. | n8n, then the mail server. | Not stored by Convex. |
 | Overdue list | Personal | In flight, Convex to n8n. | n8n. | n8n, then the mail server. | Not stored by Convex. |
 | n8n run data (`execution_data` in Postgres) | Personal: the payloads above | n8n's Postgres. | The n8n owner (editor), and anyone with the Postgres password. | Nobody. | Successful and editor runs not kept; failed runs 7 days (`docker-compose.yml#EXECUTIONS_DATA_MAX_AGE: "168"`); annotated or voted runs never pruned. |
-| n8n's event log files (`n8nEventLog*.log`) | Internal, and the n8n owner's own name and email (Personal) | n8n's data volume. | The host's Docker users. | Nobody. | Rotated by size (observed below). |
+| n8n's event log files (`n8nEventLog*.log`) | Internal, and the n8n owner's own name and email (Personal) | n8n's data volume. | The host's Docker users. | Nobody. | Rotated by size (observed in `docs/security/logging-inventory.md#Observed on the running stack (2026-12-03)`). |
 | Mailpit messages | Personal: recipient address, names, tool, dates | Mailpit. | Anyone who can reach port 8025 (localhost only, no sign-in). | Nobody. | 7 days or 500 messages (`docker-compose.yml#MP_MAX_AGE: 7d`). |
-| Container output | Internal: the backend's access log holds client IP, method, path and user agent | Docker's `local` log driver on the host. | The host's Docker users. | Nobody. | 100 MB per container (`docs/security/logging-inventory.md`). |
+| Container output | Personal for the client IP addresses in the backend's access log; Internal for the rest (method, path, user agent, admin-key acceptances). Locally the addresses are loopback and compose-network ones. In production the browser talks to Convex directly, so real users' addresses land there. | Docker's `local` log driver on the host. | The host's Docker users. | Nobody. | 100 MB per container (`docs/security/logging-inventory.md`). |
 | Function logs | Internal: ids and categorical reasons | The Convex backend. | The operator. | Nobody. | A bounded window (`docs/security/logging-inventory.md`). |
 
 ## Retention
@@ -100,19 +102,21 @@ An erasure is `anonymizeUser` after the user is deleted in Clerk (README §5), o
 - **Identifiers.** The anonymized row keeps `clerkUserId` and `tokenIdentifier` and is never deleted. Loans, outbox rows and audit rows keep the user's Convex id until they age out. Function log lines and rate-limit keys carry the Clerk subject.
 - **Removed tool text.** The user's listings are soft-removed, not deleted: their name and description stay until retention deletes the tool, 30 days after removal and only once no loan references it. A tool with a closed loan therefore stays until that loan's 180 days have passed, and a counterparty still sees its name on that loan meanwhile.
 - **Convex's document history** (carry 3). The backend keeps earlier versions of every document, the wiped email and name included, for at least 14 days: `DOCUMENT_RETENTION_DELAY` defaults to 14 days at the running image's revision and is not set (probe below). "At least", because the backend deletes expired history in rate-limited batches. This replaces the "2 days" note in `tasks/todo.md`, which was never verified.
-- **n8n** (carry 27). A failed run keeps its payload, with the recipient's address and names, for up to 7 days (`tasks/todo.md#error runs keep personal data up to 7 days`). A run someone annotates or votes on in the editor is never pruned (`tasks/todo.md#annotated or voted runs are never pruned`); none existed on 2026-12-03.
+- **n8n** (carry 27). A failed run keeps its payload for up to 7 days (`tasks/todo.md#error runs keep personal data up to 7 days`): the recipient's address and names, and, in a notification's `eventId`, the recipient's Convex user id. A run someone annotates or votes on in the editor is never pruned (`tasks/todo.md#annotated or voted runs are never pruned`); none existed on 2026-12-03.
 - **Mailpit** keeps delivered emails up to 7 days or 500 messages. A production mail server's copies are outside LendLoop.
 - **Clerk.** The operator deletes the user in Clerk by hand first. Retention's automatic anonymization never touches Clerk, so an inactive user's Clerk account, with their email, name and factors, stays until someone deletes it.
-- **Logs.** Container output (client IPs and paths, 100 MB per container) and Convex's function log window age out on their own; neither holds an email.
+- **Logs.** Container output and Convex's function log window age out on their own, and neither holds an email. Container output is capped at 100 MB per container, and its access log holds client IP addresses (Personal) until that rotation drops them.
 - **Child rows of a deleted loan** (R62). Outbox rows, reminders and automation events hold only ids and age out on their own clocks, so an id-only reference lives at most 90 days.
 - **A suspended user** (R65). Their hidden listings don't count as live, so a suspended, inactive user is anonymized after 365 days like anyone else.
-- **Range budgets** (R61, R67). Each retention pass is sized to about 1,000 of Convex's 4,096 index ranges per transaction. The users step stops once about 100 listings have been removed; a suspended user with thousands of hidden listings would still push that one anonymization past the limit and stop that night's users step (accepted). The one-time backfill of pre-marker escalations in `jobs.daily` uses up to about 3,402 of 4,096 ranges (accepted).
+- **Range budgets** (R61, R67). Each retention pass is sized to about 1,000 of Convex's 4,096 index ranges per transaction. The users step stops once about 100 listings have been removed; a suspended user with thousands of hidden listings would still push that one anonymization past the limit and stop that night's users step (accepted, R67). The one-time backfill of pre-marker escalations in `jobs.daily` uses up to about 3,402 of 4,096 ranges (accepted, R67).
 - **An erasure race** (carry 38, inferred, not tested). `users.ensure` reactivates an anonymized row from the caller's token (`convex/users.ts#is reactivated with fresh data`). A Clerk session token minted before the Clerk deletion stays valid at Convex for up to 60 s (P17), so if `anonymizeUser` runs inside that window and the user's open tab calls `users.ensure`, the profile comes back with its email and name. Waiting out the token lifetime between the two steps avoids it; the README procedure is Task 8's, and a refusal to reactivate an operator-anonymized row is a Layer 4 item.
 - **Backups.** None are taken locally. A production backup would hold erased data until it expires (production note).
 
 ## Minimal payloads to n8n
 
-Spec §6.7. Each is the minimum the email needs; no Convex id but the loan's reaches n8n.
+Spec §6.7. Each is the minimum the email needs. Two Convex ids reach n8n:
+- the loan's id, in every notification's `eventId` and in each overdue-list item;
+- the recipient's user id, inside a notification's `eventId` (`${loanId}:v${version}:${recipientId}`, `convex/lib/notify.ts#const eventKey`), except for an escalation, whose key is `${loanId}:escalation`.
 
 - **Notification** (`convex/outbox.ts#Exactly these fields reach n8n (ASVS 14.2.6)`): `kind`, `recipientEmail` (the recipient's own address, the only email), `recipientDisplayName`, `counterpartyDisplayName` ("deleted user" once anonymized), `toolName`, `startDate`, `endDate`, `status` and `attempt`, in a signed envelope whose `eventId` is the outbox key (loan id, version and, except for an escalation, the recipient's user id). Tested: `tests/convex/outbox.test.ts#with only the envelope and the 9 fields`.
 - **Overdue list**: `loanId`, `borrowerEmail`, `borrowerDisplayName`, `toolName`, `endDate` (`tests/convex/n8n-routes.test.ts#items carry exactly the 5 fields`).
@@ -126,15 +130,17 @@ Matrix 14.3.1 is a gap. The mechanism is in `docs/security/sessions.md#Other tab
 **Covered**
 - Sign-out from the user menu (`app/layout.tsx#afterSignOutUrl="/signed-out"`) and from the suspended panel, through its own prop (`components/EnsureUser.tsx#redirectUrl="/signed-out"`), lands on `/signed-out`.
 - That response sends `Clear-Site-Data: "cache", "storage"` (`app/signed-out/route.ts#Clear-Site-Data`), without `"cookies"` by decision D5, and forces a full page load. The load drops the JS heap and with it the Convex client's cached query results.
-- E2E proves the heap marker, a localStorage entry and a Cache Storage entry are gone after both sign-outs (`tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back`, `tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data`). Clerk's own localStorage entries are in the same origin, so the same directive clears them.
+- **The user-menu path is proven to clear.** E2E shows the heap marker, a localStorage entry and a Cache Storage entry gone after that sign-out (`tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back`).
+- **The suspended-panel path is shown to reach the same response:** the header, exactly one full load of `/signed-out`, and Clerk signed out (`tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data`). That test sets and checks no markers, so its clearing is inferred from the header.
+- Clerk's own localStorage entries are in the same origin, so the same directive clears them.
 
-**Not covered, or caveats**
-- **A session that ends any other way** (expiry, a ban, a revocation from another device, or the server unreachable at sign-out): Clerk ends the session, but nothing clears client storage. A client-side clear on Clerk's session-end event is tracked in Layer 4.
-- **The sign-out link on Clerk's MFA setup screen** (`app/session-tasks/setup-mfa/page.tsx#TaskSetupMFA`) is untested. That session is pending, and Convex refuses pending tokens.
-- **Other open tabs.** One manual Chromium probe saw a second tab fully reload to Clerk's sign-in about 200 ms after the first signed out, with its heap gone. That its storage was cleared is inferred from Clear-Site-Data's origin-wide scope. It ran once and is not a committed test.
-- **The `"cache"` directive's effect** was not measurable: Playwright disables the HTTP cache while routes are registered and runs Chromium without bfcache.
-- **Chromium only.** All of this evidence comes from Chromium.
-- **A cross-site link to `/signed-out`** clears LendLoop's storage and cache in the visitor's browser, but it cannot sign anyone out (`tests/e2e/signout.spec.ts#a visit to /signed-out while signed in does not sign the user out`). The cost is a nuisance: the next page load re-fetches what was cleared.
+**Not covered, or caveats.** Each is tracked in Layer 4: a change or a test in this repo could close it.
+- **A session that ends any other way** (expiry, a ban, a revocation from another device, or the server unreachable at sign-out): Clerk ends the session, but nothing clears client storage. Layer 4: a client-side clear on Clerk's session-end event.
+- **The sign-out link on Clerk's MFA setup screen** (`app/session-tasks/setup-mfa/page.tsx#TaskSetupMFA`) is untested. That session is pending, and Convex refuses pending tokens. Layer 4: an E2E test.
+- **Other open tabs.** One manual Chromium probe saw a second tab fully reload to Clerk's sign-in about 200 ms after the first signed out, with its heap gone. That its storage was cleared is inferred from Clear-Site-Data's origin-wide scope. It ran once and is not a committed test. Layer 4: a two-tab E2E test.
+- **The `"cache"` directive's effect** was not measurable: Playwright disables the HTTP cache while routes are registered and runs Chromium without bfcache. Layer 4: a test without route interception.
+- **Chromium only.** All of this evidence comes from Chromium. Layer 4: run the sign-out tests in Firefox and WebKit.
+- **A cross-site link to `/signed-out`** clears LendLoop's storage and cache in the visitor's browser, but it cannot sign anyone out (`tests/e2e/signout.spec.ts#a visit to /signed-out while signed in does not sign the user out`). The cost is a nuisance: the next page load re-fetches what was cleared. Layer 4: send Clear-Site-Data only for a same-origin navigation (`Sec-Fetch-Site`).
 
 ## Observed on the running stack (2026-12-03)
 

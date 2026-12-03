@@ -11,13 +11,13 @@ Evidence is cited as `path#needle`. What was read off the running stack is in [O
 | Next.js server | Next.js's own request and error output; nothing from LendLoop's code | Next.js's text lines | The output of the process running `next dev` or `next start` | Whoever runs the process | Not stored |
 | Convex function logs | LendLoop's decision, error and job lines; Convex's own function errors | One JSON object per line from LendLoop; Convex's text for its own errors | The backend's log stream (`npx convex logs`, the dashboard's Logs page) | The operator (admin key) | A bounded window: about 3.8 hours on 2026-12-03 |
 | Convex `auditEvents` table | Every audited decision and change | A Convex document | The Convex database | The operator (admin key) | 365 days |
-| Convex backend container output | HTTP access log, admin-key use, backend warnings | Text lines | Docker's `local` log driver on the host | The host's Docker users | 100 MB per container |
+| Convex backend container output | HTTP access log with client IP addresses (Personal), admin-key use, backend warnings | Text lines | Docker's `local` log driver on the host | The host's Docker users | 100 MB per container |
 | n8n run data | Each failed run's node inputs and outputs | n8n's JSON | `execution_data` in n8n's Postgres | The n8n owner; Postgres password holders | 7 days; successful and editor runs not kept |
 | n8n event log | Workflow, node and runner events | JSON lines | `n8nEventLog*.log` in n8n's data volume | The host's Docker users | Rotated by size: about 4.7 hours on 2026-12-03 |
 | n8n, runner, Postgres, Mailpit and dashboard output | Each service's own logger | Text lines | Docker's `local` log driver | The host's Docker users | 100 MB per container |
 | Clerk | Sign-in, sign-up and session events | Clerk's | Clerk's systems and dashboard | The operator, through the Clerk dashboard | Not checked |
 | Clerk telemetry (development instances) | SDK events and SDK log entries | JSON | `https://clerk-telemetry.com` | Clerk | Clerk's |
-| Browser console | Nothing from LendLoop's code; Clerk prints development warnings | Text | The user's browser | The user | The tab's lifetime |
+| Browser console | Nothing from LendLoop's code, but only because `REDACT_LOGS_TO_CLIENT` is set (carry 1 below); Clerk prints development warnings | Text | The user's browser | The user | The tab's lifetime |
 
 No layer ships its logs anywhere else: no log stream, collector or error tracker is configured, Convex's beacon is off (`docker-compose.yml#DISABLE_BEACON: "true"`) and so are n8n's diagnostics (`docker-compose.yml#N8N_DIAGNOSTICS_ENABLED: "false"`).
 
@@ -73,7 +73,7 @@ It does not cover Convex's own error lines (above), n8n's loggers or Next.js's o
 
 ## Generic errors to clients (carry 1)
 
-`REDACT_LOGS_TO_CLIENT` is load-bearing (`docker-compose.yml#REDACT_LOGS_TO_CLIENT: "true"`). LendLoop's wrappers turn every decision into a bare code and replace any foreign `ConvexError` with a plain error (`convex/lib/functions.ts#Convex never redacts a ConvexError's data.`), but they let every other error through on the strength of the backend redacting it (`convex/lib/functions.ts#Other errors pass through unchanged (Convex redacts their message)`). With the flag off, a thrown error's message, and Convex's argument echo, would reach the browser. The same flag is why a failed `npx convex run` prints only "Server Error" (`README.md#prints only "Server Error". Read the real error code with`).
+`REDACT_LOGS_TO_CLIENT` is load-bearing (`docker-compose.yml#REDACT_LOGS_TO_CLIENT: "true"`). LendLoop's wrappers turn every decision into a bare code and replace any foreign `ConvexError` with a plain error (`convex/lib/functions.ts#Convex never redacts a ConvexError's data.`), but they let every other error through on the strength of the backend redacting it (`convex/lib/functions.ts#Other errors pass through unchanged (Convex redacts their message)`). With the flag off, a thrown error's message and Convex's argument echo would reach the browser. So would every function's log lines: the backend forwards them to the client that made the call ([`config.rs` at `4133a70`](https://github.com/get-convex/convex-backend/blob/4133a70fbe1fb3565c51e806a362d3c11a4afed4/crates/local_backend/src/config.rs): "If set, logs will be redacted from clients"). Every `authz.*` line would then reach the caller's browser console. The same flag is why a failed `npx convex run` prints only "Server Error" (`README.md#prints only "Server Error". Read the real error code with`).
 
 ## Cached queries leave no allow line (carry 2)
 
