@@ -56,10 +56,9 @@ function requirement(text: string): string {
 const evidence = (r: Row) => r.evidence.map((e) => (isUrl(e) ? `<${e}>` : `\`${e}\``)).join(", ");
 
 function renderMatrixDoc(matrix: Record<string, Row>): string {
-  const count = (level: number | null, status: Status | null) =>
-    TSV.filter((r) => (level === null || r.level === level) && (status === null ? !(r.id in matrix) : matrix[r.id]?.status === status)).length;
+  const count = (level: number | null, status: Status) => TSV.filter((r) => (level === null || r.level === level) && matrix[r.id].status === status).length;
   const levelRow = (label: string, level: number | null) =>
-    `| ${label} | ${[...STATUSES, null].map((s) => count(level, s)).join(" | ")} | ${TSV.filter((r) => level === null || r.level === level).length} |`;
+    `| ${label} | ${STATUSES.map((s) => count(level, s)).join(" | ")} | ${TSV.filter((r) => level === null || r.level === level).length} |`;
   return [
     "# ASVS 5.0 matrix",
     "",
@@ -76,28 +75,24 @@ function renderMatrixDoc(matrix: Record<string, Row>): string {
     "",
     "## Summary",
     "",
-    "| Level | owned | inherited | gap | N/A | not yet classified | total |",
-    "|---|---|---|---|---|---|---|",
+    "| Level | owned | inherited | gap | N/A | total |",
+    "|---|---|---|---|---|---|",
     levelRow("L1", 1),
     levelRow("L2", 2),
     levelRow("L3", 3),
     levelRow("All", null),
     ...CHAPTERS.flatMap((name, i) => {
-      const reqs = TSV.filter((r) => r.id.split(".")[0] === String(i + 1) && r.id in matrix);
+      const reqs = TSV.filter((r) => r.id.split(".")[0] === String(i + 1));
       return [
         "",
         `## V${i + 1} ${name}`,
         "",
-        ...(reqs.length === 0
-          ? ["Not yet classified."]
-          : [
-              "| ID | L | Requirement | Status | Reason | Evidence |",
-              "|---|---|---|---|---|---|",
-              ...reqs.map((r) => {
-                const row = matrix[r.id];
-                return `| ${r.id} | ${r.level} | ${cell(requirement(r.text))} | ${row.status} | ${cell(row.reason)} | ${cell(evidence(row))} |`;
-              }),
-            ]),
+        "| ID | L | Requirement | Status | Reason | Evidence |",
+        "|---|---|---|---|---|---|",
+        ...reqs.map((r) => {
+          const row = matrix[r.id];
+          return `| ${r.id} | ${r.level} | ${cell(requirement(r.text))} | ${row.status} | ${cell(row.reason)} | ${cell(evidence(row))} |`;
+        }),
       ];
     }),
     "",
@@ -109,6 +104,30 @@ const ROWS = Object.entries(MATRIX);
 describe("ASVS matrix rows", () => {
   it("every key is an ASVS 5.0 ID", () => {
     expect(Object.keys(MATRIX).filter((id) => !IDS.has(id))).toEqual([]);
+  });
+
+  // Completeness: the matrix classifies every requirement, so the generator never meets an unclassified one.
+  it("the TSV holds 345 unique requirements, 70 at L1, 183 at L2 and 92 at L3", () => {
+    expect(TSV).toHaveLength(345);
+    expect(IDS.size).toBe(345);
+    expect([1, 2, 3].map((l) => TSV.filter((r) => r.level === l).length)).toEqual([70, 183, 92]);
+  });
+
+  it("every ASVS 5.0 requirement has a row: the keys are exactly the TSV's IDs", () => {
+    expect(TSV.filter((r) => !(r.id in MATRIX)).map((r) => r.id)).toEqual([]);
+    expect(Object.keys(MATRIX).sort()).toEqual([...IDS].sort());
+  });
+
+  it("every row takes its level from the TSV: each key joins to exactly one requirement with a level of 1 to 3", () => {
+    const bad = Object.keys(MATRIX).filter((id) => {
+      const reqs = TSV.filter((r) => r.id === id);
+      return reqs.length !== 1 || ![1, 2, 3].includes(reqs[0].level);
+    });
+    expect(bad).toEqual([]);
+  });
+
+  it("every chapter V1–V17 has rows", () => {
+    expect(CHAPTERS.map((_, i) => Object.keys(MATRIX).filter((id) => id.split(".")[0] === String(i + 1)).length).filter((n) => n === 0)).toEqual([]);
   });
 
   it.each(ROWS)("%s: reason is one non-empty line of at most 300 characters, free of conformance words", (_id, row) => {

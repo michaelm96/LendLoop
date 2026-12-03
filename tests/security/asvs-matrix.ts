@@ -69,6 +69,19 @@ const KEY_ROTATION = "tasks/todo.md#- [ ] Key rotation";
 const CADDY = "tasks/todo.md#Optional: TLS between services inside compose (Caddy internal CA)";
 const TLS_INSIDE = `${SPEC}#12.3.x (TLS between services inside compose)`;
 
+// Docs and needles used by several V14–V17 rows.
+const DC = "docs/security/data-classification.md";
+const LOGS = "docs/security/logging-inventory.md";
+const RISKY = "docs/security/risky-components.md";
+const NO_DTO_EMAIL = "convex/lib/dto.ts#Email is in no DTO";
+const NO_PII_LOGS = "tests/convex/outbox.test.ts#success, failure, skip, 502, timeout and config paths never log an email or a display name";
+const LOG_AT = "convex/lib/log.ts#const at = new Date().toISOString();";
+const CONVEX_ECHO = `${LOGS}#outside LendLoop's encoder`;
+const ROLLBACK = "convex/lib/functions.ts#always rethrow: the transaction must roll back";
+const GENERIC_N8N = "tests/convex/n8n-routes.test.ts#the generic body, one reject line, nothing written";
+const NO_WEBRTC = `${SPEC}#V17 (no WebRTC)`;
+const webrtc = (what: string): Row => ({ status: "N/A", reason: `LendLoop has no WebRTC (spec §7), so there is no ${what}.`, evidence: [NO_WEBRTC] });
+
 export const MATRIX: Record<string, Row> = {
   // V1 Encoding and Sanitization
   "1.1.1": {
@@ -1772,4 +1785,427 @@ export const MATRIX: Record<string, Row> = {
       "Next.js serves any file placed in public/ (only SVGs today) and its build output under /_next/static, with no configured extension allowlist; an allowlist is tracked in Layer 4.",
     evidence: ["public/next.svg"],
   },
+
+  // V14 Data Protection. Levels and the field inventory are in docs/security/data-classification.md, which also holds
+  // what erasure leaves and the 14.3.1 detail. Scope as V13: Next.js, Convex, the /n8n/* routes, n8n, Mailpit, Postgres.
+  "14.1.1": {
+    status: "owned",
+    reason:
+      "data-classification.md puts every stored field, the session JWT's readable email and name claims, n8n run data, Mailpit messages, browser storage and Clerk-held data into four levels; no privacy regulation is named for LendLoop, so none shaped them.",
+    evidence: [`${DC}#Field inventory`, `${DC}#only base64url-encoded, readable by anyone holding the token`, `${DC}#No privacy regulation is named for LendLoop`],
+  },
+  "14.1.2": {
+    status: "owned",
+    reason:
+      "Each level has written rules for encryption in transit and at rest, integrity, retention, logging, who may read logs that hold it, who may see it and privacy measures (data-classification.md); whether they are met is 14.2.4.",
+    evidence: [`${DC}#Rules per level`],
+  },
+  "14.2.1": {
+    status: "gap",
+    reason:
+      "LendLoop sends tokens and personal data only in headers and bodies (Convex auth, signed POST bodies, a query-free webhook URL), but Clerk's handshake redirect puts the session token, and on dev the dev-browser token, in a URL query (installed source); production note.",
+    evidence: [
+      "convex/lib/outbox.ts#export function webhookUrl",
+      "app/(signed-in)/admin/actions.ts#{ token }",
+      "node_modules/@clerk/backend/dist/chunk-IC2F3MMT.mjs#url.searchParams.append(constants.QueryParameters.Session, this.authenticateContext.sessionToken);",
+      `${DC}#Tokens in URLs, from installed source.`,
+    ],
+  },
+  "14.2.2": {
+    status: "gap",
+    reason:
+      "Signed-in pages and / are no-store and no proxy or CDN sits in front of the app locally, but Convex keeps query results in its own server cache, purged on rules not checked here, and a production CDN is unverified; production note.",
+    evidence: ["next.config.ts#Signed-in pages must never be cached (ASVS 14.3.2)", "tests/e2e/headers.spec.ts#signed-in /tools response is no-store", `${LOGS}#Cached queries leave no allow line (carry 2)`],
+  },
+  "14.2.3": {
+    status: "owned",
+    reason:
+      "Personal and secret data go only to Clerk, n8n and the mail server: the app loads no analytics or tracker, Convex's beacon and n8n's diagnostics are off, and Clerk's dev-only telemetry (SDK events and log entries) goes to Clerk's own endpoint.",
+    evidence: [
+      "docker-compose.yml#DISABLE_BEACON: \"true\"",
+      "docker-compose.yml#N8N_DIAGNOSTICS_ENABLED: \"false\"",
+      "lib/csp.ts#\"connect-src\": [origin, origin.replace(/^http/, \"ws\")]",
+      "node_modules/@clerk/shared/dist/_chunks/telemetry-DZp9OI1j.js#Clerk collects telemetry data from its SDKs when connected to development instances.",
+    ],
+  },
+  "14.2.4": {
+    status: "gap",
+    reason:
+      "Retention, minimal payloads, log hygiene and access rules run as data-classification.md sets them (tested), but its encryption rules are not met: the Convex and Postgres volumes are unencrypted and every hop inside compose is plain (12.3.x); production note.",
+    evidence: [`${DC}#Where the rules are not met locally`, NO_PII_LOGS, "tests/unit/compose-retention.test.ts#retention outside Convex"],
+  },
+  "14.2.5": {
+    status: "gap",
+    reason:
+      "No cache sits in front of the app locally, signed-in pages are no-store and a missing file answers 404 (tested for /missing.png), but no cache is set to store only expected content types and a production CDN's rules are unverified; production note.",
+    evidence: ["tests/e2e/headers.spec.ts#responses the proxy skips carry the fallback CSP and nosniff", "next.config.ts#Signed-in pages must never be cached (ASVS 14.3.2)"],
+  },
+  "14.2.6": {
+    status: "gap",
+    reason:
+      "Queries return field-by-field DTOs with no email and n8n gets only the §6.7 fields (tested), but n8n shows failed runs' full payloads to its owner for 7 days (R16) and Mailpit's sign-in-free UI every email; Layer 4 (Mailpit login), production note.",
+    evidence: [
+      NO_DTO_EMAIL,
+      "tests/convex/loans.test.ts#myRequests and incoming never expose email",
+      "tests/convex/outbox.test.ts#with only the envelope and the 9 fields",
+      "tests/convex/n8n-routes.test.ts#items carry exactly the 5 fields",
+      "tasks/todo.md#error runs kept, pruning with a max age",
+    ],
+  },
+  "14.2.7": {
+    status: "gap",
+    reason:
+      "A daily job deletes or anonymizes every Convex table on spec §6.8's schedule and n8n runs and Mailpit age out (tested), but Clerk accounts of automatically anonymized users are never deleted and annotated n8n runs are never pruned; Layer 4.",
+    evidence: [
+      "convex/lib/retention.ts#export const RETENTION",
+      "tests/convex/retention.test.ts#an inactive user, by lastSeenAt: 365 days exactly is kept, 1 ms more is anonymized",
+      "tests/unit/compose-retention.test.ts#retention outside Convex",
+      `${DC}#What erasure leaves`,
+    ],
+  },
+  "14.2.8": { status: "N/A", reason: "LendLoop accepts no user-submitted file, so there is no file metadata to strip (V5 is N/A).", evidence: [] },
+  "14.3.1": {
+    status: "gap",
+    reason:
+      "Sign-out from the user menu or the suspended panel lands on /signed-out, whose Clear-Site-Data \"cache\", \"storage\" and full page load cleared storage and heap in E2E (Chromium), but a session that expires, is banned or can't reach the server clears nothing; Layer 4.",
+    evidence: [
+      "app/signed-out/route.ts#Clear-Site-Data",
+      "tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back",
+      "tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data",
+      `${DC}#Client storage after a session ends (14.3.1)`,
+    ],
+  },
+  "14.3.2": {
+    status: "gap",
+    reason:
+      "Next.js sends no-store on signed-in pages, their redirects, / and /signed-out, and /n8n/* replies carry it (tested), but Mailpit's API, which lists every email's recipients, sends no Cache-Control and n8n's signed-in API was not checked; Layer 4.",
+    evidence: [
+      "next.config.ts#Signed-in pages must never be cached (ASVS 14.3.2)",
+      "tests/e2e/headers.spec.ts#signed-in /tools response is no-store",
+      "tests/e2e/headers.spec.ts#/ is not cacheable",
+      "convex/lib/functions.ts#\"cache-control\": \"no-store\"",
+      `${DC}#Cache headers.`,
+    ],
+  },
+  "14.3.3": {
+    status: "gap",
+    reason:
+      "LendLoop's code writes no browser storage and the Convex client keeps results in memory, but Clerk's script keeps a bot-protection token and a persistent 26-character visitor id in localStorage beside its session cookies (E2E storage state); production note.",
+    evidence: [`${DC}#Browser storage after sign-in`],
+  },
+
+  // V15 Secure Coding and Architecture. docs/security/risky-components.md holds the update time frames (15.1.1), the
+  // risky components (15.1.4) and the dangerous functionality (15.1.5).
+  "15.1.1": {
+    status: "owned",
+    reason:
+      "risky-components.md sets remediation time frames by advisory severity (critical 3 days, high 7, moderate 30, low 90) and a monthly routine update for every npm package, image and the Clerk script, with written exceptions.",
+    evidence: [`${RISKY}#Update and remediation time frames`, ".github/workflows/ci.yml#npm audit --audit-level=high"],
+  },
+  "15.1.2": {
+    status: "gap",
+    reason:
+      "package-lock.json pins all 539 npm packages with integrity hashes, all from registry.npmjs.org, and compose pins each image by digest, but no SBOM lists what the images bundle; tracked in Layer 4 (SBOM).",
+    evidence: ["package-lock.json", `${RISKY}#All 539 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
+  },
+  "15.1.3": {
+    status: "gap",
+    reason:
+      "README §8 and spec §6.6 document the per-run caps (outbox 25 a minute, overdue list 200, retention 500 a pass) and the 60 s delivery timeout, but no document lists every resource-heavy function with its defence, such as the unbounded overdue scan; Layer 4.",
+    evidence: ["README.md#Each table step deletes at most 500 rows per transaction.", `${SPEC}#Per-run caps: outbox sweep 25 rows a minute`, "convex/n8n.ts#shortcut: the scan is unbounded"],
+  },
+  "15.1.4": {
+    status: "owned",
+    reason:
+      "risky-components.md names the riskiest third-party components (Clerk, self-hosted Convex, n8n and its runner, the rate limiter, Next.js, Mailpit, Postgres, the ws override) with why each is used, its pin, risk, mitigation and update policy.",
+    evidence: [`${RISKY}#Risky components`],
+  },
+  "15.1.5": {
+    status: "owned",
+    reason:
+      "risky-components.md marks the dangerous functionality: n8n Code nodes, the admin key (npx convex run, the dashboard, import), operator mutations, the retention job's deletes and the admin action's Clerk calls, with the protections around each.",
+    evidence: [`${RISKY}#Dangerous functionality`],
+  },
+  "15.2.1": {
+    status: "gap",
+    reason:
+      "npm audit finds no advisory in the lockfile (none at any severity on 2026-12-03; CI fails on high, weekly too), but no image or the unpinned Clerk script is ever scanned, so whether they meet the time frames is unknown; Layer 4 (image scanning).",
+    evidence: [`${RISKY}#reported 0 vulnerabilities at every severity`, ".github/workflows/ci.yml#npm audit --audit-level=high", `${RISKY}#no image was scanned for known vulnerabilities`],
+  },
+  "15.2.2": {
+    status: "gap",
+    reason:
+      "Every user and admin mutation is rate-limited, every job is capped per run and /n8n/* bodies stop at 16 KiB, but queries and /n8n/* are not limited (2.4.1) and the overdue list scan is unbounded; production note (edge limits), Layer 4 (the scan).",
+    evidence: [
+      "convex/lib/limits.ts#export const RATE_LIMITS",
+      "tests/convex/limits.test.ts#serviceMutation, systemMutation, operatorMutation and queries never call the limiter, even in a burst of 20",
+      "convex/n8n.ts#shortcut: the scan is unbounded",
+    ],
+  },
+  "15.2.3": {
+    status: "gap",
+    reason:
+      "Convex deploys only wrapper-built functions and no test code (tested), but the README runs next dev, the overdue workflow keeps a Manual Trigger for tests, n8n serves its API docs and Mailpit is a dev tool; production note (next start, no Mailpit), Layer 4 (API docs).",
+    evidence: [
+      "tests/convex/no-raw-exports.test.ts#no file under convex/ imports from tests/ (test probes are never deployed)",
+      "README.md#npm run dev",
+      "n8n/workflows/lendloop-overdue.json#n8n-nodes-base.manualTrigger",
+      `${INV}#the URL paths /api/v1/docs/ and /api/v1/openapi.yml answered 200 without sign-in`,
+    ],
+  },
+  "15.2.4": {
+    status: "gap",
+    reason:
+      "All 539 npm packages resolve to registry.npmjs.org with integrity hashes, CI checks registry signatures and no internal package name exists to confuse, but what the images bundle, pinned only by image digest, was never inventoried; Layer 4 (SBOM).",
+    evidence: [".github/workflows/ci.yml#npm audit signatures", `${RISKY}#All 539 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
+  },
+  "15.2.5": {
+    status: "gap",
+    reason:
+      "n8n's Code nodes run in a separate runner container (no env, only crypto, no code generation) and each service is its own container on localhost-only ports, but the compose network is flat, n8n's database role is a superuser and the admin key runs anything; Layer 4, production note.",
+    evidence: [
+      "docker-compose.yml#N8N_RUNNERS_MODE: external",
+      "infra/n8n/n8n-task-runners.json#--disallow-code-generation-from-strings",
+      `${SECRETS}#Superuser access to n8n's database`,
+      `${RISKY}#so the audit table is append-only to LendLoop's code but not to the key's holder`,
+    ],
+  },
+  "15.3.1": {
+    status: "owned",
+    reason:
+      "Every query returns a DTO built field by field, never a raw document (no email in any), and each /n8n/* reply carries only the fields n8n needs; tests pin the exact DTO and payload shapes.",
+    evidence: [
+      "convex/lib/dto.ts#Projections: every query returns one of these, never a raw document",
+      "tests/convex/loans.test.ts#each view lists only the caller's side, newest first, as exact LoanDtos",
+      "tests/convex/n8n-routes.test.ts#items carry exactly the 5 fields",
+    ],
+  },
+  "15.3.2": {
+    status: "gap",
+    reason:
+      "Convex's delivery fetch refuses redirects and n8n's HTTP nodes never follow them (tested), but the Next.js server's Clerk and Convex SDK calls use fetch's default and follow them (installed sources set no option), to fixed vendor hosts; production note (egress allowlist).",
+    evidence: ["convex/outbox.ts#redirect: \"manual\"", "tests/unit/workflow-exports.test.ts#every HTTP Request is a signed raw POST to a Convex /n8n/ route that never follows redirects"],
+  },
+  "15.3.3": {
+    status: "owned",
+    reason:
+      "Each mutation's argument validator lists its fields and refuses any other (E2E), tool writes take only the four fields validateToolInput rebuilds, and each /n8n/* route's field allow-list is tied to its mutation's payload by the compiler.",
+    evidence: [
+      "tests/e2e/flows.spec.ts#unknown extra fields are rejected by the validator",
+      "convex/lib/validation.ts#export function validateToolInput",
+      "tests/convex/wrappers.test.ts#the payload validator refuses a field the service did not declare; nothing is written",
+      "tests/convex/wrappers.test.ts#the compiler ties fields and optional to the mutation's payload keys",
+    ],
+  },
+  "15.3.4": {
+    status: "gap",
+    reason:
+      "The / limit keys on the first x-forwarded-for hop, which a client can spoof without a proxy that overwrites it, and requests with no header share one bucket; only the Convex backend's access log records an address; production note (edge or WAF limit).",
+    evidence: ["lib/publicLimit.ts#so this limit can be bypassed by spoofing the header", "README.md#Production needs an edge or WAF limit."],
+  },
+  "15.3.5": {
+    status: "gap",
+    reason:
+      "Every entry point checks runtime types (Convex validators, n8n field checks) under strict TypeScript, and a search finds no loose == or != in the code or the n8n Code nodes, but no lint rule enforces strict equality; Layer 4 (eqeqeq).",
+    evidence: ["tsconfig.json#\"strict\": true", "convex/lib/routeFields.ts#strict positive checks"],
+  },
+  "15.3.6": {
+    status: "owned",
+    reason:
+      "Untrusted JSON is parsed, then copied key by key through allow-lists that refuse unknown keys, __proto__ included (tested for n8n's Verify node), lookups by untrusted key use Object.hasOwn, and n8n's runner starts with --disable-proto=delete.",
+    evidence: [
+      "convex/lib/signing.ts#no __proto__ assignment",
+      "tests/unit/workflow-exports.test.ts#__proto__ field",
+      "tests/unit/errorMessages.test.ts#Object.prototype keys a plain-object lookup would return",
+      "infra/n8n/n8n-task-runners.json#--disable-proto=delete",
+    ],
+  },
+  "15.3.7": {
+    status: "owned",
+    reason:
+      "LendLoop reads no query string or form field: Convex functions take one JSON argument object per call, server actions take typed arguments, and /n8n/* takes only a signed JSON body held to a field allow-list.",
+    evidence: ["convex/lib/functions.ts#nothing touches the payload before the HMAC over the raw bytes is verified", "convex/http.ts#POST only"],
+  },
+  "15.4.1": {
+    status: "inherited",
+    reason:
+      "Shared state lives in Convex, whose mutations are serializable transactions re-run on conflict (E2E races two approvals; exactly one wins); LendLoop's only shared in-memory object, the / limiter's Map, is touched synchronously on Node's single thread.",
+    evidence: ["https://docs.convex.dev/database/advanced/occ", "tests/e2e/flows.spec.ts#concurrent approvals: exactly one wins", "lib/publicLimit.ts#const windows = new Map"],
+  },
+  "15.4.2": {
+    status: "gap",
+    reason:
+      "Each check and its effect run in one serializable Convex mutation, and n8n's claim re-checks deliverability in the transaction that takes the row, but n8n mails the address it was given before the claim (R78); Layer 4 (the claim reply carries the address).",
+    evidence: [
+      "convex/lib/functions.ts#check (reader-only) decides; run (writer) acts",
+      "tests/e2e/flows.spec.ts#concurrent approvals: exactly one wins",
+      "docs/security/authorization.md#This is a classification step, not an atomic one",
+      "tasks/todo.md#the claim reply carries the address n8n mails",
+    ],
+  },
+  "15.4.3": {
+    status: "owned",
+    reason:
+      "LendLoop takes no locks; its only leases, the 120 s attempt lease and n8n's 600 s send lease on outbox and reminder rows, are set and cleared only by the outbox and n8n code, expire on their own and are tested, and attempts stop at 6.",
+    evidence: [
+      "convex/lib/outbox.ts#export const SEND_LEASE_MS = 600_000",
+      "tests/convex/outbox.test.ts#the sweep leaves a sending row alone until 600 s have passed, then it goes back to pending with send_unconfirmed and backoff",
+      "tests/convex/n8n-routes.test.ts#excludes a loan reminded today (sent, or sending under 600 s); includes failed, sending at 600 s or more, and yesterday's sent",
+    ],
+  },
+  "15.4.4": {
+    status: "gap",
+    reason:
+      "Per-user rate limits and per-run caps keep one user or job from monopolizing Convex, but how self-hosted Convex and n8n's runner share their threads between requests is undocumented and unprobed (inherited, unverified); production note.",
+    evidence: ["convex/lib/limits.ts#export const RATE_LIMITS", "convex/lib/outbox.ts#export const SWEEP_BATCH = 25"],
+  },
+
+  // V16 Security Logging and Error Handling. docs/security/logging-inventory.md is the inventory (16.1.1) and holds
+  // carries 1, 2, 18 and 23. LendLoop's function log lines live only in the backend's bounded log window.
+  "16.1.1": {
+    status: "owned",
+    reason:
+      "logging-inventory.md covers each layer (Next.js, Convex's function logs, the audit table, container output, n8n's run data and event log, Clerk, the browser): what is logged, its format, where it goes, its use, who can read it and how long it is kept.",
+    evidence: [`${LOGS}#Summary`, `${LOGS}#Observed on the running stack (2026-12-03)`],
+  },
+  "16.2.1": {
+    status: "gap",
+    reason:
+      "Convex log lines and audit rows carry a UTC time, requestId, function, actor and decision, but function logs hold no source address and the Next.js server writes no line of its own (a 429 on / or a failed Clerk ban leaves none); Layer 4.",
+    evidence: [LOG_AT, "tests/convex/wrappers.test.ts#deny log line carries the same requestId as the audit row", `${LOGS}#Not logged:`],
+  },
+  "16.2.2": {
+    status: "gap",
+    reason:
+      "Every timestamp LendLoop writes is UTC (ISO with Z in log lines, epoch ms in audit rows, n8n on GENERIC_TIMEZONE=UTC), but the containers and Next.js use the host's clock, whose synchronization is the host's and unchecked; production note.",
+    evidence: [LOG_AT, "docker-compose.yml#GENERIC_TIMEZONE: UTC", `${LOGS}#Clocks and time zones`],
+  },
+  "16.2.3": {
+    status: "owned",
+    reason:
+      "Every place logs go is in logging-inventory.md, from the backend's log window and container output to n8n's run data and event files, and nothing ships logs elsewhere: no log stream is set, and Convex's beacon and n8n's diagnostics are off.",
+    evidence: [`${LOGS}#No layer ships its logs anywhere else`, "docker-compose.yml#DISABLE_BEACON: \"true\"", "docker-compose.yml#N8N_DIAGNOSTICS_ENABLED: \"false\""],
+  },
+  "16.2.4": {
+    status: "gap",
+    reason:
+      "Convex writes one JSON object per line, sharing requestId with its audit rows and across an /n8n/* request, but n8n, Next.js and Convex's own error lines use other formats and no log processor is in use (16.4.3); production note (Datadog).",
+    evidence: [
+      "convex/lib/log.ts#One JSON line per call.",
+      "tests/convex/wrappers.test.ts#a mutation throw is masked at both layers, and the reject line and both wrapper lines share the route's requestId",
+    ],
+  },
+  "16.2.5": {
+    status: "gap",
+    reason:
+      "LendLoop's lines log ids and categorical reasons, never a body, email, token, key or nonce (tested), but Convex's own validator errors echo the caller's arguments and admin-written reasons enter audit rows verbatim (carry 8); Layer 4.",
+    evidence: [
+      "convex/lib/functions.ts#never a body, payload, key, signature or nonce",
+      NO_PII_LOGS,
+      CONVEX_ECHO,
+      "tests/convex/admin.test.ts#the suspension's audit row keeps its reason",
+    ],
+  },
+  "16.3.1": {
+    status: "gap",
+    reason:
+      "Convex logs each call's token outcome (missing, invalid or pending is an authz.deny) and audits a first sign-in, but sign-in happens at Clerk, whose logging of successes, failures and factors was not checked (inherited, unverified); Layer 4.",
+    evidence: ["convex/lib/functions.ts#reason: \"session_pending\"", "convex/users.ts#user.first_seen"],
+  },
+  "16.3.2": {
+    status: "gap",
+    reason:
+      "Every decision a function makes is recorded (deny lines, allow lines for queries, audit rows for mutations), but Convex answers cached queries without running them, so those reads leave no allow line (carry 2), short of the L3 clause's every decision; production note.",
+    evidence: [
+      "convex/lib/functions.ts#Queries can't write, so every decision goes to a log line",
+      "tests/convex/wrappers.test.ts#query deny returns only the code; the reason goes to the log line",
+      `${LOGS}#Cached queries leave no allow line (carry 2)`,
+    ],
+  },
+  "16.3.3": {
+    status: "gap",
+    reason:
+      "Wrapper denies (validation, business rules, rate limits), n8n signature failures and retention are logged as logging-inventory.md defines, and Convex logs its own validator refusals, but a 429 on / and CSP violations are not logged; Layer 4.",
+    evidence: [`${LOGS}#Security events`, GENERIC_N8N, CONVEX_ECHO],
+  },
+  "16.3.4": {
+    status: "gap",
+    reason:
+      "Convex logs every unexpected error by name with its requestId and records failed deliveries and n8n's error reports as automation events, but browser-side errors and the Next.js server's failed Clerk calls are logged nowhere; Layer 4 (client error reporting).",
+    evidence: [
+      "tests/convex/wrappers.test.ts#from a userQuery handler: masked and logged with fn",
+      "tests/integration/automation.int.test.ts#Convex down: a failed run can't be reported, so the operator gets the four-field email instead",
+      "app/error.tsx#never error.message",
+    ],
+  },
+  "16.4.1": {
+    status: "gap",
+    reason:
+      "LendLoop's lines all go through one encoder that escapes every control and format character inside JSON (tested), but Convex's own validator errors echo the caller's arguments outside it and n8n's and Next.js's loggers were not checked; Layer 4.",
+    evidence: ["convex/lib/log.ts#The single log encoder (ASVS 16.4.1)", "tests/convex/wrappers.test.ts#escapes the backslash, so the encoding round-trips unambiguously", CONVEX_ECHO],
+  },
+  "16.4.2": {
+    status: "gap",
+    reason:
+      "Audit rows are append-only to every function but the retention job, and reading any log takes the admin key or Docker access, yet holders of either can edit or delete them (dashboard, npx convex import) and no copy leaves the host; production note.",
+    evidence: [
+      "convex/schema.ts#Append-only: nothing but the retention job may update or delete rows.",
+      `${RISKY}#so the audit table is append-only to LendLoop's code but not to the key's holder`,
+      `${LOGS}#Anyone with the admin key or Docker access can edit or delete logs`,
+    ],
+  },
+  "16.4.3": {
+    status: "gap",
+    reason:
+      "Every log stays on the host or inside the backend and nothing ships them to a separate system, on spec §7's known-gaps list; the production note names Convex log streams to Datadog.",
+    evidence: [`${SPEC}#The production note names Convex log streams → Datadog.`, `${LOGS}#No separate log system`],
+  },
+  "16.5.1": {
+    status: "gap",
+    reason:
+      "The UI and error boundaries show fixed text, /n8n/* answers generic bodies (tested), and Convex hides other errors only because REDACT_LOGS_TO_CLIENT is set (carry 1), but the README's next dev shows stack traces in its overlay; production note (next start).",
+    evidence: ["docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"", `${LOGS}#Generic errors to clients (carry 1)`, "app/error.tsx#never error.message", GENERIC_N8N],
+  },
+  "16.5.2": {
+    status: "owned",
+    reason:
+      "When n8n, Mailpit or Convex is down or hangs, the outbox retries with backoff, a 60 s bound and dead-lettering, n8n's error workflow falls back to email, and the admin health view shows failures; integration tests stop each one.",
+    evidence: [
+      "tests/integration/automation.int.test.ts#n8n down then up: exactly one email arrives after a retry",
+      "tests/integration/automation.int.test.ts#n8n hung (paused) then resumed: the 60 s bound settles the attempt as timeout, and exactly one email arrives",
+      "tests/integration/automation.int.test.ts#Convex down: a failed run can't be reported, so the operator gets the four-field email instead",
+      "tests/convex/outbox.test.ts#repeated 500s follow the 5 m, 30 m, 2 h and 6 h bounds",
+    ],
+  },
+  "16.5.3": {
+    status: "owned",
+    reason:
+      "Only a decision denies; any other throw rolls the whole mutation back, nonce and audit row included, so no write survives an error; an /n8n/* route refuses on any failure and the rate limiter fails closed (tested).",
+    evidence: [
+      ROLLBACK,
+      "tests/convex/wrappers.test.ts#an AppError thrown by run is not a deny: it propagates and rolls back run's writes",
+      "tests/convex/limits.test.ts#a limiter failure fails closed and writes nothing",
+      "tests/convex/wrappers.test.ts#a mutation throw is masked at both layers, and the reject line and both wrapper lines share the route's requestId",
+    ],
+  },
+  "16.5.4": {
+    status: "gap",
+    reason:
+      "app/error.tsx, global-error.tsx, Convex's wrappers and n8n's error workflow catch everything and keep each process up, but the browser boundaries record nothing, so a client-side error's details are lost; Layer 4 (client error reporting).",
+    evidence: ["app/error.tsx#Last-resort boundary", "app/global-error.tsx#Replaces the root layout when it fails", ROLLBACK],
+  },
+
+  // V17 WebRTC: LendLoop has no WebRTC (spec §7).
+  "17.1.1": webrtc("TURN service"),
+  "17.1.2": webrtc("TURN server to exhaust"),
+  "17.2.1": webrtc("DTLS certificate or key"),
+  "17.2.2": webrtc("media server or DTLS cipher suite"),
+  "17.2.3": webrtc("media server checking SRTP authentication"),
+  "17.2.4": webrtc("media server receiving SRTP packets"),
+  "17.2.5": webrtc("media server to flood"),
+  "17.2.6": webrtc("DTLS handshake to race"),
+  "17.2.7": webrtc("audio or video recording"),
+  "17.2.8": webrtc("DTLS certificate or SDP fingerprint to check"),
+  "17.3.1": webrtc("signaling server to flood"),
+  "17.3.2": webrtc("signaling server parsing messages"),
 };

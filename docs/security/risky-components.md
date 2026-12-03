@@ -1,0 +1,151 @@
+# Risky components and dangerous functionality
+
+The third-party components LendLoop leans on hardest and the parts of LendLoop that can do the most damage (ASVS 15.1.4, 15.1.5), with the update and remediation time frames every component is held to (15.1.1). Each requirement's classification is in `docs/security/asvs-matrix.md`.
+
+Evidence is cited as `path#needle`. What was read off the running stack and the installed packages is in [Observed](#observed-2026-12-03) at the end.
+
+## Update and remediation time frames
+
+These apply to every third-party component: npm packages (direct and transitive), container images, and the Clerk script the browser loads. Time is counted from the day an advisory is published.
+
+| Severity (the advisory's CVSS rating) | Patched, mitigated or removed within |
+|---|---|
+| Critical | 3 days |
+| High | 7 days |
+| Moderate | 30 days |
+| Low | 90 days, or the next routine update |
+
+- **Routine updates:** once a month, every npm package and image is checked for a newer release and updated unless the release notes give a reason to wait. An update is not merged until lint, typecheck, the unit suites, Playwright and the integration suite pass on the running stack.
+- **A component with no fix in time** gets a written exception in `tasks/todo.md`: the advisory, why it can't be fixed yet, the compensating control, and a review date within the same time frame.
+- **Detection.** For npm packages, CI runs `npm audit --audit-level=high` on every pull request, every push to `master` and weekly (`.github/workflows/ci.yml#npm audit --audit-level=high`), so a new high or critical advisory fails a run within a week; moderate and low ones show in `npm audit` without failing it. Nothing scans the images or the Clerk script; they are reviewed at each monthly update, so an advisory against them can go unnoticed for up to a month. Image scanning belongs with the SBOM in the Layer 4 supply-chain item.
+- **The CI results are not enforced** by branch protection (README §7), so a failing run has to be noticed.
+
+## Risky components
+
+### Clerk
+
+- **Why:** hosted sign-in, MFA and sessions, so LendLoop stores no password and runs no authentication flow of its own.
+- **Pin:** `@clerk/nextjs` 7.10.11 (`package.json#"@clerk/nextjs": "7.10.11"`), which brings `@clerk/backend` 3.34.0. The browser script is **not** pinned: the provider loads `@clerk/clerk-js` and `@clerk/ui` from Clerk's host at their major-version tags (`@6` and `@1`), so Clerk can change the code in every page without a LendLoop release (`node_modules/@clerk/shared/dist/versionSelector.mjs#Fallback to the major version of`). The Clerk service itself is a development instance on the Hobby plan.
+- **Risk:**
+  - Clerk holds every account, password hash and second factor, and its script runs with full access to every page.
+  - `__session` is readable by script (P7, matrix 3.3.4), and its handshake redirect puts the session token in a URL (`docs/security/data-classification.md#Tokens in URLs, from installed source.`).
+  - The CSP must allow Clerk's default hosts, Stripe, Google Maps and Clerk's telemetry among them (decision D2).
+  - The Hobby plan locks the session lifetime and has no inactivity timeout (`docs/security/sessions.md`).
+  - If Clerk is down, nobody can sign in.
+- **Mitigation:** MFA is required; Convex verifies every token's signature, issuer, audience and expiry on every call (60 s tokens); roles and suspension come from Convex, never from Clerk's claims; the CSP is nonce-based with `'strict-dynamic'`; the Clerk ban is called only after Convex approves (`app/(signed-in)/admin/actions.ts#Clerk is called only after Convex returns ok`).
+- **Update policy:** the npm packages follow the time frames above. In production, pin the browser script's version (or serve it from LendLoop's own origin) so a script change is a reviewed release; tracked in the production note.
+
+### Self-hosted Convex
+
+- **Why:** database, functions, scheduler, crons and the token check, in one container.
+- **Pin:** backend `docker-compose.yml#ghcr.io/convex/convex-backend@sha256:2b4141b9`, revision `4133a70` (matched in `docs/security/data-classification.md#Observed on the running stack (2026-12-03)`); dashboard `docker-compose.yml#ghcr.io/convex/convex-dashboard@sha256:50be3198`; client `convex` 1.51.0. Each digest was the `latest` tag on 2026-12-01.
+- **Risk:**
+  - Parity with Convex Cloud rests on one sentence of Convex's docs, "supports all the free-tier features" (`docs/superpowers/specs/2026-12-01-lendloop-design.md#The only parity evidence is one sentence`). The spike proved crons, the scheduler, components and Clerk auth (P1, P2, P4, P5); nothing else was compared.
+  - Claims about its internals rest partly on source read at commits not matched to the running image (matrix 9.1.2, 9.2.1).
+  - The admin key can do anything (below). Its API reflects any Origin with credentials allowed, its WebSocket is plain `ws://` locally, nothing is encrypted at rest, and it keeps document history for at least 14 days.
+- **Mitigation:** the digest pin; ports bound to `127.0.0.1`; `REDACT_LOGS_TO_CLIENT`, `DISABLE_BEACON` and `DISABLE_METRICS_ENDPOINT` set; every function built by a wrapper (`tests/convex/no-raw-exports.test.ts`); calls carry a bearer JWT, not a cookie, so a foreign origin gains no user's access.
+- **Update policy:** the time frames above. An image update also re-runs the integration suite, which exercises crons, the scheduler, HTTP actions and auth on the live backend.
+
+### n8n 3.4.1 and its task runner
+
+- **Why:** the posting asks for workflow automation; n8n sends the notification and reminder emails.
+- **Pin:** `docker-compose.yml#docker.n8n.io/n8nio/n8n@sha256:95f4fabd` and `docker-compose.yml#n8nio/runners@sha256:af4968cc`, both 3.4.1. Its database is Postgres 17 (below).
+- **Risk:**
+  - It runs operator-written JavaScript on payload data (Code nodes, below) and holds the SMTP credential and both HMAC keys.
+  - Failed runs keep recipients' addresses for 7 days.
+  - Its API docs answer without sign-in and its editor page names its version (localhost only).
+  - Its database role is a Postgres superuser.
+  - Whoever owns the n8n editor controls every workflow.
+- **Mitigation:**
+  - Code nodes run in a separate runner container, not in n8n's process (`docker-compose.yml#N8N_RUNNERS_MODE: external`). The runner starts Node.js with `--disallow-code-generation-from-strings` and `--disable-proto=delete`, passes it only a short allow-list of environment variables, and allows only the `crypto` built-in (`infra/n8n/n8n-task-runners.json#"NODE_FUNCTION_ALLOW_BUILTIN": "crypto"`); the Python runner allows no modules.
+  - Code nodes can't read n8n's environment (`docker-compose.yml#N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"`, pinned by `tests/unit/compose-retention.test.ts#Code nodes cannot read the container's environment`).
+  - Diagnostics, templates and version notifications are off; payloads are capped at 64 KiB (`docker-compose.yml#N8N_PAYLOAD_SIZE_MAX: "0.0625"`); run data is pruned; every call between n8n and Convex is signed both ways.
+  - The workflows are committed, checked by `tests/unit/workflow-exports.test.ts` and re-imported by `scripts/setup-automation.sh`.
+- **Update policy:** the time frames above. n8n and the runner image move together, at the same version. An update re-runs the workflow-export tests and the integration suite, and re-checks the environment pins, because n8n's settings have changed meaning between versions (R70: 3.4.1 dropped the inline binary mode).
+
+### @convex-dev/rate-limiter 0.4.3
+
+- **Why:** per-user and per-action limits inside Convex transactions (ASVS 2.4.1).
+- **Pin:** `package.json#"@convex-dev/rate-limiter": "0.4.3"`, a pre-1.0 component.
+- **Risk:** it runs inside the deployment with its own tables, and every user mutation calls it first, so a fault in it either stops all writes or lets floods through.
+- **Mitigation:** spike P4 proved it on self-hosted Convex; LendLoop's wrappers fail closed if it throws (`tests/convex/limits.test.ts#a limiter failure fails closed and writes nothing`); the limits are tested per action.
+- **Update policy:** the time frames above; a minor version may change its API, so an update re-runs `tests/convex/limits.test.ts`.
+
+### Next.js 16.4.6
+
+- **Why:** the web app: server rendering, the proxy that sets headers and gates signed-in pages, and the admin server actions.
+- **Pin:** `package.json#"next": "16.4.6"`, with React 19.3.0.
+- **Risk:** a large framework in front of every page. It tells every page its version (`window.next.version`), its pages answer PUT, DELETE and PATCH, and `next dev` shows stack traces in its overlay.
+- **Mitigation:** the proxy is not the only gate: Convex re-checks identity and role on every call; strict headers and a nonce CSP on every response; `poweredByHeader: false`.
+- **Update policy:** the time frames above. Next.js advisories are frequent, so the weekly CI audit matters most here.
+
+### Mailpit v1.34.1
+
+- **Why:** a local mail server that catches every email, so nothing reaches a real inbox during development.
+- **Pin:** `docker-compose.yml#axllent/mailpit@sha256:1c0beb8d`.
+- **Risk:** no sign-in: anyone who can reach port 8025 reads every email, with recipients' addresses. Its API docs and version are public, and its API sends no cache headers.
+- **Mitigation:** the port binds to `127.0.0.1`; messages are capped at 7 days and 500. It is a development tool and not part of a production deployment, which sends through a real SMTP provider.
+- **Update policy:** the time frames above.
+
+### Postgres 17
+
+- **Why:** n8n's database.
+- **Pin:** `docker-compose.yml#postgres@sha256:97fb53376be3`.
+- **Risk:** n8n's role is a superuser (the image makes `POSTGRES_USER` one), so a compromised n8n owns the whole database server; connections are unencrypted.
+- **Mitigation:** its port is not published to the host; the password is random per install.
+- **Update policy:** the time frames above, within major version 17.
+
+### The `ws` override (R79)
+
+- **Why:** `convex` 1.51.0 depends on `ws` 8.21.0, which GHSA-37g9-w4hg-h9qr (high) affects (`tasks/todo.md#GHSA-37g9-w4hg-h9qr, high`).
+- **Pin:** `package.json#"ws": "8.23.0"`, forced for every dependent.
+- **Risk:** the override holds `ws` at 8.23.0 even if `convex` later needs something newer, and runs `convex` against a version it was not released with.
+- **Mitigation:** the full suite, Playwright and integration included, passed with 8.23.0 in Layer 2.
+- **Update policy:** remove the override once `convex` depends on `ws` 8.23.0 or later (`README.md#Remove the override once`).
+
+## Dangerous functionality
+
+### n8n Code nodes
+
+Operator-written JavaScript that runs on each notification and reminder: it verifies Convex's signature, composes the email and signs n8n's replies.
+
+- **Why dangerous:** code that reads payloads and holds keys, editable by whoever owns the n8n editor.
+- **Protections:**
+  - The runner container (above): no code generation from strings, no `__proto__`, only `crypto` (`NODE_FUNCTION_ALLOW_BUILTIN=crypto`), and no access to n8n's environment (`N8N_BLOCK_ENV_ACCESS_IN_NODE`). Only the compose pin and a source read cover that last setting on the external runner; a live probe is a Layer 4 item (`tasks/todo.md#on the external runner with a live probe`).
+  - Every Code node is committed and pinned by `tests/unit/workflow-exports.test.ts`, which also holds the Verify and error-report character classes to Convex's.
+  - A command-line run of the overdue workflow (README §7) uses n8n's internal runner instead, a child process inside the n8n container, with the same `crypto` allow-list passed on the command line. The external runner's isolation does not apply to that run.
+
+### The admin key: `npx convex run`, the dashboard and `npx convex import`
+
+- **Why dangerous:** the Convex admin key runs any function, internal ones included, as no user. Run that way, a service mutation skips the HMAC and freshness checks (`docs/security/authorization.md#skips the HMAC and freshness checks`). With the same key, the Convex dashboard and `npx convex import` can read, edit or delete any row, audit rows included, so the audit table is append-only to LendLoop's code but not to the key's holder.
+- **Protections:** the key is generated inside the backend container and held in `.env.local` (left at mode 644, `docs/security/secrets-and-rotation.md#is left at mode 644 by README §2's copy step`); the backend's ports bind to `127.0.0.1`; the backend's container output records each admin key it accepts. There is no second approver, no step-up and no separate read-only key.
+
+### Operator mutations
+
+`setRole`, `suspendUser`, `unsuspendUser`, `anonymizeUser` and `closeLoan` (`docs/security/authorization.md#Operator-only functions`): role grants, suspensions of anyone (admins included), erasure, and closing loans for a lender.
+
+- **Why dangerous:** each one changes another person's access or data, and `anonymizeUser` cannot be undone.
+- **Protections:** internal only, so no session can call them; addressed by exact email, failing loudly on no match or several; audited with actor `operator`; the same checks as the admin path (no double suspension, refusal while the user lends a loan in progress).
+
+### The retention job's deletes
+
+Seven per-table steps that hard-delete rows on a schedule, and anonymize inactive users (`convex/retention.ts`).
+
+- **Why dangerous:** a wrong cutoff or index range deletes data for good, and nothing is backed up locally.
+- **Protections:**
+  - Every cutoff comes from the run's start time (`convex/retention.ts#Every pass takes its cutoffs from the run's start time.`), tested at each boundary (`tests/convex/retention.test.ts#every cutoff comes from the run's start, even in a step that runs later`).
+  - Each pass deletes at most 500 rows in its own transaction; a hand run refuses a non-finite `at` and can't move a cutoff past its own clock (`tests/convex/retention.test.ts#a hand-run step can't move a cutoff past its own clock`).
+  - A failing pass stops the chain and logs `retention.step_failed`; every run writes a `retention.run` audit row with its counts.
+
+### The admin server action's Clerk calls
+
+The suspend action bans the user in Clerk with `CLERK_SECRET_KEY`, which carries full rights over the Clerk instance.
+
+- **Protections:** the action calls Clerk only after Convex has approved the admin and named the target (`app/(signed-in)/admin/actions.ts#Clerk is called only after Convex returns ok`), and asks Convex again before a retry.
+
+## Observed (2026-12-03)
+
+- `npm audit` on the lockfile reported 0 vulnerabilities at every severity.
+- All 539 packages in `package-lock.json` resolve to `https://registry.npmjs.org/` and carry an integrity hash; there is no `.npmrc`. CI also runs `npm audit signatures` on every run (`.github/workflows/ci.yml#npm audit signatures`).
+- The installed `@clerk/shared` picks the browser script's version as the major version of its bundled default (6.48.0, so `@6`), unless the app sets one; LendLoop sets none.
+- The six images are pinned by digest; no image was scanned for known vulnerabilities.
