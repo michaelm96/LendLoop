@@ -51,6 +51,7 @@ const SECOND_FACTORS = "docs/spike/layer0-results.md#second_factors: [backup_cod
 const PASSWORD_POLICY = "docs/spike/layer0-results.md#password minimum 15 characters, with HIBP";
 const AUD_CONVEX = "convex/auth.config.ts#applicationID: \"convex\"";
 const FORGED = "tests/integration/auth-probes.int.test.ts#every forged token is refused while a real token is accepted";
+const FACTOR_CLAIM_TODO = "tasks/todo.md#Left: try a scalar second-factor claim";
 const NOT_AS = "docs/superpowers/specs/2026-12-01-lendloop-design.md#V10.4 and 10.6 (we're not an authorization server or OpenID provider)";
 const ADAPTIVE_GAP = "docs/superpowers/specs/2026-12-01-lendloop-design.md#Adaptive or contextual controls (8.1.3, 8.1.4, 8.2.4)";
 
@@ -860,27 +861,29 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.3.3": {
     status: "gap",
-    cause: "vendor",
+    cause: "unverified",
     reason:
-      "Every user sign-in needs TOTP or a backup code before the app opens (README §4, P9), but neither is the phishing-resistant hardware factor L3 needs, and Convex drops Clerk's fva claim, so it sees only session status (C1 probe; R22); both tracked in the production note.",
+      "Every sign-in needs TOTP or a backup code (README §4, P9), but neither is the phishing-resistant hardware factor L3 needs (production note), and Convex drops fva (C1 probe); a scalar factor claim via Clerk session-token customization is untried, needing an owner-approved dashboard change (Layer 4).",
     evidence: [
       "README.md#Require multi-factor authentication",
       "docs/spike/layer0-results.md#P9",
       "convex/lib/authz.ts#isActiveSession",
       "docs/security/sessions.md#The fva gap",
       "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03",
+      FACTOR_CLAIM_TODO,
     ],
   },
   "6.3.4": {
     status: "gap",
-    cause: "vendor",
+    cause: "unverified",
     reason:
-      "sessions.md documents every pathway, but strength differs: a Backend-API session is active with no factor used (fva second-factor age -1), and Convex, which drops fva (C1 probe), lets it through (R22); tracked in the production note.",
+      "sessions.md documents every pathway, but a Backend-API session is active with no factor (fva second-factor age -1), yet Convex, which drops fva (C1 probe), lets it in (R22); a scalar factor claim via Clerk session-token customization is untried, needing an owner-approved dashboard change (Layer 4).",
     evidence: [
       "docs/security/sessions.md#Every way in",
       "tests/integration/helpers.ts#its token carries sts \"active\"",
       "tests/integration/auth-probes.int.test.ts#fva's second-factor age is -1",
       "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03",
+      FACTOR_CLAIM_TODO,
     ],
   },
   "6.3.5": {
@@ -1049,10 +1052,10 @@ export const MATRIX: Record<string, Row> = {
   "6.8.3": { status: "N/A", reason: "No SAML anywhere: Clerk's tokens are JWTs and Google sign-in is OAuth.", evidence: [] },
   "6.8.4": {
     status: "gap",
-    cause: "vendor",
+    cause: "app",
     reason:
-      "LendLoop expects MFA, but Convex drops Clerk's fva claim (C1 probe: no factor claim reaches getUserIdentity), so it checks only that a session is active and treats it as MFA-complete, not as the weakest method; compensating controls in sessions.md (R22); production note.",
-    evidence: ["convex/lib/authz.ts#isActiveSession", CONVEX_IDENTITY, "docs/security/sessions.md#The fva gap", "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03"],
+      "LendLoop expects MFA, but no factor claim reaches Convex (C1 probe: fva is dropped), and its fallback treats an active session as MFA-complete, not as the weakest method; the documented minimum-strength fallback ASVS allows is a docs change (closure plan, C8a); a factor claim is tracked in Layer 4.",
+    evidence: ["convex/lib/authz.ts#isActiveSession", CONVEX_IDENTITY, "docs/security/sessions.md#The fva gap", "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03", FACTOR_CLAIM_TODO],
   },
 
   // V7 Session Management. Clerk holds the session; Convex holds none and checks the JWT on every call. The session
@@ -1133,7 +1136,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Deleting a Clerk user removes its sessions (404, no token minted; C1 probe) and anonymizeUser then refuses an earlier token at once; disabling refuses the next call and the admin page bans in Clerk (tests, P17), but a direct admin.suspendUser call skips the ban; Layer 4.",
+      "Deleting a Clerk user removes its sessions (404s; C1 probe), but an earlier token works until exp: after anonymizeUser, functions needing a users row refuse it, yet users.ensure can reactivate the row (carry 38); disabling is tested, but a direct admin.suspendUser call skips the Clerk ban; Layer 4.",
     evidence: [
       "convex/lib/authz.ts#assertNotSuspended",
       "tests/convex/admin.test.ts#suspended user is refused on their very next call",
@@ -1141,6 +1144,8 @@ export const MATRIX: Record<string, Row> = {
       "tests/e2e/flows.spec.ts#suspension locks the user out",
       "README.md#Delete the user in the Clerk dashboard first",
       "tests/integration/auth-probes.int.test.ts#deleting the Clerk user ends its session",
+      "convex/users.ts#is reactivated with fresh data",
+      "docs/security/data-classification.md#An erasure race",
     ],
   },
   "7.4.3": {
@@ -1319,7 +1324,7 @@ export const MATRIX: Record<string, Row> = {
   "9.1.2": {
     status: "inherited",
     reason:
-      "Convex refused alg none and None, and HS256 tokens keyed with Clerk's JWKS or public key, while accepting a real Clerk token in the same run (C1 probe, 2026-12-03); its OIDC verifier allows only RS256 and EdDSA (source at d7c94a2).",
+      "Convex refused alg none and None, and HS256 tokens keyed with Clerk's JWKS or public key, while accepting a real Clerk token in the same run (C1 probe, 2026-12-03); its OIDC verifier allows only RS256 and EdDSA (source at d7c94a2, not matched to the running image).",
     evidence: [FORGED, "docs/security/sessions.md#Forged tokens", CONVEX_AUTH_SRC, OIDC_VERIFIER_SRC],
   },
   "9.1.3": {
@@ -1332,7 +1337,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Convex refuses a JWT past exp (P17), but accepted a token with nbf 1 h ahead from a temporary test issuer on the same OIDC path (C1 probe, 2026-12-03); Clerk's tokens carry nbf before iat, so none is affected; production note: an upstream nbf check.",
+      "Convex refuses a JWT past exp (P17), but accepted a token with nbf 1 h ahead from a temporary test issuer on the same OIDC path (C1 probe, 2026-12-03); the Clerk tokens seen carry nbf no later than iat, so the missing check doesn't touch them; production note: an upstream nbf check.",
     evidence: [
       "docs/spike/layer0-results.md#P17",
       "docs/security/sessions.md#So Convex doesn't check",
@@ -1343,7 +1348,7 @@ export const MATRIX: Record<string, Row> = {
   "9.2.2": {
     status: "inherited",
     reason:
-      "Convex takes only tokens from Clerk's issuer with aud 'convex', and LendLoop only sts 'active'; the instance has no JWT templates, OAuth applications or machines (C1 probe, 2026-12-03), so no template, OAuth or M2M token can carry that audience; session tokens get it from README §4's claims.",
+      "Convex takes only tokens from Clerk's issuer with aud 'convex', and LendLoop only sts 'active'; on 2026-12-03 the instance had no JWT templates, OAuth applications or machines (C1 probe, which fails if one appears; not in CI); session tokens get the audience from README §4's claims.",
     evidence: [AUD_CONVEX, "convex/lib/authz.ts#isActiveSession", "tests/integration/auth-probes.int.test.ts#no JWT template carries aud convex", "README.md#{\"aud\":\"convex\""],
   },
   "9.2.3": {
@@ -1419,10 +1424,10 @@ export const MATRIX: Record<string, Row> = {
   },
   "10.3.4": {
     status: "gap",
-    cause: "vendor",
+    cause: "unverified",
     reason:
-      "LendLoop requires MFA, but Convex drops Clerk's fva claim (C1 probe), so a Convex function can check only that the session is active, not which factors or how recently (R22; compensating controls in sessions.md); tracked in the production note.",
-    evidence: ["convex/lib/authz.ts#isActiveSession", CONVEX_IDENTITY, "docs/security/sessions.md#The fva gap", "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03"],
+      "LendLoop requires MFA, but Convex drops Clerk's fva claim (C1 probe), so a function sees only that the session is active; scalar custom claims (sts, sid, v) pass, but a scalar factor claim via Clerk session-token customization is untried, needing an owner-approved dashboard change (Layer 4).",
+    evidence: ["convex/lib/authz.ts#isActiveSession", CONVEX_IDENTITY, "docs/security/sessions.md#The fva gap", "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03", FACTOR_CLAIM_TODO],
   },
   "10.3.5": {
     status: "gap",

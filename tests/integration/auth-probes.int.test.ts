@@ -64,9 +64,20 @@ beforeAll(async () => {
   toAnonymize.push(user.convexId);
 });
 
+// README erasure order: Clerk first, so no new token can be minted, then the Convex rows. Every step runs even if an
+// earlier one fails; the failures are thrown together at the end.
 afterAll(async () => {
-  for (const userId of toAnonymize) convexRun("internal/admin:anonymizeUser", { userId });
-  for (const id of clerkIds) if (!deletedIds.has(id)) await clerkApi().users.deleteUser(id);
+  const failures: string[] = [];
+  const attempt = async (what: string, step: () => unknown) => {
+    try {
+      await step();
+    } catch (e) {
+      failures.push(`${what}: ${e instanceof Error ? e.message.split("\n")[0] : String(e)}`);
+    }
+  };
+  for (const id of clerkIds) if (!deletedIds.has(id)) await attempt(`deleteUser ${id}`, () => clerkApi().users.deleteUser(id));
+  for (const userId of toAnonymize) await attempt(`anonymizeUser ${userId}`, () => convexRun("internal/admin:anonymizeUser", { userId }));
+  if (failures.length > 0) throw new Error(`cleanup failed:\n${failures.join("\n")}`);
 });
 
 describe("Clerk session token claims (C1)", () => {
@@ -184,7 +195,9 @@ describe("Clerk user deletion (7.4.2)", () => {
     expect({ session, token }).toEqual({ session: "error:404:resource_not_found", token: "error:404:resource_not_found" });
 
     // Residual, as after sign-out (7.4.1): Convex verifies offline, so a token minted before the deletion still works
-    // until its exp. README erasure's next step, anonymizeUser, closes it at once: the row no longer resolves.
+    // until its exp. README erasure's next step, anonymizeUser, makes functions that need a users row refuse it, but it
+    // does not close the window: until exp the token can still call users.ensure, which reactivates the row (the
+    // erasure race, carry 38; not exercised here).
     expect(await outcome(before)).toBe("accepted");
     convexRun("internal/admin:anonymizeUser", { userId: doomed.convexId });
     toAnonymize.splice(toAnonymize.indexOf(doomed.convexId), 1);

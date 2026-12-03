@@ -49,6 +49,8 @@ Plan: `docs/superpowers/plans/2026-12-02-lendloop-layer2.md`, Tasks 1–12 (PR #
 - [x] ~~Admin session termination (7.4.5)~~ Covered in Layer 1 by account suspension through the Clerk ban (owner decision 2026-12-02).
 - [ ] Supply-chain CI: the rest. osv-scanner, an SBOM and a `convex codegen` drift check. CI already runs lint, typecheck, the unit suites, `npm audit --audit-level=high`, `npm audit signatures` and gitleaks on every PR (added 2026-12-03, before PR #2 merged). Also drop the `ws` override once `convex` depends on `ws` 8.23.0 or later.
 - [ ] `fva` probe: log the identity's claim names on the live backend; require a second-factor claim only if one is visible (R22, R21)
+  - Probed 2026-12-03 (closure C1, `docs/security/sessions.md#Claim names at Convex, observed 2026-12-03`): no second-factor claim reaches Convex (`fva` is dropped), while the scalar custom claims `sts`, `sid` and `v` pass.
+  - Left: try a scalar second-factor claim set through Clerk's session-token customization. It needs an owner-approved Clerk dashboard change. If Convex then requires it, move the integration suite to ticket plus TOTP (R21).
 - [ ] Optional: TLS between services inside compose (Caddy internal CA)
 - [ ] Optional: per-loan claim, send, sent loop in the overdue workflow (R70); deduplicate repeated identical denials per actor per minute (R54)
 
