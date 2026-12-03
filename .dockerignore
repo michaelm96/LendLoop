@@ -1,0 +1,10 @@
+.git
+.env*
+node_modules
+.next
+.superpowers
+.claude
+playwright
+playwright-report
+test-results
+tests

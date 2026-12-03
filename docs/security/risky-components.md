@@ -74,7 +74,7 @@ These apply to every third-party component: npm packages (direct and transitive)
 ### Next.js 16.4.6
 
 - **Why:** the web app: server rendering, the proxy that sets headers and gates signed-in pages, and the admin server actions.
-- **Pin:** `package.json#"next": "16.4.6"`, with React 19.3.0.
+- **Pin:** `package.json#"next": "16.4.6"`, with React 19.3.0. The optional app image builds and runs on Node 22.23.4 on Alpine 3.24, `Dockerfile#node:22.23.4-alpine@sha256:0e175475`, the multi-arch index digest as of 2026-12-03.
 - **Risk:** a large framework in front of every page. It tells every page its version (`window.next.version`), its pages would render for any method (`proxy.ts` answers 405 to all but GET, HEAD, OPTIONS and server-action POSTs), and `next dev` shows stack traces in its overlay (the README runs `next start`).
 - **Mitigation:** the proxy is not the only gate: Convex re-checks identity and role on every call; strict headers and a nonce CSP on every response; `poweredByHeader: false`.
 - **Update policy:** the time frames above. Next.js advisories are frequent, so the weekly CI audit matters most here.
@@ -152,4 +152,4 @@ The suspend action bans the user in Clerk with `CLERK_SECRET_KEY`, which carries
 - `npm audit` on the lockfile reported 0 vulnerabilities at every severity.
 - All 540 packages in `package-lock.json` resolve to `https://registry.npmjs.org/` and carry an integrity hash; there is no `.npmrc`. CI also runs `npm audit signatures` on every run (`.github/workflows/ci.yml#npm audit signatures`).
 - The installed `@clerk/shared` picks the browser script's version as the major version of its bundled default (6.48.0, so `@6`), unless the app sets one; LendLoop sets none.
-- The six images are pinned by digest; no image was scanned for known vulnerabilities.
+- The six compose images, and the app image's Node base in `Dockerfile`, are pinned by digest; no image was scanned for known vulnerabilities.

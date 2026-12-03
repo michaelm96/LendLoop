@@ -1975,8 +1975,13 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      ".git is never served (on next dev /.git/HEAD and /.git/config gave 404; Convex gets bundled functions only), but locally Next.js runs from the git checkout, which it can read; Layer 4 (run it from a container of build output only), production note (ship build output).",
-    evidence: [OBSERVED, "README.md#npm run build && npm run start"],
+      ".git is never served (next dev gave 404) and Convex gets bundled functions only; the optional app image (compose profile app) holds only Next's build output, no .git or sources, but the README's npm run start still runs from the checkout, which it can read; production note (deploy the image).",
+    evidence: [
+      OBSERVED,
+      "Dockerfile#COPY --from=build /app/.next/standalone ./",
+      "tests/unit/dockerfile.test.ts#passes every check: pinned bases, public build arguments only, final stage of build output, non-root",
+      "README.md#npm run build && npm run start",
+    ],
   },
   "13.4.2": {
     status: "gap",

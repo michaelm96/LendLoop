@@ -131,6 +131,24 @@ services:
       timeout: 5s
       retries: 10
 
+  # Optional, only with --profile app: the app from an image of build output only, no .git and no sources (ASVS
+  # 13.4.1). Its base image is pinned by digest in the Dockerfile. The values come from .env.local, passed with
+  # --env-file .env --env-file .env.local: the two public ones as build arguments, the Clerk secret at run time only.
+  app:
+    profiles: ["app"]
+    build:
+      context: .
+      args:
+        - NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY
+        - NEXT_PUBLIC_CONVEX_URL
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - CLERK_SECRET_KEY
+    depends_on:
+      convex-backend:
+        condition: service_healthy
+
 volumes:
   convex-data:
   n8n-pg:

@@ -1,6 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // Also emits .next/standalone, for the optional build-output image (Dockerfile, ASVS 13.4.1). next start still
+  // serves the build, with a warning that standalone output wants server.js.
+  output: "standalone",
   poweredByHeader: false,
   async headers() {
     return [
