@@ -13,7 +13,7 @@ Evidence is cited as `path#needle`. Spike probes P5–P17 are in `docs/spike/lay
   - `iss` and `aud`, which must match;
   - `exp`.
 
-  Sources: [Convex docs](https://docs.convex.dev/auth/advanced/custom-auth), P5 and P17. The algorithm list (RS256 and EdDSA) and the absence of an `nbf` check come from [Convex's backend source](https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs) at `d7c94a2`, which was not matched to the running image (matrix 9.1.2, 9.2.1).
+  Sources: [Convex docs](https://docs.convex.dev/auth/advanced/custom-auth), P5 and P17. The algorithm list (RS256 and EdDSA) comes from [Convex's backend source](https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs) at `d7c94a2`. The absence of an `nbf` check comes from the verifier Convex uses there, [openidconnect-rs](https://github.com/ramosbugs/openidconnect-rs/blob/b83c7e2d0ed177f6126ae6c60dbda23e1b5bf51b/src/verification/mod.rs) at `b83c7e2`. Neither was matched to the running image (matrix 9.1.2, 9.2.1).
 - **The Next.js server** checks the same cookie through Clerk's middleware to gate signed-in pages (`proxy.ts#await auth.protect()`). Server actions pass the user's own JWT on to Convex (`app/(signed-in)/admin/actions.ts#{ token }`).
 - **Who manages sessions.** Clerk is the only system that holds LendLoop sessions.
   - Google sign-in, through Clerk's shared development OAuth client, only proves identity to Clerk. Clerk then starts its own session with its own lifetime.
@@ -36,7 +36,7 @@ The project controller read these values from the development instance's Clerk D
 | Reverification window | 10 minutes | How long after a sign-in or reverification Clerk's own components allow sensitive account changes. |
 | Native sessions | "Same as web" | |
 
-Clerk's docs say custom values are free in development mode. The dashboard showed the lifetime locked anyway, and this doc records what was observed.
+Clerk's docs say both settings are free to use in development mode ([session options](https://clerk.com/docs/guides/secure/session-options)). The dashboard showed the lifetime locked and the inactivity timeout as a Pro feature anyway. This doc records what was observed.
 
 **Against NIST.** Password plus TOTP is at most AAL2, because TOTP is not phishing-resistant. [NIST SP 800-63B-4](https://pages.nist.gov/800-63-4/sp800-63b.html) sets these reauthentication limits:
 
@@ -64,7 +64,7 @@ The project controller read these values from the development instance's Clerk D
 |---|---|---|
 | Protect → Sign-in security | Device Trust | Active |
 | | Lock accounts after failed sign-ins | Active: 10 failed attempts allowed, then locked for 1 hour (a time limit; the same applies when a user is locked from the dashboard) |
-| | Prevent user enumeration | Active |
+| | Prevent user enumeration | Active, at the Bulk level |
 | User & authentication → Password | Sign-up with password | on |
 | | Add password to account | on |
 | | Reverification with password | on |
@@ -81,7 +81,7 @@ This covers ASVS 6.1.1 and 6.3.1.
 
 - **Credential stuffing.**
   - Clerk rejects a new or changed password found in HaveIBeenPwned's breach data.
-  - A user whose correct password turns up there must reset it before sign-in completes ([Clerk: passwords](https://clerk.com/docs/guides/secure/password-protection-and-rules)).
+  - A user whose correct password turns up there must reset it before sign-in completes. If the user has no way to reset it, the sign-in continues as normal ([Clerk: passwords](https://clerk.com/docs/guides/secure/password-protection-and-rules)).
   - A correct stolen password still needs the user's TOTP code or a backup code (see MFA enforcement).
 - **Brute force.**
   - During sign-in, the lockout counts failed password attempts, password resets, backup-code requests, email and phone codes, and TOTP attempts ([Clerk: lockout](https://clerk.com/docs/guides/secure/user-lockout)). Reverification is not on that list.
@@ -89,7 +89,9 @@ This covers ASVS 6.1.1 and 6.3.1.
   - The 15-character minimum and the breach check rule out short and known passwords.
 - **Enumeration.**
   - Clerk's bulk protection is always on and rate-limits checking many addresses ([Clerk: user enumeration protection](https://clerk.com/docs/guides/secure/user-enumeration-protection)).
-  - Whether this instance uses the strict level, which hides whether an address has an account, was not recorded: the dashboard row says only "Active".
+  - This instance is at Bulk, not Strict. Clerk says that with Bulk "Targeted attacks against individual accounts are still possible" ([Clerk: user enumeration protection](https://clerk.com/docs/guides/secure/user-enumeration-protection)).
+  - Strict hides whether an address has an account until the user proves who they are. Turning it on is an owner decision, tracked in Layer 4.
+  - Strict has limits on combined sign-in-or-up flows: the instance must be in Open access mode, password can't be the starting strategy, and username identifiers aren't supported (same page).
   - Clerk's docs cover neither the forgot-password flow nor response timing (matrix 6.3.8).
 - **Composition.** No character rules and no strength score are enforced. Any password of 15 or more characters that isn't breached is accepted (matrix 6.2.5).
 
@@ -156,13 +158,14 @@ Suspension is how an account is disabled.
 ### Deletion
 
 - Erasure starts by deleting the user in the Clerk dashboard (`README.md#Delete the user in the Clerk dashboard first`). `anonymizeUser` then closes the Convex row.
-- That deletion ends the user's Clerk sessions is Clerk's behaviour. It was not probed.
+- That deletion ends the user's Clerk sessions is Clerk's behaviour. It is neither documented nor probed, so matrix 7.4.2 is a gap until a probe (Layer 4) shows it.
 
 ### Users ending their own sessions
 
 - Clerk's account page (user menu, then "Manage account") lets the user revoke a session, behind reverification ([Clerk: reverification](https://clerk.com/docs/guides/secure/reverification)).
 - The list of active devices, with sign-out offered for every session but the current one, comes from [Clerk's UI source](https://github.com/clerk/javascript/blob/a1d96f181f0d58d70e0bb2720f30f5bbf2e95a7b/packages/ui/src/components/UserProfile/ActiveDevicesSection.tsx) at `a1d96f1`. That commit was not matched to the build the app loads.
 - Changing the password offers "sign out of all other devices", checked by default. This is from [Clerk's UI source](https://github.com/clerk/javascript/blob/63864a8a9262f24b15bd4626b1a49f1dbab83989/packages/ui/src/components/UserProfile/PasswordForm.tsx) at `63864a8`, also not matched.
+- No Clerk docs page states the session list or the sign-out offer, and nothing shows an offer to end other sessions after a password reset or MFA recovery. So matrix 7.4.3 and 7.5.2 are gaps until an E2E check of the account page (Layer 4) shows them.
 
 ## MFA enforcement
 
@@ -224,7 +227,7 @@ Strength is not enforced the same on every row: the last one reaches Convex with
   - revoking a session;
   - deleting the account.
 
-  Whether that level means every factor was not checked. Reverification also accepts the reset-password email code (P8 (d)). See matrix 7.5.1.
+  Whether that level means every factor was not checked. Reverification also offers the reset-password email code as a factor (P8 (d): Clerk accepted the `prepare` call; completing it was not tested). See matrix 7.5.1.
 
 ## The fva gap (R22)
 
@@ -233,7 +236,7 @@ Strength is not enforced the same on every row: the last one reaches Convex with
 **What Clerk provides.** Clerk records how long ago each factor was verified in its `fva` claim, as minutes since the first factor and since the second, with −1 for never (P5's claim list; P6). Convex drops `fva` from `getUserIdentity()` ([Convex docs](https://docs.convex.dev/auth/functions-auth)), so a Convex function cannot check that a second factor was used.
 
 **What Convex checks instead:** `sts === "active"`.
-- A session made through the Backend API is active with no second factor. In Layer 2 its `fva` was observed as `[99999, -1]`.
+- A session made through the Backend API is created without any factor (`tests/integration/helpers.ts#clerk.sessions.createSession({ userId: u.id })`), yet it is active.
 - Convex lets such a session through. That is how the integration suite signs in (`tests/integration/helpers.ts#its token carries sts "active"`).
 - So the fallback is the opposite of what ASVS asks: Convex treats every active session as if MFA was completed.
 
@@ -263,7 +266,7 @@ Strength is not enforced the same on every row: the last one reaches Convex with
 - **No step-up for admin actions yet** (7.5.3; Layer 4). TOTP step-up is unproven (P6 covered only a password user).
 - **No current password on change.**
   - Clerk's password form asks for the current password only when reverification is off. This is from Clerk's UI source at `63864a8`, not matched to the running build.
-  - This instance has reverification on: a 10-minute window, and "Reverification with password: on" (read 2026-12-03).
+  - The flag the form reads is `useEnvironment().authConfig.reverification`. That it is on here is inferred: the dashboard shows a 10-minute reverification window and "Reverification with password: on" (read 2026-12-03), but neither was shown to be that flag.
   - So a password change within 10 minutes of sign-in asks for nothing more (6.2.3).
 - **Malicious lockout is not prevented** (6.1.1; production note).
 - **Clerk's password field is unverified.** That it is masked and allows paste is known only from Clerk's UI source at `f50f48c`, not matched to the running build (6.2.6, 6.2.7). An E2E check of the hosted form is tracked in Layer 4.

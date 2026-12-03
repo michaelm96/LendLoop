@@ -713,7 +713,7 @@ export const MATRIX: Record<string, Row> = {
   "6.2.3": {
     status: "gap",
     reason:
-      "Clerk's password form asks for the current password only while reverification is off (from source at 63864a8, not matched to the running build); reverification is on (Clerk Dashboard, read 2026-12-03), so a change soon after sign-in needs neither; production note.",
+      "Clerk's password form asks for the current password only while its reverification flag is off (source at 63864a8, not matched to the running build); the flag being on here is inferred from the Clerk Dashboard (read 2026-12-03), so a change soon after sign-in needs neither; production note.",
     evidence: [CLERK_PASSWORD_FORM_SRC, CLERK_REVERIFICATION, "docs/security/sessions.md#No current password on change"],
   },
   "6.2.4": {
@@ -743,13 +743,13 @@ export const MATRIX: Record<string, Row> = {
   "6.2.8": {
     status: "gap",
     reason:
-      "Clerk refuses a password over its length limit with an error instead of cutting it (Frontend API errors), but whether it changes case or collapses spaces before checking is undocumented (inherited, unverified); production note.",
+      "Clerk refuses a password over its length limit with an error instead of cutting it (Frontend API errors), but whether it changes case or collapses spaces before checking is undocumented (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: [CLERK_FAPI_ERRORS, CLERK_PASSWORDS],
   },
   "6.2.9": {
     status: "gap",
     reason:
-      "Clerk caps passwords by characters and by bytes, and documents neither value, so 64 characters were never shown to be allowed (inherited, unverified); tracked in the production note.",
+      "Clerk caps passwords by characters and by bytes, and documents neither value, so 64 characters were never shown to be allowed (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: [CLERK_FAPI_ERRORS],
   },
   "6.2.10": {
@@ -824,8 +824,8 @@ export const MATRIX: Record<string, Row> = {
   "6.3.8": {
     status: "gap",
     reason:
-      "Clerk's enumeration protection is active (Clerk Dashboard, read 2026-12-03), but whether at the strict level, which hides that an account exists, was not recorded (Layer 4), and Clerk documents neither the reset flow nor timing (production note).",
-    evidence: [CLERK_ENUMERATION, "docs/security/sessions.md#Prevent user enumeration"],
+      "Clerk's enumeration protection is at Bulk, not Strict (Clerk Dashboard, read 2026-12-03), and Clerk says targeted attacks against individual accounts are still possible; an owner decision on Strict is tracked in Layer 4; the reset flow and timing are undocumented (production note).",
+    evidence: [CLERK_ENUMERATION, "docs/security/sessions.md#This instance is at Bulk, not Strict"],
   },
   "6.4.1": {
     status: "gap",
@@ -888,7 +888,7 @@ export const MATRIX: Record<string, Row> = {
   "6.5.5": {
     status: "gap",
     reason:
-      "Clerk's email codes stay valid 10 minutes (Clerk docs) and TOTP uses 30 s steps (P9's RFC 6238 codes), but how many steps Clerk accepts around now, and so a code's real lifetime, is undocumented (inherited, unverified); production note.",
+      "Clerk's email codes stay valid 10 minutes (Clerk docs) and TOTP uses 30 s steps (P9's RFC 6238 codes), but how many steps Clerk accepts around now, and so a code's real lifetime, is undocumented (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: [CLERK_CODES, "docs/spike/layer0-results.md#P9"],
   },
   "6.5.6": {
@@ -915,13 +915,13 @@ export const MATRIX: Record<string, Row> = {
   "6.6.2": {
     status: "gap",
     reason:
-      "Clerk's email codes (reset, Device Trust, sign-up) are prepared and attempted on one sign-in or sign-up object (P8), but whether a code is refused on another attempt is undocumented and untested (inherited, unverified); production note.",
+      "Clerk's email codes (reset, Device Trust, sign-up) are prepared and attempted on one sign-in or sign-up object (P8), but whether a code is refused on another attempt is undocumented and untested (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: ["docs/spike/layer0-results.md#P8"],
   },
   "6.6.3": {
     status: "gap",
     reason:
-      "Clerk's lockout is on (10 failures, 1 hour; Clerk Dashboard, read 2026-12-03) and counts email codes and resets during sign-in (Clerk docs), but reverification codes are not listed as counted (inherited, unverified); tracked in the production note.",
+      "Clerk's lockout is on (10 failures, 1 hour; Clerk Dashboard, read 2026-12-03) and counts email codes and resets during sign-in (Clerk docs), but reverification codes are not listed as counted (inherited, unverified); a probe is tracked in Layer 4.",
     evidence: [CLERK_LOCKOUT, "docs/security/sessions.md#Lock accounts after failed sign-ins"],
   },
   "6.6.4": {
@@ -999,10 +999,10 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["docs/spike/layer0-results.md#P5", CLERK_HOW],
   },
   "7.2.4": {
-    status: "inherited",
+    status: "gap",
     reason:
-      "Clerk resets the session token on each sign-in and sign-out and invalidates the old one, and rotates its client token's anti-fixation value on every sign-in (Clerk docs); LendLoop creates no session of its own.",
-    evidence: [CLERK_FIXATION, CLERK_HOW],
+      "Clerk resets and invalidates the session token on each sign-in and sign-out (Clerk docs), but no doc or probe shows re-authentication (reverification on Clerk's account pages) issuing a new token or ending the prior one (inherited, unverified); a probe is tracked in Layer 4.",
+    evidence: [CLERK_FIXATION, CLERK_HOW, "docs/spike/layer0-results.md#P6"],
   },
   "7.3.1": {
     status: "gap",
@@ -1023,21 +1023,16 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["tests/e2e/signout.spec.ts#Revoked (7.4.1): Clerk mints no new token for the session", "docs/spike/layer0-results.md#P17"],
   },
   "7.4.2": {
-    status: "owned",
+    status: "gap",
     reason:
-      "Suspension sets a Convex flag that refuses the user's very next call (closing P17's 60 s token window), then the admin page bans them in Clerk, ending their sessions; the operator path leaves the ban as a README step, and deletion starts in Clerk.",
-    evidence: [
-      "convex/lib/authz.ts#assertNotSuspended",
-      "tests/convex/admin.test.ts#suspended user is refused on their very next call",
-      "app/(signed-in)/admin/actions.ts#users.banUser",
-      "tests/e2e/flows.spec.ts#suspension locks the user out",
-    ],
+      "Disabling ends access: the Convex flag refuses the next call and the admin page's Clerk ban ends sessions (tests, P17), though a direct admin.suspendUser call skips the ban; deletion relies on Clerk ending a deleted user's sessions, neither documented nor probed; Layer 4.",
+    evidence: ["convex/lib/authz.ts#assertNotSuspended", "tests/convex/admin.test.ts#suspended user is refused on their very next call", "app/(signed-in)/admin/actions.ts#users.banUser", "tests/e2e/flows.spec.ts#suspension locks the user out", "README.md#Delete the user in the Clerk dashboard first"],
   },
   "7.4.3": {
-    status: "inherited",
+    status: "gap",
     reason:
-      "Clerk's account page revokes the user's other sessions behind reverification (Clerk docs), after an MFA change too, and its password form offers to sign out other devices, checked by default (source at 63864a8, not matched to the running build).",
-    evidence: [CLERK_REVERIFICATION, CLERK_USER_BUTTON, CLERK_PASSWORD_FORM_SRC, CLERK_ACTIVE_DEVICES_SRC, "app/(signed-in)/layout.tsx#<UserButton />"],
+      "Clerk's account page can revoke other sessions behind reverification (Clerk docs), but the offer to sign out other devices after a password change is only in source at 63864a8, not matched, and none is shown after a reset or MFA recovery; an account-page E2E check is tracked in Layer 4.",
+    evidence: [CLERK_REVERIFICATION, CLERK_PASSWORD_FORM_SRC, CLERK_MFA_RECOVERY],
   },
   "7.4.4": {
     status: "owned",
@@ -1057,14 +1052,14 @@ export const MATRIX: Record<string, Row> = {
   "7.5.1": {
     status: "gap",
     reason:
-      "Clerk's account page asks for reverification before email, password and MFA changes at the 'strongest available' level once 10 minutes have passed (Clerk docs), but that is not shown to be every factor and can be the reset email code (P8); production note.",
+      "Clerk's account page asks for reverification before email, password and MFA changes at the 'strongest available' level once 10 minutes have passed (Clerk docs), but that is not shown to be every factor, and it offers the reset email code (P8); production note.",
     evidence: [CLERK_REVERIFICATION, "docs/spike/layer0-results.md#P8"],
   },
   "7.5.2": {
-    status: "inherited",
+    status: "gap",
     reason:
-      "Clerk's account page lets users revoke their sessions behind reverification, which asks again once 10 minutes have passed (Clerk docs), so it shows them; its active-devices list is from source at a1d96f1, not matched to the running build.",
-    evidence: [CLERK_REVERIFICATION, CLERK_USER, CLERK_ACTIVE_DEVICES_SRC],
+      "Revoking a session on Clerk's account page needs reverification (Clerk docs), but that the page shows the user's active sessions is only in source at a1d96f1, not matched to the running build (inherited, unverified); an account-page E2E check is tracked in Layer 4.",
+    evidence: [CLERK_REVERIFICATION, CLERK_ACTIVE_DEVICES_SRC],
   },
   "7.5.3": {
     status: "gap",
@@ -1195,19 +1190,19 @@ export const MATRIX: Record<string, Row> = {
   "9.1.1": {
     status: "inherited",
     reason:
-      "Convex validates each Clerk JWT against the JWKS from Clerk's OIDC discovery before accepting its claims (Convex docs; P17's refusal names the signature check; source at d7c94a2, not matched to the running image); the step-up token is Layer 4.",
-    evidence: [CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#Could not verify OIDC token claim", "convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN"],
+      "Convex's docs say Convex 'ensures that the token is valid' using the issuer's JWKS; P17 saw only an expired token refused, by an error naming the signature check; the check is in source at d7c94a2 (not matched), and a forged-token probe (Layer 4) would confirm it.",
+    evidence: [CONVEX_CUSTOM_AUTH, "docs/spike/layer0-results.md#Could not verify OIDC token claim", CONVEX_AUTH_SRC, "convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN"],
   },
   "9.1.2": {
     status: "gap",
     reason:
-      "Convex's OIDC verifier allows only RS256 and EdDSA, refusing 'none' and HMAC key confusion, but only from source at d7c94a2, not matched to the running image, and Convex's docs don't say (inherited, unverified); production note: check the deployed Convex.",
+      "Convex's OIDC verifier allows only RS256 and EdDSA, refusing 'none' and HMAC key confusion, but only in source at d7c94a2, not matched to the running image, and Convex's docs don't say (inherited, unverified); a forged-token probe is tracked in Layer 4.",
     evidence: [CONVEX_AUTH_SRC, OIDC_VERIFIER_SRC, "docs/spike/layer0-results.md#P5"],
   },
   "9.1.3": {
-    status: "inherited",
+    status: "gap",
     reason:
-      "Keys come only from the issuer set in auth.config.ts: Convex needs that domain's discovery and JWKS routes and an exact iss match (Convex docs; source at d7c94a2, not matched to the running image, uses no header key); step-up token: Layer 4.",
+      "Keys come only from the issuer set in auth.config.ts, whose discovery and JWKS routes Convex requires (Convex docs), but that jku, x5u and jwk headers are ignored is only from source at d7c94a2, not matched to the running image (inherited, unverified); a forged-token probe is tracked in Layer 4.",
     evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN", CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC],
   },
   "9.2.1": {
