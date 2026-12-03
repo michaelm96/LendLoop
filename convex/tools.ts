@@ -1,5 +1,6 @@
 import { paginationOptsValidator, type PaginationResult } from "convex/server";
 import { v } from "convex/values";
+import type { Id } from "./_generated/dataModel";
 import { assertToolOwner, ownerActive } from "./lib/authz";
 import { clampPage, vCategory, vCondition } from "./lib/domain";
 import { toPublicTool, toToolCard, type PublicToolDto, type ToolCardDto } from "./lib/dto";
@@ -9,9 +10,13 @@ import { publicQuery, userMutation, userQuery } from "./lib/functions";
 import { validateToolInput } from "./lib/validation";
 
 const LIST_MAX = 100;
-// Tools listPublic reads per call, qualifying or not: anyone may call it, and each tool costs about 2 reads (its owner,
-// its approved loans), so a call reads at most about 1,000 index ranges, a quarter of Convex's 4,096 (inferred, R61).
-export const PUBLIC_SCAN_LIMIT = 500;
+// listPublic is anonymous, so each call has two bounds (Convex's per-transaction limits, inferred: R61, connections.md).
+// Reads (each owner's row once, then one availability query per tool of an active owner): 1,000, a quarter of the
+// 4,096 index ranges. Tool documents: 2,000, so one suspended lister's tools, which cost no reads, can't empty the page
+// below 2,000 of them; at about 2.5 KiB a tool at most (80-character name, 500-character description) that is about
+// 5 MiB, under a third of the 16 MiB a transaction may read, and 2,000 of its 32,000 documents.
+export const PUBLIC_READ_LIMIT = 1000;
+export const PUBLIC_SCAN_LIMIT = 2000;
 
 const toolFields = { name: v.string(), category: vCategory, condition: vCondition, description: v.string() };
 
@@ -19,11 +24,20 @@ export const listPublic = publicQuery({
   args: {},
   handler: async ({ db, today }): Promise<PublicToolDto[]> => {
     const out: PublicToolDto[] = [];
+    const active = new Map<Id<"users">, boolean>(); // a suspended lister costs one read, however many tools they have
     let scanned = 0;
-    // shortcut: reads newest-first until 100 qualify or 500 are read, so with more than 400 unavailable or hidden tools among the newest 500 the page shows fewer than 100, silently; add an indexed availability flag if the catalogue grows that large.
+    let reads = 0;
+    // shortcut: reads newest-first until 100 qualify, 2,000 tools are read or about 1,000 owner and availability reads are spent, so with that many unavailable or hidden tools ahead of the qualifying ones the page shows fewer than 100, silently; add an indexed availability flag if the catalogue grows that large.
     for await (const t of db.query("tools").withIndex("by_removed", (q) => q.eq("removedAt", undefined)).order("desc")) {
-      if (scanned++ >= PUBLIC_SCAN_LIMIT) break;
-      if (!(await ownerActive(db, t))) continue;
+      if (scanned++ >= PUBLIC_SCAN_LIMIT || reads >= PUBLIC_READ_LIMIT) break;
+      let ok = active.get(t.ownerId);
+      if (ok === undefined) {
+        reads++;
+        ok = await ownerActive(db, t);
+        active.set(t.ownerId, ok);
+      }
+      if (!ok) continue;
+      reads++;
       if ((await getAvailability(db, t._id, today)).state !== "available") continue;
       out.push(toPublicTool(t));
       if (out.length >= LIST_MAX) break;

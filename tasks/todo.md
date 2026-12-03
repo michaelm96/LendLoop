@@ -126,6 +126,7 @@ Rulings R1–R73 have no gap. R38 and R47 were each ruled twice (a revision foll
 - **R7:** the automation-errors payload has no `eventId` field. One field.
 - **R8:** each route's `fields` and mutation args describe one payload, with a test per route. One test per route.
 - **R9:** Convex's platform 404 for unrouted paths is acceptable (static body); documented and tested. A catch-all route.
+  - Reversed by C4a (closure addendum): an `httpNotFound` catch-all answers every unrouted path with a 404 carrying the service headers.
 - **R10:** `unknown_field` is logged without the signer's key name. One log string.
 - **R11:** one `requestId` per n8n request, passed through to the audit row. One arg.
 - **R12:** `markFailed(db, row, now, error, requestId)` is the interface. None.

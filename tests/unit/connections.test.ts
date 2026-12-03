@@ -126,6 +126,7 @@ const PINS: Record<string, () => string> = {
   "Convex user functions | Page size": () => `at most ${LIMITS.pageMax}`,
   "tools.listPublic | Tools returned": () => `at most ${constIn("convex/tools.ts", "LIST_MAX")}`,
   "tools.listPublic | Tools read": () => `at most ${n(constIn("convex/tools.ts", "PUBLIC_SCAN_LIMIT"))}`,
+  "tools.listPublic | Owner and availability reads": () => `at most ${n(constIn("convex/tools.ts", "PUBLIC_READ_LIMIT"))}`,
   "n8n.overdue | Loans listed": () => `at most ${constIn("convex/n8n.ts", "OVERDUE_MAX")}`,
   "n8n.overdue | Loans read": () => `at most ${n(constIn("convex/n8n.ts", "OVERDUE_SCAN_LIMIT"))}`,
   "jobs.daily | Escalations and request expiries": () => `at most ${constIn("convex/jobs.ts", "CAP")} each a run`,

@@ -377,14 +377,15 @@ export const MATRIX: Record<string, Row> = {
   },
   "2.4.1": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "Every user and admin mutation is limited per user and / per client IP, but queries are not (tools.listPublic is callable directly on Convex with no per-IP limit), nor is /n8n/*, public on hosted Convex (R47: an edge per-source limit), both tracked in the production note.",
+      "User and admin mutations are limited per user and / per client IP, but queries, tools.listPublic among them (callable directly on Convex), and /n8n/* (public on hosted Convex, R47) are not: D15 declined (owner decision 2026-12-03), so an edge per-source limit closes it; production note.",
     evidence: [
       "convex/lib/limits.ts#export const RATE_LIMITS",
       "lib/publicLimit.ts#shortcut: in-memory, per process",
       "tests/convex/limits.test.ts#serviceMutation, systemMutation, operatorMutation and queries never call the limiter",
       "README.md#on hosted Convex put a per-source limit at the edge",
+      "docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md#D15. 2.4.1, gating",
     ],
   },
   "2.4.2": {
@@ -409,12 +410,13 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Responses the proxy skips carry a CSP with script-src 'none' (asserted for a JS chunk, /favicon.ico and the HTML 404) and every /n8n/* reply nosniff and a sandbox CSP, 404s included (tested live), but Convex's API and the backend's own 405s carry neither; production note.",
+      "Skipped Next.js responses carry a CSP with script-src 'none' and every reply the HTTP actions build nosniff and a sandbox CSP, 404s included (tested live), but Convex's API, the backend's 405 for TRACE, PROPFIND or CONNECT and its own 500 on a platform failure carry neither; production note.",
     evidence: [
       "next.config.ts#script-src 'none'",
       "tests/e2e/headers.spec.ts#responses the proxy skips carry the fallback CSP and nosniff",
       "convex/lib/functions.ts#default-src 'none'; frame-ancestors 'none'; sandbox",
-      "tests/integration/automation.int.test.ts#every /n8n/* reply carries the service headers",
+      "convex/http.ts#pathPrefix: \"/\"",
+      "tests/integration/automation.int.test.ts#every HTTP-action reply carries the service headers",
     ],
   },
   "3.2.2": {
@@ -470,12 +472,13 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "next.config.ts sends max-age=31536000; includeSubDomains on every Next.js response and respond() on every /n8n/* reply (both tested; a no-op over plain http), but Convex's API and the backend's own 405s send none, and a production Convex host's HSTS is unverified; production note.",
+      "Every Next.js response and every reply the HTTP actions build send max-age=31536000; includeSubDomains (tested; a no-op over http), but Convex's API, the backend's 405 for TRACE, PROPFIND or CONNECT and its 500 on a platform failure send none, and hosted Convex's HSTS is unverified; production note.",
     evidence: [
       "next.config.ts#max-age=31536000; includeSubDomains",
       "tests/e2e/headers.spec.ts#baseline security headers on /",
       "convex/lib/functions.ts#\"strict-transport-security\": \"max-age=31536000; includeSubDomains\"",
-      "tests/integration/automation.int.test.ts#every /n8n/* reply carries the service headers",
+      "convex/http.ts#pathPrefix: \"/\"",
+      "tests/integration/automation.int.test.ts#every HTTP-action reply carries the service headers",
     ],
   },
   "3.4.2": {
@@ -502,13 +505,13 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "next.config.ts sets nosniff on every Next.js response (asserted on pages, redirects, static files and 404s) and respond() on every /n8n/* reply, the catch-all's 404s included (tested live), but Convex's API and the backend's own 405s carry none; production note.",
+      "next.config.ts sets nosniff on every Next.js response (asserted, 404s included) and respond() on every reply the HTTP actions build (tested live), but Convex's API, the backend's 405 for TRACE, PROPFIND or CONNECT and its 500 on a platform failure carry none; production note.",
     evidence: [
       "next.config.ts#X-Content-Type-Options",
       "tests/e2e/headers.spec.ts#responses the proxy skips carry the fallback CSP and nosniff",
       "convex/lib/functions.ts#\"x-content-type-options\": \"nosniff\"",
-      "convex/http.ts#pathPrefix: \"/n8n/\"",
-      "tests/integration/automation.int.test.ts#every /n8n/* reply carries the service headers",
+      "convex/http.ts#pathPrefix: \"/\"",
+      "tests/integration/automation.int.test.ts#every HTTP-action reply carries the service headers",
     ],
   },
   "3.4.5": {
@@ -521,13 +524,13 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Every Next.js response carries frame-ancestors 'none', in Clerk's nonce policy or the fallback, and every /n8n/* reply in respond()'s CSP, the catch-all's 404s included (both tested), but Convex's API and the backend's own 405s carry no CSP; production note.",
+      "Every Next.js response carries frame-ancestors 'none' (Clerk's nonce policy or the fallback) and every reply the HTTP actions build has it in respond()'s CSP (tested), but Convex's API, the backend's 405 for TRACE, PROPFIND or CONNECT and its 500 on a platform failure don't; production note.",
     evidence: [
       "lib/csp.ts#\"frame-ancestors\": [\"none\"]",
       "next.config.ts#frame-ancestors 'none'",
       "tests/unit/csp.test.ts#sets the 3.4.3 and 3.4.6 floor",
       "convex/lib/functions.ts#default-src 'none'; frame-ancestors 'none'; sandbox",
-      "tests/integration/automation.int.test.ts#every /n8n/* reply carries the service headers",
+      "tests/integration/automation.int.test.ts#every HTTP-action reply carries the service headers",
     ],
   },
   "3.4.7": {
@@ -2185,12 +2188,12 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "connections.md lists every resource-heavy function with its defence, and both scans are bounded (the overdue list at 1,000 loans read, the anonymous tools.listPublic at 500 tools), but the admin's Clerk-ban retry is not, which a bucket on that path would close; Layer 4.",
+      "connections.md lists every resource-heavy function with its defence, and both scans are bounded (the overdue list at 1,000 loans read, the anonymous tools.listPublic at 1,000 reads and 2,000 tools), but the admin's Clerk-ban retry is not, which a bucket on that path would close; Layer 4.",
     evidence: [
       "docs/security/connections.md#Resource-heavy functionality",
       "convex/admin.ts#export const confirmSuspended = adminQuery",
       "docs/automation.md#The overdue scan is bounded (carry 28).",
-      "convex/tools.ts#shortcut: reads newest-first until 100 qualify or 500 are read",
+      "convex/tools.ts#shortcut: reads newest-first until 100 qualify, 2,000 tools are read",
     ],
   },
   "15.1.4": {
@@ -2221,7 +2224,7 @@ export const MATRIX: Record<string, Row> = {
       "convex/lib/limits.ts#export const RATE_LIMITS",
       "tests/convex/limits.test.ts#serviceMutation, systemMutation, operatorMutation and queries never call the limiter, even in a burst of 20",
       "convex/n8n.ts#export const OVERDUE_SCAN_LIMIT",
-      "convex/tools.ts#export const PUBLIC_SCAN_LIMIT",
+      "convex/tools.ts#export const PUBLIC_READ_LIMIT",
       "docs/security/connections.md#**Not bounded by LendLoop.**",
     ],
   },

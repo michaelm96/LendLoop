@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConvexError } from "convex/values";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
-import { PUBLIC_SCAN_LIMIT } from "../../convex/tools";
+import { PUBLIC_READ_LIMIT, PUBLIC_SCAN_LIMIT } from "../../convex/tools";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Who } from "./setup";
 
 // Freeze only Date so "today" is deterministic; convex-test still needs real setTimeout.
@@ -406,10 +406,11 @@ describe("tools.listPublic", () => {
     expect(items[99].name).toBe("t005");
   });
 
-  // Anyone may call it, so the read is bounded: tools that don't qualify still count toward PUBLIC_SCAN_LIMIT.
-  describe("the scan stops at PUBLIC_SCAN_LIMIT tools read", () => {
-    // One available tool, then n newer ones of a suspended owner, which the newest-first scan reads first.
-    async function behind(n: number) {
+  // Anyone may call it, so each call is bounded twice: PUBLIC_READ_LIMIT owner and availability reads (owners memoized),
+  // and PUBLIC_SCAN_LIMIT tool documents. One suspended lister's tools cost documents only, never reads.
+  describe("the scan's two bounds", () => {
+    // One available tool of the owner, then n newer tools of the suspended "other", which the newest-first scan reads first.
+    async function behindSuspended(n: number) {
       const { t, users } = await setup();
       await seedTool(t, users.owner, { name: "oldest" });
       await setSuspended(t, users.other, 1);
@@ -418,13 +419,33 @@ describe("tools.listPublic", () => {
       });
       return (await t.query(api.tools.listPublic, {})).map((x) => x.name);
     }
+    // One available tool of the owner, then n newer tools of the admin, each on loan today: each costs one availability
+    // read, and the admin's row one read in all.
+    async function behindOnLoan(n: number) {
+      const { t, users } = await setup();
+      await seedTool(t, users.owner, { name: "oldest" });
+      await t.run(async (ctx) => {
+        for (let i = 0; i < n; i++) {
+          const toolId = await ctx.db.insert("tools", { ...input, name: `lent ${i}`, ownerId: users.admin, createdAt: 2000 + i, updatedAt: 1 });
+          await ctx.db.insert("loans", { toolId, lenderId: users.admin, borrowerId: users.other, startDate: "2026-11-30", endDate: "2026-12-03", status: "approved", version: 1 });
+        }
+      });
+      return (await t.query(api.tools.listPublic, {})).map((x) => x.name);
+    }
 
-    it("exactly the limit read: the last tool is listed", async () => {
-      expect(await behind(PUBLIC_SCAN_LIMIT - 1)).toEqual(["oldest"]);
+    it("one suspended lister with 500 newer tools (the old bound) no longer hides an honest tool: their owner is read once", async () => {
+      expect(await behindSuspended(500)).toEqual(["oldest"]);
     });
 
-    it("one more: the list stops before it and returns what qualified", async () => {
-      expect(await behind(PUBLIC_SCAN_LIMIT)).toEqual([]);
+    it("documents: behind PUBLIC_SCAN_LIMIT − 1 hidden tools the honest one is listed; behind PUBLIC_SCAN_LIMIT it is not", async () => {
+      expect(await behindSuspended(PUBLIC_SCAN_LIMIT - 1)).toEqual(["oldest"]);
+      expect(await behindSuspended(PUBLIC_SCAN_LIMIT)).toEqual([]);
+    });
+
+    it("reads: behind tools whose reads stop one short of PUBLIC_READ_LIMIT the honest one is listed; one more and it is not", async () => {
+      // The admin's row (1) plus one availability read per lent tool; the honest tool is read only while reads < limit.
+      expect(await behindOnLoan(PUBLIC_READ_LIMIT - 2)).toEqual(["oldest"]);
+      expect(await behindOnLoan(PUBLIC_READ_LIMIT - 1)).toEqual([]);
     });
   });
 

@@ -402,15 +402,18 @@ describe.each(SPECS)("POST $path", (spec) => {
   });
 });
 
-// A path under /n8n/ that no route names gets the catch-all's 404 for every method, signed or not; it isn't a probe.
-it.each(["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])("%s on an unrouted /n8n/ path → 404 with the service headers, nothing written", async (method) => {
-  const w = await world();
-  at(T1);
-  const before = await snapshot(w.t);
-  const res = method === "GET" ? await w.t.fetch("/n8n/nope", { method }) : await send(w.t, "/n8n/nope", bodyOf("overdue-nope", {}), { method });
-  expect([res.status, await res.text()]).toEqual([404, '{"error":"not_found"}']);
-  expect(serviceHeadersOf(res.headers)).toEqual(SERVICE_HEADERS);
-  expect(await snapshot(w.t)).toEqual(before);
+// Any path no route names, under /n8n/ or not (bare /n8n, /other, the root), gets the catch-all's 404 for every method,
+// signed or not; it isn't a probe.
+describe.each(["/n8n/nope", "/n8n", "/other", "/"])("unrouted %s", (path) => {
+  it.each(["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])("%s → 404 with the service headers, nothing written", async (method) => {
+    const w = await world();
+    at(T1);
+    const before = await snapshot(w.t);
+    const res = method === "GET" ? await w.t.fetch(path, { method }) : await send(w.t, path, bodyOf("overdue-nope", {}), { method });
+    expect([res.status, await res.text()]).toEqual([404, '{"error":"not_found"}']);
+    expect(serviceHeadersOf(res.headers)).toEqual(SERVICE_HEADERS);
+    expect(await snapshot(w.t)).toEqual(before);
+  });
 });
 
 // With both directions' keys and IDs set, so a route reading the wrong one fails on direction, not on config_missing.
@@ -1406,10 +1409,11 @@ describe("reminderStep", () => {
     if (status === 400) expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ code: "CONFLICT" })]);
   });
 
-  // A loan no longer approved is a skip, never an AppError: a 400 would send n8n down its claim-failure path and report
-  // an n8n_error for a harmless race (the loan was returned or closed between the list and the claim).
+  // A loan returned or closed (notReturned) since the list is a skip, never an AppError: a 400 would send n8n down its
+  // claim-failure path and report an n8n_error for a harmless race. Those are the only states an approved, overdue loan
+  // can reach (cancel needs a loan not yet started, decline a requested one), so any other state stays a loud CONFLICT.
   const claimReasons = async (t: T) => (await auditRows(t)).filter((r) => r.action === "n8n.reminder_claim").map((r) => r.reason);
-  it.each(["requested", "declined", "cancelled", "returned", "notReturned"] as const)("a claim on a %s loan → send:false, audited skip=loan_state, nothing else written", async (status) => {
+  it.each(["returned", "notReturned"] as const)("a claim on a %s loan → send:false, audited skip=loan_state, nothing else written", async (status) => {
     const w = await world();
     const loanId = await insertLoan(w, day(-3), { status });
     const before = await snapshot(w.t, DOMAIN);
@@ -1418,6 +1422,16 @@ describe("reminderStep", () => {
     expect(await claimReasons(w.t)).toEqual(["granted=false skip=loan_state"]);
     expect(linesOf("authz.deny")).toEqual([]);
     expect(await snapshot(w.t, DOMAIN)).toEqual(before);
+  });
+
+  it.each(["requested", "declined", "cancelled"] as const)("a claim on a %s loan → 400 CONFLICT, nothing written: no race from an overdue loan leads there", async (status) => {
+    const w = await world();
+    const loanId = await insertLoan(w, day(-3), { status });
+    at(T1);
+    expect((await remind(w.t, loanId, "claim")).status).toBe(400);
+    expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ code: "CONFLICT", reason: "loan_not_overdue_1_to_7_days" })]);
+    expect(await all(w.t, "reminders")).toEqual([]);
+    expect(await all(w.t, "automationEvents")).toEqual([]);
   });
 
   it("the race: a loan listed, then returned before its claim → send:false, not a 400; the next list leaves it out", async () => {

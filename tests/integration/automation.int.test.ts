@@ -297,9 +297,10 @@ describe("n8n → Convex routes (N2C)", () => {
     expect([extra.cache, badStep.cache]).toEqual(["no-store", "no-store"]);
   });
 
-  // The deployed backend routes a request before any JS runs, so only it shows that the /n8n/ catch-all is reached.
-  // PROPFIND stands in for the methods Convex's router can't take (fetch refuses TRACE): the backend's own 405, bare.
-  it("every /n8n/* reply carries the service headers: 200, 400, 401 and the catch-all's 404; the backend's own 405 carries none", async () => {
+  // The deployed backend routes a request before any JS runs, so only it shows that the catch-all is reached for every
+  // path of the HTTP-actions origin. PROPFIND stands in for the methods Convex's router can't take (fetch refuses TRACE
+  // and CONNECT): the backend's own 405, bare.
+  it("every HTTP-action reply carries the service headers: 200, 400, 401 and the catch-all's 404; the backend's own 405 carries none", async () => {
     const bare = (method: string, path: string) => fetch(`${SITE}${path}`, { method, redirect: "manual" });
     const ok = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-headers` });
     const extra = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-headers-400`, extra: 1 });
@@ -310,6 +311,10 @@ describe("n8n → Convex routes (N2C)", () => {
       ...["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH"].map((m) => [m, "/n8n/overdue"]),
       ["POST", "/n8n/nope"],
       ["GET", "/n8n/"],
+      ["POST", "/n8n"],
+      ["GET", "/n8n"],
+      ["POST", "/other"],
+      ["GET", "/"],
     ];
     for (const [method, path] of other) {
       const res = await bare(method, path);

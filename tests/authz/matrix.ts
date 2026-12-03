@@ -86,7 +86,7 @@ export const MATRIX: Row[] = [
   {
     fn: "tools.listPublic",
     kind: "query",
-    rule: "Anyone, including anonymous. Returns only name and category of non-removed, currently available tools whose owner is not suspended (newest first, max 100), from at most the 500 newest non-removed tools read, qualifying or not.",
+    rule: "Anyone, including anonymous. Returns only name and category of non-removed, currently available tools whose owner is not suspended (newest first, max 100), reading at most 2,000 non-removed tools and about 1,000 owner and availability reads (each owner once), so the list can come up short.",
     anonymous: "allow",
     owner: "allow",
     other: "allow",
@@ -386,7 +386,7 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
     fn: "n8n.reminderStep",
     kind: "serviceMutation",
     trigger: "POST /n8n/reminders (n8n's daily overdue-reminder workflow).",
-    rule: "loanId that is not a loans id INVALID_INPUT; forDate other than today or yesterday (a run that crossed UTC midnight) INVALID_INPUT; missing loan NOT_FOUND. A claim only: a loan not 1-7 days past its endDate on forDate CONFLICT (sent and failed are recorded even if the loan closed after the claim). On the (loanId, forDate) reminder: claim is granted ({send: true}; the row goes `sending` with recordedAt now and the caller's executionId) when there is no row, it `failed`, or its `sending` claim is 600 s old or more; otherwise {send: false}. A claim the row allows also re-checks the loan, then the borrower with the overdue list's own rule, in the same transaction (M5): a loan no longer approved (returned or closed since the list), a borrower whose row is gone, who is anonymized, or whose address is missing or one n8n refuses gets {send: false} with nothing written and ` skip=loan_state`, ` skip=borrower_missing`, ` skip=borrower_anonymized` or ` skip=no_email` on the audit reason; never a 400, which would fail the n8n run into its error workflow. The claim re-checks the borrower's current state, but n8n mails the address the overdue list gave it earlier, so an email re-synced at sign-in between the two can be mailed to the old address once (accepted). sent: any state but `sent` (no row included) → `sent` with a reminder_sent event. failed: only a `sending` row claimed by the same executionId → `failed` with a reminder_failed event, so a late failed from an execution whose claim expired can't free a live re-claim; anything else is a no-op. Audited as `n8n.reminder_<step>`, target `<loanId>:<forDate>`, reason `granted=<bool>` (claim, with any skip) or `applied=<bool>`.",
+    rule: "loanId that is not a loans id INVALID_INPUT; forDate other than today or yesterday (a run that crossed UTC midnight) INVALID_INPUT; missing loan NOT_FOUND. A claim only: a loan that is requested, declined or cancelled, or not 1-7 days past its endDate on forDate, CONFLICT (sent and failed are recorded even if the loan closed after the claim). On the (loanId, forDate) reminder: claim is granted ({send: true}; the row goes `sending` with recordedAt now and the caller's executionId) when there is no row, it `failed`, or its `sending` claim is 600 s old or more; otherwise {send: false}. A claim the row allows also re-checks the loan, then the borrower with the overdue list's own rule, in the same transaction (M5): a loan returned or closed (notReturned) since the list, a borrower whose row is gone, who is anonymized, or whose address is missing or one n8n refuses gets {send: false} with nothing written and ` skip=loan_state`, ` skip=borrower_missing`, ` skip=borrower_anonymized` or ` skip=no_email` on the audit reason; never a 400, which would fail the n8n run into its error workflow. The claim re-checks the borrower's current state, but n8n mails the address the overdue list gave it earlier, so an email re-synced at sign-in between the two can be mailed to the old address once (accepted). sent: any state but `sent` (no row included) → `sent` with a reminder_sent event. failed: only a `sending` row claimed by the same executionId → `failed` with a reminder_failed event, so a late failed from an execution whose claim expired can't free a live re-claim; anything else is a no-op. Audited as `n8n.reminder_<step>`, target `<loanId>:<forDate>`, reason `granted=<bool>` (claim, with any skip) or `applied=<bool>`.",
   },
   {
     fn: "n8n.authProbe",
@@ -421,7 +421,7 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
 ];
 
 // n8n -> Convex routes in convex/http.ts. authz-matrix.test.ts pins this list to http.getRoutes(): each exact route built
-// by n8nRoute, the "/n8n/*" prefix by n8nNotFound. "*" is every method Convex's router takes.
+// by n8nRoute, the "/*" prefix by httpNotFound. "*" is every method Convex's router takes.
 export type HttpRoute = { method: "POST" | "*"; path: string; rule: string };
 export const HTTP_ROUTES: HttpRoute[] = [
   {
@@ -437,7 +437,7 @@ export const HTTP_ROUTES: HttpRoute[] = [
   {
     method: "POST",
     path: "/n8n/reminders",
-    rule: "Payload exactly {loanId: 1-64 of [a-z0-9]; forDate: YYYY-MM-DD; step: claim, sent or failed; executionId: 1-100 of [A-Za-z0-9_-]}. Runs n8n.reminderStep: 200 with {send} for a claim ({send: false} too for a loan no longer approved), {} otherwise; a bad loan id or date, a missing loan, or a claim outside the 1-7 day window 400.",
+    rule: "Payload exactly {loanId: 1-64 of [a-z0-9]; forDate: YYYY-MM-DD; step: claim, sent or failed; executionId: 1-100 of [A-Za-z0-9_-]}. Runs n8n.reminderStep: 200 with {send} for a claim ({send: false} too for a loan returned or closed since the list), {} otherwise; a bad loan id or date, a missing loan, or a claim on a requested, declined or cancelled loan or outside the 1-7 day window 400.",
   },
   {
     method: "POST",
@@ -446,7 +446,7 @@ export const HTTP_ROUTES: HttpRoute[] = [
   },
   {
     method: "*",
-    path: "/n8n/*",
-    rule: "The catch-all, built by n8nNotFound: any method the router takes (GET and HEAD, POST, PUT, DELETE, OPTIONS, PATCH) on a path under /n8n/ that no route above matches, including a non-POST method on one of their paths. 404 with {\"error\":\"not_found\"} and the same headers as every route reply; reads nothing from the request, runs nothing and is not counted as a probe. Methods the router can't take (TRACE, PROPFIND and others) get the backend's own 405, with none of these headers.",
+    path: "/*",
+    rule: "The catch-all, built by httpNotFound: any method the router takes (GET and HEAD, POST, PUT, DELETE, OPTIONS, PATCH) on any path of the HTTP-actions origin that no route above matches (bare /n8n, /n8n/<other>, /other, /), including a non-POST method on one of their paths. 404 with {\"error\":\"not_found\"} and the same headers as every route reply; reads nothing from the request, runs nothing and is not counted as a probe. Methods the router can't take (TRACE, PROPFIND and others) get the backend's own 405, with none of these headers.",
   },
 ];

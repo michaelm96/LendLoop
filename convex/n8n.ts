@@ -126,9 +126,10 @@ export const overdue = serviceMutation({
 // POST /n8n/reminders. Claim before sending, then sent or failed, all on the (loanId, forDate) row. forDate may be
 // yesterday: a run that started before UTC midnight writes back after it. Only a claim checks the loan's state (R14)
 // and the borrower (M5): once n8n holds a claim the email may have gone out, so sent and failed are recorded even if the
-// loan closed or the borrower was erased since. A claim outside the 1-7 day window is a CONFLICT: forDate comes from
-// the list, so no race moves it there. A loan returned or closed between the list and the claim is that race, so it is
-// a skip (loan_state), like the borrower's.
+// loan closed or the borrower was erased since. A claim outside the 1-7 day window, or on a loan that is requested,
+// declined or cancelled, is a CONFLICT: forDate comes from the list, and an approved, overdue loan can only become
+// returned or notReturned, so no race leads there. A loan returned or closed between the list and the claim is that
+// race, so it is a skip (loan_state), like the borrower's.
 export const reminderStep = serviceMutation({
   action: ({ step }) => `n8n.reminder_${step}`,
   args: { loanId: v.string(), forDate: v.string(), step: vStep, executionId: v.string() },
@@ -140,7 +141,8 @@ export const reminderStep = serviceMutation({
     if (loan === null) throw new AppError("NOT_FOUND", "loan_missing");
     if (step === "claim") {
       const late = daysBetween(loan.endDate, forDate);
-      if (late < 1 || late > OVERDUE_DAYS) throw new AppError("CONFLICT", "loan_not_overdue_1_to_7_days");
+      const raced = loan.status === "returned" || loan.status === "notReturned";
+      if ((loan.status !== "approved" && !raced) || late < 1 || late > OVERDUE_DAYS) throw new AppError("CONFLICT", "loan_not_overdue_1_to_7_days");
     }
     const row = await db.query("reminders").withIndex("by_loan_date", (q) => q.eq("loanId", id).eq("forDate", forDate)).first();
     const allowed =

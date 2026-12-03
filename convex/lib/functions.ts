@@ -441,7 +441,7 @@ export function serviceMutation<A extends PropertyValidators, P extends Plan, O>
 type OptionalKey<P> = { [K in keyof P]-?: object extends Pick<P, K> ? K : never }[keyof P] & string;
 
 const GENERIC = { 400: "bad_request", 401: "unauthorized", 500: "server_error" } as const;
-// Every /n8n/* reply, whatever its status (ASVS 3.2.1, 3.4.1, 3.4.4, 3.4.6): JSON that no browser may sniff, render
+// Every reply the HTTP actions build, whatever its status (ASVS 3.2.1, 3.4.1, 3.4.4, 3.4.6): JSON that no browser may sniff, render
 // as a document, frame, cache or read cross-origin. HSTS is a no-op over compose's plain http.
 const SERVICE_HEADERS = {
   "content-type": "application/json",
@@ -453,12 +453,12 @@ const SERVICE_HEADERS = {
 };
 const respond = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: SERVICE_HEADERS });
 
-// The /n8n/ catch-all (convex/http.ts): any other method or path under /n8n/ gets this static 404 with the routes'
-// headers, instead of Convex's bare one. It reads nothing from the request and is not a probe.
-export function n8nNotFound(): PublicHttpAction {
+// The HTTP-actions catch-all (convex/http.ts): any other method or path gets this static 404 with the routes' headers,
+// instead of Convex's bare one. It reads nothing from the request and is not a probe.
+export function httpNotFound(): PublicHttpAction {
   return tag(
     httpAction(async () => respond(404, { error: "not_found" })),
-    "n8nNotFound",
+    "httpNotFound",
   );
 }
 
