@@ -40,7 +40,8 @@ function Suspended() {
   return (
     <Panel>
       <p>{errorMessage("ACCOUNT_SUSPENDED")}</p>
-      <SignOutButton>
+      {/* SignOutButton defaults redirectUrl to "/", ignoring the provider's afterSignOutUrl, so name it here too. */}
+      <SignOutButton redirectUrl="/signed-out">
         <button className={btn}>Sign out</button>
       </SignOutButton>
     </Panel>

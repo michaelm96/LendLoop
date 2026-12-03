@@ -13,6 +13,9 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       dynamic
       // Session tasks: send a pending `setup-mfa` session to the MFA setup UI. https://clerk.com/docs/guides/configure/session-tasks
       taskUrls={{ "setup-mfa": "/session-tasks/setup-mfa" }}
+      // Sign-outs land on /signed-out, a full page load that clears client storage (ASVS 14.3.1). SignOutButton doesn't
+      // read this default (components/EnsureUser.tsx).
+      afterSignOutUrl="/signed-out"
     >
       <html lang="en">
         <body>

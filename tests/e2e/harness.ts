@@ -15,7 +15,8 @@ const RUN_FILE = `${AUTH_DIR}/run.json`;
 
 // The nomfa roles have no TOTP factor and are never signed in by setup: they are the session-task tests' fresh accounts
 // (one enrols during its test, so the API-level test needs its own). notify-lender and notify-borrower belong to
-// automation.spec.ts alone, so its emails and loans never mix with flows.spec.ts.
+// automation.spec.ts alone, so its emails and loans never mix with flows.spec.ts. signout belongs to signout.spec.ts
+// alone: it signs out and is suspended there.
 export const ROLES = [
   "lender",
   "borrower",
@@ -29,6 +30,7 @@ export const ROLES = [
   "nomfa-api",
   "notify-lender",
   "notify-borrower",
+  "signout",
 ] as const;
 export type Role = (typeof ROLES)[number];
 export type RunUser = { email: string; firstName: string; clerkId: string; secret?: string; lastStep?: number; convexId?: string };

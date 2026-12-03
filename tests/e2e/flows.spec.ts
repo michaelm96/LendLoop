@@ -55,8 +55,12 @@ test("public page shows tool name and category but not the owner", async ({ as, 
   await form.getByRole("button", { name: "Add listing" }).click();
   await expect(form.getByRole("status")).toHaveText("Listing added.");
 
-  await clerk.signOut({ page });
-  await openApp(page); // sign-out may navigate; check on a settled page
+  // Through the user menu: sign-out ends on a full page load (/signed-out, then /), which would destroy the
+  // page.evaluate that clerk.signOut runs in.
+  await page.locator(".cl-userButtonTrigger").click();
+  await page.locator(".cl-userButtonPopoverActionButton__signOut").click();
+  await page.waitForURL((u) => u.pathname === "/");
+  await clerk.loaded({ page });
   expect(await page.evaluate(() => window.Clerk.user)).toBeNull();
 
   // `/` renders per request (its CSP nonce is per response), so the new tool shows at once.
