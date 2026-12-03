@@ -279,6 +279,7 @@ That has these effects:
 | A signed request body | 16,384 bytes at Convex (`convex/lib/signing.ts#MAX_BODY_BYTES`); 0.0625 MiB (65,536 bytes) at n8n (`docker-compose.yml#N8N_PAYLOAD_SIZE_MAX`) | 400 at Convex |
 | Signature freshness | ±300 s from `issuedAt` (`convex/lib/signing.ts#WINDOW_MS`) | 401, logged as `stale` |
 
+- **Everything resource-heavy**, the user-facing functions included, is listed with its defence in `docs/security/connections.md#Resource-heavy functionality` (ASVS 15.1.3), and the numbers above are pinned there.
 - **Throughput (inferred).** The sweep starts at most 25 attempts a minute, 1,500 an hour. If more than that keep arriving, the Pending count grows.
 - **The overdue cap.** It counts listed loans, so loans already reminded don't use it up (`tests/convex/n8n-routes.test.ts#the 200 cap counts listed loans, not scanned ones`). A full list repeats the same oldest 200 every day, so newer overdue loans get no reminder until older ones leave the 7-day window (`convex/n8n.ts#A full list repeats the same oldest 200 every day`).
 - **The overdue scan is unbounded (carry 28).**

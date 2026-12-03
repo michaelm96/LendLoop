@@ -1515,34 +1515,49 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "secrets-and-rotation.md gives each key's generation, storage, holders (each HMAC key only in the two services using it and the host's .env), rotation and revocation, but maps to no standard such as NIST SP 800-57 and rotation is a manual cut-over; both tracked in Layer 4.",
-    evidence: [`${SECRETS}#This is the cut-over the scripts allow today`, `${SECRETS}#Each is held in three places`, KEY_ROTATION],
+      "secrets-and-rotation.md's key management policy takes each LendLoop key through NIST SP 800-57's lifecycle, generation to destruction, and names its holders, but the host's .env is a third holder of every shared secret (the HMAC keys after setup, compose's at each start); Layer 4, production note.",
+    evidence: [
+      `${SECRETS}#runs its own keys through the key lifecycle of`,
+      `${SECRETS}#That copy goes past ASVS's limit.`,
+      `${SECRETS}#is one more holder of each`,
+      `${SECRETS}#This is the cut-over the scripts allow today`,
+      "https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final",
+    ],
   },
   "11.1.2": {
     status: "gap",
-    cause: "app",
+    cause: "unverified",
     reason:
-      "crypto-inventory.md lists every key, algorithm and certificate seen, each LendLoop key's allowed use and protected data, and an update rule, but what Convex does with INSTANCE_SECRET and what n8n's internal keys protect are undocumented (inherited, unverified); production note.",
+      "crypto-inventory.md lists every key, algorithm and certificate found, each LendLoop key's allowed uses and protected data, an update rule and monthly review, but what n8n's internal keys protect needs a read of the running image and Convex's INSTANCE_SECRET is undocumented; Layer 4, production note.",
     evidence: [
       `${INV}#For LendLoop's own keys it also gives what each key may and may not be used for and what it protects`,
-      INV_CONVEX,
       `${INV}#Update this table in the same change that adds, removes or alters any cryptographic use or key.`,
-      "tests/unit/docs.test.ts#(a) every backticked path exists, and its #needle occurs in it",
+      `${INV}#review the whole inventory at each monthly update round`,
+      `${INV}#Settling it needs a read of the running image's source (matrix 11.1.2).`,
+      INV_CONVEX,
+      "tests/unit/crypto-inventory.test.ts#every cryptographic call is in a docs/security/crypto-inventory.md row that cites its file",
     ],
   },
   "11.1.3": {
     status: "gap",
     cause: "app",
     reason:
-      "The inventory comes from a manual search of the code, workflows and running images; no automated discovery finds a cryptographic call it does not list (the docs checker catches only removed ones), tracked in Layer 4 as a CI check of crypto APIs against the inventory.",
-    evidence: [`${INV}#nothing yet detects a new cryptographic call that the table does not list`],
+      "crypto-inventory.test.ts finds every Node or Web Crypto call, crypto import, openssl command and n8n Crypto node in LendLoop's code, scripts and workflows, and fails on one no inventory row lists; dependencies and platform images are not scanned (Layer 4).",
+    evidence: [
+      "tests/unit/crypto-inventory.test.ts#every cryptographic call is in a docs/security/crypto-inventory.md row that cites its file",
+      "tests/unit/crypto-inventory.test.ts#control: a call in a file no inventory row cites fails",
+      `${INV}#An automated discovery over dependencies and images is a Layer 4 item`,
+    ],
   },
   "11.1.4": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "The inventory is kept, and the signed body's v and keyId fields leave room to change the HMAC, but no documented plan covers a move to new or post-quantum standards, including the RS256 and TLS that Clerk and the hosts control; tracked in Layer 4.",
-    evidence: [`${INV}#Update this table in the same change`, "convex/lib/signing.ts#export type Envelope = { v: 1; keyId: string"],
+      "crypto-inventory.md's migration plan names what starts a move (NIST IR 8547's post-quantum dates, Appendix C, vendor changes), when it is checked, and each algorithm's target and owner; LendLoop's HMAC moves through the signed v field, the platforms' algorithms with their vendors.",
+    evidence: [
+      `${INV}#How LendLoop moves to new cryptographic standards, post-quantum ones included`,
+      "convex/lib/signing.ts#export type Envelope = { v: 1; keyId: string",
+      "https://csrc.nist.gov/pubs/ir/8547/final",
+    ],
   },
   "11.2.1": {
     status: "gap",
@@ -1800,25 +1815,35 @@ export const MATRIX: Record<string, Row> = {
   // V13 Configuration. The secrets are listed in docs/security/secrets-and-rotation.md (13.1.4). The 13.4 probes ran on
   // 2026-12-03 against the local stack and `next dev`, not `next start`.
   "13.1.1": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "Spec §6.1 and the crypto inventory's transport row name the hops between LendLoop's services, but no one document lists every communication need, including Clerk's third parties (Google, Cloudflare), and states that users supply no destination; tracked in Layer 4.",
-    evidence: [`${SPEC}#6.1 Components and trust boundaries`, `${INV}#Every published port binds to 127.0.0.1.`],
+      "connections.md lists every connection LendLoop makes or accepts, with protocol, purpose and who picks the destination, the third parties Clerk's CSP permits, setup-time registries and telemetry left on, says what wasn't traced, and that no user-supplied destination is connected to.",
+    evidence: [
+      "docs/security/connections.md#Communication needs",
+      "docs/security/connections.md#No destination comes from a user.",
+      "convex/lib/outbox.ts#u.hostname === \"n8n\"",
+    ],
   },
   "13.1.2": {
     status: "gap",
     cause: "app",
     reason:
-      "No document gives a connection limit for any service (Convex, n8n, Postgres, SMTP, Clerk) or what happens when it is reached; only per-run caps exist (outbox sweep 25 rows a minute, overdue list 200 loans); tracked in Layer 4.",
-    evidence: ["convex/lib/outbox.ts#export const SWEEP_BATCH = 25"],
+      "connections.md gives each limit LendLoop sets and what happens at it (outbox attempts a minute, per-user buckets, the public page per IP), but sets no maximum for n8n's runs, Postgres, SMTP or Convex, whose defaults are the vendors' and, for Convex, undocumented; Layer 4.",
+    evidence: [
+      "docs/security/connections.md#Limits, timeouts, retries and release per connection",
+      "tests/unit/connections.test.ts#every row has a pin, every pin a row, and each value matches its source",
+    ],
   },
   "13.1.3": {
     status: "gap",
     cause: "app",
     reason:
-      "Convex to n8n has a 60 s fetch timeout, five backoff steps with jitter and 120 s and 600 s leases (spec §6.6), and n8n's signed calls retry 3 or 5 times at most 5 s apart, but Clerk, Postgres and SMTP have no documented timeouts or release rules, and 60 s isn't short; Layer 4.",
-    evidence: ["convex/lib/outbox.ts#export const FETCH_TIMEOUT_MS = 60_000", `${SPEC}#Failures retry with exponential backoff and jitter`],
+      "connections.md defines each connection's timeout, retries, backoff and release, pinned by connections.test.ts, but synchronous calls lack short timeouts: Convex to n8n waits 60 s, n8n's HTTP nodes 300 s, and the Next.js server's Clerk and Convex calls have none; Layer 4.",
+    evidence: [
+      "docs/security/connections.md#Why the timeout isn't short.",
+      "convex/lib/outbox.ts#export const FETCH_TIMEOUT_MS = 60_000",
+      "docs/automation.md#with no timeout option, a request times out after",
+    ],
   },
   "13.1.4": {
     status: "owned",
@@ -1874,8 +1899,11 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "With no documented per-connection settings (13.1.2) there is nothing to follow; the code's own settings (60 s fetch timeout, outbox backoff, n8n retries) match spec §6.6 but are not a per-service configuration; tracked in Layer 4.",
-    evidence: ["convex/lib/outbox.ts#export const FETCH_TIMEOUT_MS = 60_000"],
+      "connections.test.ts holds every timeout, retry and limit connections.md documents to the code, compose and workflow values, so each connection follows it, but no maximum of parallel connections is set for n8n, Postgres, SMTP or Convex to follow (13.1.2); Layer 4.",
+    evidence: [
+      "tests/unit/connections.test.ts#every row has a pin, every pin a row, and each value matches its source",
+      "docs/security/connections.md#Numbers live in one table",
+    ],
   },
   "13.3.1": {
     status: "gap",
@@ -2113,8 +2141,12 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "README §8 and spec §6.6 document the per-run caps (outbox 25 a minute, overdue list 200, retention 500 a pass) and the 60 s delivery timeout, but no document lists every resource-heavy function with its defence, such as the unbounded overdue scan; Layer 4.",
-    evidence: ["README.md#Each table step deletes at most 500 rows per transaction.", `${SPEC}#Per-run caps: outbox sweep 25 rows a minute`, "convex/n8n.ts#shortcut: the scan is unbounded"],
+      "connections.md lists every resource-heavy function with its defence and why no Convex response outlasts its consumer's timeout, but two scans are unbounded: the overdue list's (carry 28) and the anonymous tools.listPublic's; both Layer 4.",
+    evidence: [
+      "docs/security/connections.md#Resource-heavy functionality",
+      "docs/automation.md#The overdue scan is unbounded (carry 28).",
+      "convex/tools.ts#shortcut: scans newest-first until 100 qualify",
+    ],
   },
   "15.1.4": {
     status: "owned",
@@ -2213,11 +2245,16 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["lib/publicLimit.ts#so this limit can be bypassed by spoofing the header", "README.md#Production needs an edge or WAF limit."],
   },
   "15.3.5": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "Every entry point checks runtime types (Convex validators, n8n field checks) under strict TypeScript, and a search finds no loose == or != in the code or the n8n Code nodes, but no lint rule enforces strict equality; Layer 4 (eqeqeq).",
-    evidence: ["tsconfig.json#\"strict\": true", "convex/lib/routeFields.ts#strict positive checks"],
+      "Every entry point checks runtime types (Convex validators, n8n field checks) under strict TypeScript, and ESLint's eqeqeq rule, run in CI, refuses == and != in all linted code and, through a processor, in every n8n Code node.",
+    evidence: [
+      "eslint.config.mjs#eqeqeq: [\"error\", \"always\"]",
+      "eslint.config.mjs#processor: n8nCodeNodes",
+      ".github/workflows/ci.yml#npm run lint",
+      "tsconfig.json#\"strict\": true",
+      "convex/lib/routeFields.ts#strict positive checks",
+    ],
   },
   "15.3.6": {
     status: "owned",

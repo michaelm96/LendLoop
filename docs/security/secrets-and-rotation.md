@@ -71,6 +71,30 @@ Recommended for production; the production note repeats it. Locally nothing expi
 | `POSTGRES_PASSWORD`, `N8N_RUNNERS_AUTH_TOKEN` | Every 12 months and on exposure. | Reachable only from the compose network. |
 | n8n owner account password | When someone with access leaves. | Admin of n8n and its credentials. |
 
+## Key management policy
+
+LendLoop runs its own keys through the key lifecycle of [NIST SP 800-57 Part 1 Rev. 5](https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final) (ASVS 11.1.1). "Its own keys" are the ones its scripts generate: `LENDLOOP_C2N_KEY`, `LENDLOOP_N2C_KEY`, `INSTANCE_SECRET`, `N8N_ENCRYPTION_KEY`, `N8N_RUNNERS_AUTH_TOKEN` and `POSTGRES_PASSWORD`. Clerk's keys, the Convex admin keys and n8n's internal keys follow their vendors' lifecycles (`docs/security/crypto-inventory.md`). Section numbers below are SP 800-57's.
+
+| Phase or state | What LendLoop does |
+|---|---|
+| Generation (pre-operational phase, 8.1.5.2.1) | The two scripts draw each value from OpenSSL's CSPRNG on the operator's machine, never print it, and write `.env` at mode 600 (`scripts/gen-secrets.sh#chmod 600 .env`). |
+| Distribution and installation (8.1.5.2.2, 8.1.4) | By hand, on the host: `scripts/setup-automation.sh` copies each HMAC key from `.env` into the Convex env and into n8n's credential store, and compose passes each other secret only to the containers that name it. No key crosses a network beyond the host. |
+| Pre-activation, then active (7.1, 7.2) | A key is active once every holder has it. Setup installs each HMAC key on both sides in one run. |
+| Use (5.2) | One key, one purpose. Each HMAC key signs one direction only and never encrypts (`docs/security/crypto-inventory.md#Neither is used for encryption or for the other direction.`). |
+| Storage and backup (8.2.1, 8.2.2.1) | The Convex env and n8n's credential store hold the working copies; n8n encrypts its copy under `N8N_ENCRYPTION_KEY`. `.env` is the operator's custody copy, which setup reads again whenever it re-provisions. |
+| Cryptoperiod (5.3) | Set per secret by its blast radius, in "Rotation schedule" below. |
+| Key change (8.2.3) | Re-keying by the cut-over in "Rotating the signing keys": a new key under the same key ID. A previous-key window is a Layer 4 item. |
+| Suspended (7.3) | Not used. A key in doubt is treated as compromised. |
+| Deactivated (7.4) | At once on rotation. With no previous-key window, the old key verifies nothing once both sides hold the new one, so it goes from active straight to destroyed. |
+| Compromised (7.5, 5.5) | Rotate at once and follow "Revocation" below. A compromised `N8N_ENCRYPTION_KEY` means the migration described there. |
+| Destroyed (7.6, 8.3.4) | For the HMAC keys, rotation overwrites the old value in every working place: step 1 deletes the `.env` lines, `npx convex env set` replaces the Convex value, and the credential re-import replaces n8n's. For the other secrets, the steps in the table above replace the value in `.env` and in the containers that read it; `INSTANCE_SECRET` has no tested rotation. Copies outside those places, such as backups of `.env`, `pg_dump` files and Convex snapshot exports, keep the old key until they are deleted, so delete them with the rotation. Whether Convex or n8n keeps a replaced value anywhere internally is not documented and was not checked. |
+
+**Who holds each key.** ASVS 11.1.1 allows at most two entities for a shared secret and one for a private key.
+- **Each HMAC key** is used by two entities, Convex and n8n, but has a third holder: the copy in the host's `.env`, which the operator generated and which setup reads again whenever it re-provisions. That copy goes past ASVS's limit. Removing it after setup, so that re-provisioning means new keys, is a Layer 4 item (matrix 11.1.1).
+- **The compose secrets.** `N8N_RUNNERS_AUTH_TOKEN` (n8n and its runner container) and `POSTGRES_PASSWORD` (Postgres and n8n) are shared by two services, and `N8N_ENCRYPTION_KEY` (n8n) and `INSTANCE_SECRET` (the Convex backend) belong to one. Compose reads every one of them from `.env` at each start, so `.env` is one more holder of each. In production they belong in the host's secret store (production note).
+- **`CLERK_SECRET_KEY`**: Clerk and the Next.js server. On the development instance the test setup on the operator's machine reads it too, from the same `.env.local`.
+- **Private keys.** LendLoop holds none. The private keys in its flows are Clerk's session-signing key, held by Clerk alone, and n8n's internal ones, held by n8n alone.
+
 ## Gaps
 
 - **No vault (13.3.1).** Secrets sit in `.env` (mode 600), `.env.local`, the Convex env and n8n's encrypted credentials. No secrets manager or hardware module creates, guards or destroys them (production note).
