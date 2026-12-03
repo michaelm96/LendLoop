@@ -10,7 +10,7 @@ import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
 import { convexImport } from "../integration/helpers";
-import { clerkApi, convexAs, deniedCode, openApp, readRun, runUser, signIn, statePath, tokenOf, totp, type Role } from "./harness";
+import { clerkApi, convexAs, cspViolations, deniedCode, openApp, readRun, runUser, signIn, statePath, tokenOf, totp, type Role } from "./harness";
 
 // `as(role, path)` opens the app in that user's saved session (`null`: signed out); every context closes after the test.
 const test = base.extend<{ as: (role: Role | null, path?: string) => Promise<Page> }>({
@@ -25,6 +25,7 @@ const test = base.extend<{ as: (role: Role | null, path?: string) => Promise<Pag
       return page;
     });
     for (const c of opened) await c.close();
+    expect(opened.flatMap(cspViolations)).toEqual([]); // the CSP guard in openApp
   },
 });
 
@@ -41,7 +42,6 @@ async function lenderTool(page: Page, label: string): Promise<{ id: Id<"tools">;
 }
 
 test("public page shows tool name and category but not the owner", async ({ as, request }) => {
-  test.setTimeout(240_000); // `/` is ISR with a 60 s window
   const lender = runUser("lender");
   const name = `Cordless Drill ${runId()}`;
   const page = await as(null);
@@ -59,11 +59,8 @@ test("public page shows tool name and category but not the owner", async ({ as, 
   await openApp(page); // sign-out may navigate; check on a settled page
   expect(await page.evaluate(() => window.Clerk.user)).toBeNull();
 
-  // The cached page is regenerated at most once a minute, in the background: the first request after the window
-  // serves the stale copy and triggers the rebuild, a later one gets the new page. So request until it shows.
-  await expect
-    .poll(async () => (await request.get("/")).text(), { timeout: 150_000, intervals: [5_000] })
-    .toContain(name);
+  // `/` renders per request (its CSP nonce is per response), so the new tool shows at once.
+  expect(await (await request.get("/")).text()).toContain(name);
   await page.goto("/");
   const item = page.getByRole("main").getByRole("listitem").filter({ hasText: name });
   await expect(item).toHaveText(`${name} (Power tools)`);

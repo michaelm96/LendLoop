@@ -1,5 +1,6 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
 import { NextResponse } from "next/server";
+import { cspDirectives } from "./lib/csp";
 import { allow, clientIp } from "./lib/publicLimit";
 
 const isProtected = createRouteMatcher([
@@ -26,6 +27,10 @@ export default clerkMiddleware(async (auth, req) => {
   const res = NextResponse.next();
   res.headers.set("Cache-Control", "no-store");
   return res;
+}, {
+  // A fresh nonce per response, with 'strict-dynamic' and no host or scheme allowlist for scripts (ASVS 3.4.3).
+  // Clerk passes it to Next on the request, so Next and <ClerkProvider dynamic> put it on every script tag.
+  contentSecurityPolicy: { strict: true, directives: cspDirectives(process.env.NEXT_PUBLIC_CONVEX_URL!) },
 });
 
 export const config = {

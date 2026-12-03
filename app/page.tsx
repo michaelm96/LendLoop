@@ -4,12 +4,7 @@ import { api } from "../convex/_generated/api";
 import { CATEGORY_LABEL } from "../lib/labels";
 import { btnPrimary } from "../lib/ui";
 
-// Public and identical for everyone, so it is regenerated at most once a minute rather than per request.
-export const revalidate = 60;
-// fetchQuery always fetches with cache "no-store", which makes Next render the route per request and ignore
-// revalidate (fetchCache can't override it). force-static keeps the 60 s regeneration; nothing here reads cookies.
-export const dynamic = "force-static";
-
+// Rendered per request, because the CSP nonce is per response (ASVS 3.4.3).
 export default async function Home() {
   // listPublic is a publicQuery returning { name, category } only: no owner details (spec §4).
   const tools = await fetchQuery(api.tools.listPublic);

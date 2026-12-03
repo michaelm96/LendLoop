@@ -6,7 +6,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createClerkClient } from "@clerk/nextjs/server";
 import { clerk, setupClerkTestingToken } from "@clerk/testing/playwright";
-import type { BrowserContext, Page } from "@playwright/test";
+import { test, type BrowserContext, type Page } from "@playwright/test";
 import { ConvexHttpClient } from "convex/browser";
 import { ConvexError } from "convex/values";
 
@@ -98,11 +98,36 @@ const clerkCodes = (e: unknown): string[] => {
   return Array.isArray(errors) ? errors.map((x) => String(x.code)) : [e instanceof Error ? e.name : typeof e];
 };
 
+// CSP guard: every page in a context reports its CSP violations to the console, and openApp collects them per context
+// (raw, with the page's URL). A plain Map, not a WeakMap: the fixtures read it after closing the context.
+const violations = new Map<BrowserContext, string[]>();
+
+// The context's violations on the app's own pages, as `csp-violation <directive> <blockedURI>`. Pages on other origins
+// (Clerk's hosted sign-in has its own CSP) aren't ours to test.
+export function cspViolations(context: BrowserContext): string[] {
+  const app = new URL(test.info().project.use.baseURL!).origin;
+  return (violations.get(context) ?? []).flatMap((line) => {
+    const at = line.lastIndexOf(" on ");
+    return new URL(line.slice(at + 4)).origin === app ? [line.slice(0, at)] : [];
+  });
+}
+
 const withTestingToken = new WeakSet<BrowserContext>();
 export async function openApp(page: Page, path = "/"): Promise<void> {
-  if (!withTestingToken.has(page.context())) {
+  const context = page.context();
+  if (!withTestingToken.has(context)) {
     await setupClerkTestingToken({ page }); // bot-protection bypass for this context's Clerk requests
-    withTestingToken.add(page.context());
+    withTestingToken.add(context);
+    const seen: string[] = [];
+    violations.set(context, seen);
+    await context.addInitScript(() => {
+      addEventListener("securitypolicyviolation", (e) =>
+        console.error("csp-violation " + e.violatedDirective + " " + e.blockedURI + " on " + location.href),
+      );
+    });
+    context.on("console", (msg) => {
+      if (msg.text().startsWith("csp-violation ")) seen.push(msg.text());
+    });
   }
   await page.goto(path);
   await clerk.loaded({ page });

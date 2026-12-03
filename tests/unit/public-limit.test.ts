@@ -19,6 +19,7 @@ let proxy: (req: NextRequest) => Promise<Response | undefined>;
 beforeEach(async () => {
   vi.resetModules();
   protect.mockReset();
+  vi.stubEnv("NEXT_PUBLIC_CONVEX_URL", "http://127.0.0.1:3210"); // proxy.ts builds its CSP from it on import
   ({ allow, clientIp } = await import("../../lib/publicLimit"));
   proxy = (await import("../../proxy")).default as unknown as typeof proxy;
 });

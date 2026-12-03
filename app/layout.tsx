@@ -9,6 +9,8 @@ export const metadata: Metadata = { title: "LendLoop", description: "Neighbourho
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <ClerkProvider
+      // Renders Clerk's script tags on the server with this response's CSP nonce (proxy.ts).
+      dynamic
       // Session tasks: send a pending `setup-mfa` session to the MFA setup UI. https://clerk.com/docs/guides/configure/session-tasks
       taskUrls={{ "setup-mfa": "/session-tasks/setup-mfa" }}
     >

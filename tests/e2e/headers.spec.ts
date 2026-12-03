@@ -1,5 +1,5 @@
-import { test, expect } from "@playwright/test";
-import { openApp, statePath } from "./harness";
+import { test, expect, type APIResponse } from "@playwright/test";
+import { cspViolations, openApp, statePath } from "./harness";
 
 type Headers = Record<string, string>;
 
@@ -11,16 +11,71 @@ function expectBaselineHeaders(h: Headers) {
   expect(h["x-frame-options"]).toBe("DENY");
   expect(h["content-security-policy"]).toContain("frame-ancestors 'none'");
   expect(h["permissions-policy"]).toContain("camera=()");
+  expect(h["strict-transport-security"]).toBe("max-age=31536000; includeSubDomains");
+  expect(h["cross-origin-resource-policy"]).toBe("same-origin");
+}
+
+const NONCE = /'nonce-([A-Za-z0-9+/]{22,}={0,2})'/;
+
+// The response's one nonce-based CSP (Clerk's strict policy, ASVS 3.4.3). Other CSP headers may sit beside it.
+function noncePolicy(res: APIResponse): string {
+  const all = res.headersArray().filter((h) => h.name.toLowerCase() === "content-security-policy").map((h) => h.value);
+  const withNonce = all.filter((v) => NONCE.test(v));
+  expect(withNonce, `CSP headers: ${JSON.stringify(all)}`).toHaveLength(1);
+  const policy = withNonce[0];
+  for (const part of ["'strict-dynamic'", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'"]) expect(policy).toContain(part);
+  expect(policy).not.toContain("'unsafe-eval'");
+  // By token: script-src keeps host sources such as https://js.stripe.com, which are fine.
+  const scriptSrc = policy.split(";").map((d) => d.trim().split(/\s+/)).find(([name]) => name === "script-src");
+  expect(scriptSrc).toBeDefined();
+  expect(scriptSrc).not.toContain("http:");
+  expect(scriptSrc).not.toContain("https:");
+  return policy;
+}
+const nonceOf = (res: APIResponse) => noncePolicy(res).match(NONCE)![1];
+
+// Every <script> opening tag in the HTML carries this response's nonce.
+async function expectScriptsNonced(res: APIResponse) {
+  const nonce = nonceOf(res);
+  const tags = (await res.text()).match(/<script\b[^>]*>/gi) ?? [];
+  expect(tags.length).toBeGreaterThan(0);
+  for (const tag of tags) expect(tag).toContain(`nonce="${nonce}"`);
 }
 
 test("baseline security headers on /", async ({ request }) => {
-  expectBaselineHeaders((await request.get("/")).headers());
+  const res = await request.get("/");
+  expectBaselineHeaders(res.headers());
+  noncePolicy(res);
 });
 
 test("baseline security headers on a 404 path", async ({ request }) => {
   const res = await request.get("/does-not-exist");
   expect(res.status()).toBe(404);
   expectBaselineHeaders(res.headers());
+  noncePolicy(res);
+});
+
+test("each response gets its own nonce", async ({ request }) => {
+  expect(nonceOf(await request.get("/"))).not.toBe(nonceOf(await request.get("/")));
+});
+
+test("every script tag carries the response's nonce", async ({ request }) => {
+  await expectScriptsNonced(await request.get("/"));
+});
+
+test("/ is not cacheable", async ({ request }) => {
+  expect((await request.get("/")).headers()["cache-control"]).toContain("no-store");
+});
+
+// proxy.ts never sees static files, so next.config.ts's CSP is their only one.
+test("static files carry frame-ancestors 'none' and nosniff", async ({ request }) => {
+  const chunk = (await (await request.get("/")).text()).match(/<script[^>]*src="(\/_next\/static\/[^"]+)"/)![1];
+  for (const path of [chunk, "/favicon.ico"]) {
+    const res = await request.get(path);
+    expect(res.status()).toBe(200);
+    expect(res.headers()["content-security-policy"]).toContain("frame-ancestors 'none'");
+    expect(res.headers()["x-content-type-options"]).toBe("nosniff");
+  }
 });
 
 for (const prefix of ["/tools", "/listings", "/requests", "/incoming", "/admin"]) {
@@ -31,6 +86,7 @@ for (const prefix of ["/tools", "/listings", "/requests", "/incoming", "/admin"]
     // Holds because of the next.config.ts headers() rule; Clerk's own redirect adds no cache-control.
     expect(res.headers()["cache-control"]).toContain("no-store");
     expectBaselineHeaders(res.headers());
+    noncePolicy(res);
   });
 }
 
@@ -51,5 +107,7 @@ test("signed-in /tools response is no-store", async ({ browser }) => {
   expect(res.status()).toBe(200);
   expect(res.headers()["cache-control"]).toContain("no-store");
   expectBaselineHeaders(res.headers());
+  await expectScriptsNonced(res);
+  expect(cspViolations(context)).toEqual([]);
   await context.close();
 });
