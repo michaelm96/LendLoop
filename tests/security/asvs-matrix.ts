@@ -50,6 +50,23 @@ const AUD_CONVEX = "convex/auth.config.ts#applicationID: \"convex\"";
 const NOT_AS = "docs/superpowers/specs/2026-12-01-lendloop-design.md#V10.4 and 10.6 (we're not an authorization server or OpenID provider)";
 const ADAPTIVE_GAP = "docs/superpowers/specs/2026-12-01-lendloop-design.md#Adaptive or contextual controls (8.1.3, 8.1.4, 8.2.4)";
 
+// Sources and needles used by several V11–V13 rows. Algorithm ratings come from ASVS 5.0 Appendix C, pinned to a commit.
+const APPENDIX_C = "https://github.com/OWASP/ASVS/blob/6e40a85b553d2da9dba533c614de14f5ed79c20f/5.0/en/0x92-Appendix-C_Cryptography.md";
+const N8N_KEY_DOC = "https://docs.n8n.io/hosting/configuration/configuration-examples/encryption-key/";
+const N8N_ROTATE_DOC = "https://docs.n8n.io/deploy/host-n8n/configure-n8n/security/rotate-encryption-keys";
+const PG_IMAGE_DOC = "https://github.com/docker-library/docs/blob/master/postgres/content.md";
+const SPEC = "docs/superpowers/specs/2026-12-01-lendloop-design.md";
+const INV = "docs/security/crypto-inventory.md";
+const SECRETS = "docs/security/secrets-and-rotation.md";
+const INV_RS256 = `${INV}#RS256, that is RSASSA-PKCS1-v1_5 with SHA-256, with one 2048-bit RSA key`;
+const INV_GCM = `${INV}#HKDF-SHA256 derives that record's key and IV from a data encryption key (DEK)`;
+const INV_CBC = `${INV}#whose key and IV come from MD5 over the key and a salt and which has no MAC`;
+const INV_CONVEX = `${INV}#Whatever else Convex derives from the secret, and with which cipher or MAC, is undocumented`;
+const INV_CARRY19 = `${INV}#crosses compose as plain, unsigned HTTP (carry 19)`;
+const KEY_ROTATION = "tasks/todo.md#- [ ] Key rotation";
+const CADDY = "tasks/todo.md#Optional: TLS between services inside compose (Caddy internal CA)";
+const TLS_INSIDE = `${SPEC}#12.3.x (TLS between services inside compose)`;
+
 export const MATRIX: Record<string, Row> = {
   // V1 Encoding and Sanitization
   "1.1.1": {
@@ -1347,4 +1364,407 @@ export const MATRIX: Record<string, Row> = {
   },
   "10.7.2": { status: "N/A", reason: "LendLoop shows no OAuth consent prompt; it is not an authorization server.", evidence: [] },
   "10.7.3": { status: "N/A", reason: "LendLoop grants no OAuth consents for users to review or revoke; it is not an authorization server.", evidence: [] },
+
+  // V11 Cryptography. Judged across the cryptography the deployment uses: LendLoop's own request signing
+  // (convex/lib/signing.ts and the n8n workflows) and the platform cryptography it relies on (Clerk's session JWT and
+  // TOTP, n8n's credential store, Convex's INSTANCE_SECRET, Postgres). Algorithm status follows ASVS 5.0 Appendix C.
+  // Facts read from the running images on 2026-12-03 are recorded in docs/security/crypto-inventory.md; no vendor
+  // document backs them, so no inherited row rests on them, and an undocumented platform internal is "inherited, unverified".
+  "11.1.1": {
+    status: "gap",
+    reason:
+      "secrets-and-rotation.md gives each key's generation, storage, holders (each HMAC key only in the two services using it and the host's .env), rotation and revocation, but maps to no standard such as NIST SP 800-57 and rotation is a manual cut-over; both tracked in Layer 4.",
+    evidence: [`${SECRETS}#This is the cut-over the scripts allow today`, `${SECRETS}#Each is held in three places`, KEY_ROTATION],
+  },
+  "11.1.2": {
+    status: "gap",
+    reason:
+      "crypto-inventory.md lists every key, algorithm and certificate seen, each LendLoop key's allowed use and protected data, and an update rule, but what Convex does with INSTANCE_SECRET and what n8n's internal keys protect are undocumented (inherited, unverified); production note.",
+    evidence: [
+      `${INV}#For LendLoop's own keys it also gives what each key may and may not be used for and what it protects`,
+      INV_CONVEX,
+      `${INV}#Update this table in the same change that adds, removes or alters any cryptographic use or key.`,
+      "tests/unit/docs.test.ts#(a) every backticked path exists, and its #needle occurs in it",
+    ],
+  },
+  "11.1.3": {
+    status: "gap",
+    reason:
+      "The inventory comes from a manual search of the code, workflows and running images; no automated discovery finds a cryptographic call it does not list (the docs checker catches only removed ones), tracked in Layer 4 as a CI check of crypto APIs against the inventory.",
+    evidence: [`${INV}#nothing yet detects a new cryptographic call that the table does not list`],
+  },
+  "11.1.4": {
+    status: "gap",
+    reason:
+      "The inventory is kept, and the signed body's v and keyId fields leave room to change the HMAC, but no documented plan covers a move to new or post-quantum standards, including the RS256 and TLS that Clerk and the hosts control; tracked in Layer 4.",
+    evidence: [`${INV}#Update this table in the same change`, "convex/lib/signing.ts#export type Envelope = { v: 1; keyId: string"],
+  },
+  "11.2.1": {
+    status: "gap",
+    reason:
+      "LendLoop implements no primitive: it calls Web Crypto in Convex, Node's crypto in n8n and the openssl CLI, but which library backs Convex's Web Crypto is undocumented (inherited, unverified; P3 shows only correct HMAC results); tracked in the production note.",
+    evidence: ["convex/lib/signing.ts#crypto.subtle.importKey", "docs/spike/layer0-results.md#P3", "scripts/gen-secrets.sh#openssl rand -hex 32"],
+  },
+  "11.2.2": {
+    status: "gap",
+    reason:
+      "Signed bodies carry a version and key ID, and n8n can rotate its data keys, but the key IDs are fixed (c2n-1, n2c-1) with one key accepted, and changing the algorithm means changing Convex and every workflow at once; key rotation and signing v2 are tracked in Layer 4.",
+    evidence: ["scripts/setup-automation.sh#The workflows pin these IDs", "tasks/todo.md#signing v2 with key rotation", N8N_ROTATE_DOC],
+  },
+  "11.2.3": {
+    status: "gap",
+    reason:
+      "LendLoop's HMAC keys carry 256 bits and its nonces 128, and n8n uses AES-256, but Clerk signs the session JWTs Convex accepts with a 2048-bit RSA key (its JWKS, 2026-12-03), about 112 bits where 11.2.3 asks RSA 3072 for 128; tracked in the production note.",
+    evidence: [INV_RS256, APPENDIX_C],
+  },
+  "11.2.4": {
+    status: "owned",
+    reason:
+      "Both signature checks compare in constant time, Convex with crypto.subtle.verify and n8n with crypto.timingSafeEqual on two 32-byte buffers after a fixed-format check, each pinned by a test; no other secret comparison is reachable by a caller. The primitives' own timing is 11.2.1's.",
+    evidence: [
+      "convex/lib/signing.ts#crypto.subtle.verify is the constant-time comparison",
+      "tests/unit/signing.test.ts#compares in constant time: crypto.subtle.verify, never a hex string compare",
+      "n8n/workflows/lendloop-notify.json#crypto.timingSafeEqual(",
+      "tests/unit/workflow-exports.test.ts#the comparison is timingSafeEqual on equal-length buffers",
+    ],
+  },
+  "11.2.5": {
+    status: "owned",
+    reason:
+      "Signing fails closed: an empty key or malformed header makes verifySignature return false, delivery with no key fails as config before signing, callers get only generic replies with the reason in logs, and LendLoop's code decrypts nothing, so there is no padding oracle.",
+    evidence: [
+      "convex/lib/signing.ts#empty key = unconfigured secret: fail closed instead of throwing",
+      "tests/unit/signing.test.ts#rejects the wrong key and an empty key",
+      "convex/outbox.ts#Validated on every delivery, before signing",
+      "convex/lib/functions.ts#Callers only ever get a generic body (ASVS 16.5.1)",
+      "n8n/workflows/lendloop-notify.json#return fail('error');",
+    ],
+  },
+  "11.3.1": {
+    status: "gap",
+    reason:
+      "LendLoop encrypts nothing and uses no ECB, but the session JWTs Convex accepts are RS256, whose RSASSA-PKCS1-v1_5 padding Appendix C rates disallowed; Clerk signs them and offers only RS256 for this instance (2026-12-03), tracked in the production note.",
+    evidence: [INV_RS256, APPENDIX_C, AUD_CONVEX],
+  },
+  "11.3.2": {
+    status: "gap",
+    reason:
+      "n8n stores LendLoop's credentials with AES-256-GCM (running image, 2026-12-03), but keeps a callable AES-CBC path, legacy in Appendix C, for older records, and the cipher behind Convex's INSTANCE_SECRET is undocumented (inherited, unverified); tracked in the production note.",
+    evidence: [INV_GCM, INV_CBC, INV_CONVEX, "convex/retention.ts#the instance key that encrypts", N8N_KEY_DOC, APPENDIX_C],
+  },
+  "11.3.3": {
+    status: "gap",
+    reason:
+      "n8n's credential records use AES-256-GCM, which is authenticated (running image, 2026-12-03), but its legacy CBC path has no MAC, and how Convex protects what it derives from INSTANCE_SECRET is undocumented (inherited, unverified); tracked in the production note.",
+    evidence: [INV_GCM, INV_CBC, INV_CONVEX],
+  },
+  "11.3.4": {
+    status: "gap",
+    reason:
+      "n8n derives each credential record's GCM key and IV with HKDF from a fresh random salt (running image, 2026-12-03), but Convex's use of INSTANCE_SECRET is undocumented (inherited, unverified); production note. LendLoop's own nonces are replay tokens, not IVs.",
+    evidence: [INV_GCM, INV_CONVEX],
+  },
+  "11.3.5": {
+    status: "gap",
+    reason:
+      "No encryption-plus-MAC pair protects LendLoop's data: n8n's credentials use GCM, an AEAD mode, but n8n's legacy CBC path has no MAC at all, and Convex's use of INSTANCE_SECRET is undocumented (inherited, unverified); tracked in the production note.",
+    evidence: [INV_GCM, INV_CBC, INV_CONVEX],
+  },
+  "11.4.1": {
+    status: "gap",
+    reason:
+      "LendLoop's HMAC and n8n's key derivation use SHA-256, but Clerk's TOTP is HMAC-SHA1 (Appendix C: legacy, not for HMAC) and n8n's legacy CBC path still derives keys with MD5, which no cryptographic use may; both vendor code, tracked in the production note.",
+    evidence: [
+      "convex/lib/signing.ts#{ name: \"HMAC\", hash: \"SHA-256\" }",
+      "tests/e2e/harness.ts#RFC 6238 TOTP (SHA1, 30 s, 6 digits",
+      INV_CBC,
+      APPENDIX_C,
+    ],
+  },
+  "11.4.2": {
+    status: "gap",
+    reason:
+      "LendLoop stores no password; Clerk holds users' passwords but documents no hashing on the pages checked (inherited, unverified), and n8n's Postgres role uses SCRAM-SHA-256 at 4,096 iterations, below Appendix C's 600,000 (its password is 192 random bits); production note.",
+    evidence: [CLERK_PASSWORDS, `${INV}#SCRAM-SHA-256 with 4,096 iterations`, APPENDIX_C],
+  },
+  "11.4.3": {
+    status: "gap",
+    reason:
+      "Every hash seen in signatures and integrity checks is SHA-256 (LendLoop's HMAC, Clerk's RS256, n8n's HKDF and key wrap, image digests), but how Convex authenticates what it derives from INSTANCE_SECRET is undocumented (inherited, unverified); production note.",
+    evidence: ["convex/lib/signing.ts#{ name: \"HMAC\", hash: \"SHA-256\" }", INV_RS256, INV_CONVEX],
+  },
+  "11.4.4": {
+    status: "N/A",
+    reason:
+      "No key is derived from a password: every key is 256 random bits from openssl rand, used as is (the HMAC keys) or through SHA-256 and HKDF inside n8n, and users' passwords, held by Clerk, derive no key LendLoop uses.",
+    evidence: ["scripts/gen-secrets.sh#n8n_encryption_key=$(openssl rand -hex 32)", "scripts/gen-automation-keys.sh#c2n_key=$(openssl rand -hex 32)"],
+  },
+  "11.5.1": {
+    status: "owned",
+    reason:
+      "Every unguessable value LendLoop's servers make comes from a CSPRNG with at least 128 bits: nonces (16 bytes from getRandomValues or randomBytes), keys and tokens (openssl rand, 192 to 256 bits) and Clerk's CSP nonce (16 bytes); UUIDs serve only as request IDs.",
+    evidence: [
+      "convex/lib/signing.ts#crypto.getRandomValues(new Uint8Array(16))",
+      "tests/unit/signing.test.ts#newNonce is 32 lowercase hex and unique over 1000 calls",
+      "n8n/workflows/lendloop-overdue.json#crypto.randomBytes(16)",
+      "scripts/gen-secrets.sh#postgres_password=$(openssl rand -hex 24)",
+      `${INV}#Request IDs correlate log lines and audit rows; they are not secrets.`,
+    ],
+  },
+  "11.5.2": {
+    status: "gap",
+    reason:
+      "Nonces and keys come from OpenSSL's generator (n8n's randomBytes, the openssl CLI) and the Convex runtime's getRandomValues, but which generator backs Convex's is undocumented and none was checked under heavy demand (inherited, unverified); production note.",
+    evidence: ["convex/lib/signing.ts#crypto.getRandomValues(new Uint8Array(16))"],
+  },
+  "11.6.1": {
+    status: "gap",
+    reason:
+      "Keys come from openssl rand, an approved generator, but the only signatures LendLoop relies on, the session JWTs Convex accepts, are RS256 (RSASSA-PKCS1-v1_5, 2048-bit key), which Appendix C disallows; Clerk offers only RS256 here, tracked in the production note.",
+    evidence: [INV_RS256, APPENDIX_C, "scripts/gen-automation-keys.sh#c2n_key=$(openssl rand -hex 32)"],
+  },
+  "11.6.2": {
+    status: "gap",
+    reason:
+      "LendLoop runs no key exchange of its own and nothing local uses TLS; the only TLS, to Clerk, negotiated X25519 with ECDSA certificates (openssl s_client, 2026-12-03), and production TLS parameters are a hosting setting, tracked in the production note.",
+    evidence: [`${INV}#negotiated X25519`],
+  },
+  "11.7.1": {
+    status: "gap",
+    reason:
+      "No memory encryption: keys and personal data sit in plain process memory in Convex, n8n and Node.js on an ordinary Docker host; confidential computing is a hosting choice, on spec §7's known-gaps list for the production note.",
+    evidence: [`${SPEC}#11.7.1 (memory encryption)`],
+  },
+  "11.7.2": {
+    status: "gap",
+    reason:
+      "Processing is minimized (n8n gets only the fields each email needs, the overdue reply five fields, and successful n8n runs are not kept), but nothing is encrypted after use: Convex, Postgres and Mailpit store plain data; tracked in the production note.",
+    evidence: [
+      `${SPEC}#**Notification payload to n8n** carries only what's needed`,
+      "docker-compose.yml#EXECUTIONS_DATA_SAVE_ON_SUCCESS: none",
+      `${INV}#No encryption at rest of LendLoop's own.`,
+    ],
+  },
+
+  // V12 Secure Communication. Locally every hop is plain HTTP, WebSocket or SMTP and every published port binds to
+  // 127.0.0.1; the only TLS is to Clerk. Production TLS is a hosting setting (production note). TLS inside compose is
+  // spec §7's 12.3.x gap, with an optional Caddy internal CA in Layer 4.
+  "12.1.1": {
+    status: "gap",
+    reason:
+      "LendLoop serves no TLS: the app, Convex and n8n answer plain HTTP on 127.0.0.1, so TLS versions are the production hosts' setting (the Next.js host and Convex), unverified and tracked in the production note.",
+    evidence: ["README.md#All ports bind to 127.0.0.1 only.", "docker-compose.yml#CONVEX_CLOUD_ORIGIN: http://127.0.0.1"],
+  },
+  "12.1.2": {
+    status: "gap",
+    reason:
+      "No TLS is served locally, so no cipher suites are configured; suite choice, order and forward secrecy at L3 depend on the production hosts (the Next.js host and Convex), unverified and tracked in the production note.",
+    evidence: ["README.md#All ports bind to 127.0.0.1 only."],
+  },
+  "12.1.3": {
+    status: "N/A",
+    reason: "No mTLS anywhere: no service accepts a client certificate, and services authenticate to each other with HMAC signatures, a password or a shared token.",
+    evidence: [`${INV}#No certificate or TLS key of LendLoop's own.`],
+  },
+  "12.1.4": {
+    status: "gap",
+    reason: "No TLS is served locally, so there is nothing to staple; OCSP stapling is a hosting setting, on spec §7's known-gaps list for the production note.",
+    evidence: [`${SPEC}#12.1.4 and 12.1.5 (OCSP stapling and ECH; hosting-level)`],
+  },
+  "12.1.5": {
+    status: "gap",
+    reason: "No TLS is served locally; Encrypted Client Hello is a hosting and DNS setting, on spec §7's known-gaps list for the production note.",
+    evidence: [`${SPEC}#12.1.4 and 12.1.5 (OCSP stapling and ECH; hosting-level)`],
+  },
+  "12.2.1": {
+    status: "gap",
+    reason:
+      "Locally the browser reaches the app and Convex over plain http and ws on 127.0.0.1, with HTTPS only to Clerk; HTTPS with no fallback (and HSTS, 3.4.1) is the production hosts' job, tracked in the production note.",
+    evidence: ["lib/csp.ts#origin.replace(/^http/, \"ws\")", "README.md#All ports bind to 127.0.0.1 only."],
+  },
+  "12.2.2": {
+    status: "gap",
+    reason:
+      "LendLoop has no certificate locally; Clerk's hosts present publicly trusted ECDSA certificates (Google Trust Services, openssl s_client 2026-12-03), and the app's and Convex's production certificates are hosting settings, tracked in the production note.",
+    evidence: [`${INV}#presented ECDSA certificates from Google Trust Services`],
+  },
+  "12.3.1": {
+    status: "gap",
+    reason:
+      "Calls to Clerk use HTTPS, but inside compose Convex and n8n, n8n and Postgres (ssl off), n8n and Mailpit (SMTP) and the task runners talk in plaintext, and the /n8n/overdue reply of borrower emails is unsigned too (carry 19); Layer 4 (optional Caddy CA), production note.",
+    evidence: [INV_CARRY19, "n8n/workflows/lendloop-overdue.json#http://convex-backend:3211/n8n/overdue", "scripts/setup-automation.sh#\"secure\": false", CADDY, TLS_INSIDE],
+  },
+  "12.3.2": {
+    status: "gap",
+    reason:
+      "The Next.js server reaches Clerk with Node's fetch and nothing in the repo turns off certificate checks, but whether the Convex backend validates Clerk's certificate when it loads the JWKS is unverified (inherited, unverified); a probe is tracked in Layer 4.",
+    evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN"],
+  },
+  "12.3.3": {
+    status: "gap",
+    reason:
+      "Every internal HTTP hop is plain: Convex to the n8n webhook, n8n to Convex's /n8n/* routes (signed requests, unsigned replies such as /n8n/overdue's borrower list, carry 19); spec §7's 12.3.x gap, tracked in Layer 4 (optional Caddy CA) and the production note.",
+    evidence: ["convex/lib/outbox.ts#plain http to the host", INV_CARRY19, CADDY, TLS_INSIDE],
+  },
+  "12.3.4": {
+    status: "gap",
+    reason:
+      "No internal TLS exists, so no internal certificate is trusted or pinned; an internal CA trusted only by the services is the optional Caddy item in Layer 4, and the production setup goes in the production note (spec §7, 12.3.x).",
+    evidence: [CADDY, TLS_INSIDE],
+  },
+  "12.3.5": {
+    status: "gap",
+    reason:
+      "Convex and n8n authenticate each request with HMAC per direction plus a nonce and ±300 s window (Convex stores nonces), but with shared keys, not PKI or TLS client auth; Postgres uses a password, the runners a shared token, Mailpit nothing; Layer 4, production note.",
+    evidence: ["convex/lib/signing.ts#export async function verifySignature", "convex/lib/functions.ts#const NONCE_TTL_MS = 2 * WINDOW_MS", CADDY, TLS_INSIDE],
+  },
+
+  // V13 Configuration. The secrets are listed in docs/security/secrets-and-rotation.md (13.1.4). The 13.4 probes ran on
+  // 2026-12-03 against the local stack and `next dev`, not `next start`.
+  "13.1.1": {
+    status: "gap",
+    reason:
+      "Spec §6.1 and the crypto inventory's transport row name the hops between LendLoop's services, but no one document lists every communication need, including Clerk's third parties (Google, Cloudflare), and states that users supply no destination; tracked in Layer 4.",
+    evidence: [`${SPEC}#6.1 Components and trust boundaries`, `${INV}#Every published port binds to 127.0.0.1.`],
+  },
+  "13.1.2": {
+    status: "gap",
+    reason:
+      "No document gives a connection limit for any service (Convex, n8n, Postgres, SMTP, Clerk) or what happens when it is reached; only per-run caps exist (outbox sweep 25 rows a minute, overdue list 200 loans); tracked in Layer 4.",
+    evidence: ["convex/lib/outbox.ts#export const SWEEP_BATCH = 25"],
+  },
+  "13.1.3": {
+    status: "gap",
+    reason:
+      "Convex to n8n has a 60 s fetch timeout, five backoff steps with jitter and 120 s and 600 s leases (spec §6.6), and n8n's signed calls retry 3 or 5 times at most 5 s apart, but Clerk, Postgres and SMTP have no documented timeouts or release rules, and 60 s isn't short; Layer 4.",
+    evidence: ["convex/lib/outbox.ts#export const FETCH_TIMEOUT_MS = 60_000", `${SPEC}#Failures retry with exponential backoff and jitter`],
+  },
+  "13.1.4": {
+    status: "owned",
+    reason:
+      "secrets-and-rotation.md names each secret LendLoop's security depends on, with its purpose, store, readers and leak impact, and sets a rotation schedule weighted by that impact (shortest for the HMAC keys, held in three places).",
+    evidence: [`${SECRETS}#Recommended for production; the production note repeats it.`, `${SECRETS}#Each is held in three places`],
+  },
+  "13.2.1": {
+    status: "gap",
+    reason:
+      "Next.js calls Convex with the user's own short-lived JWT and Convex and n8n sign each request with a fresh nonce, but on unchanging keys, and the Postgres password, runner token, Clerk secret key and admin key are static (Mailpit takes none); Layer 4 (key rotation), production note.",
+    evidence: ["app/(signed-in)/admin/actions.ts#{ token }", "convex/lib/signing.ts#export async function verifySignature", KEY_ROTATION],
+  },
+  "13.2.2": {
+    status: "gap",
+    reason:
+      "n8n reaches Convex only through narrow service routes (8.3.3), but n8n's Postgres role is a superuser (the image makes POSTGRES_USER one), and the Clerk secret key and Convex admin key carry full rights; Layer 4 (a non-superuser n8n role), production note.",
+    evidence: ["docker-compose.yml#POSTGRES_USER: n8n", PG_IMAGE_DOC, `${SPEC}#**Service subject (8.3.3).**`, `${SECRETS}#Superuser access to n8n's database`],
+  },
+  "13.2.3": {
+    status: "owned",
+    reason:
+      "No service uses a default credential: the Postgres, runner and Convex secrets are generated per install by gen-secrets.sh, the HMAC keys by gen-automation-keys.sh, and the operator creates the n8n owner, which setup-automation.sh requires first.",
+    evidence: [
+      "scripts/gen-secrets.sh#postgres_password=$(openssl rand -hex 24)",
+      "docker-compose.yml#POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/gen-secrets.sh}",
+      "scripts/setup-automation.sh#an n8n with no owner account makes its first visitor the instance admin",
+      "tests/unit/setup-automation.test.ts#an explicit showSetupOnFirstLoad false passes the gate",
+    ],
+  },
+  "13.2.4": {
+    status: "gap",
+    reason:
+      "Convex fetches only the n8n webhook (webhookUrl checks every delivery) and the workflows call only Convex's /n8n/ routes and Mailpit (tested), but the Next.js server's calls and container egress follow no allowlist; an egress allowlist is tracked in the production note.",
+    evidence: [
+      "convex/lib/outbox.ts#export function webhookUrl",
+      "tests/unit/outbox-backoff.test.ts#accepts the compose base URL and appends the webhook path",
+      "tests/unit/workflow-exports.test.ts#every HTTP Request is a signed raw POST to a Convex /n8n/ route that never follows redirects",
+      `${SPEC}#**Outbound allow-list (13.2.4, 13.2.5).**`,
+    ],
+  },
+  "13.2.5": {
+    status: "gap",
+    reason:
+      "Convex's delivery fetch is held to plain http to host n8n with no credentials, query or fragment and refuses redirects, and n8n's HTTP nodes never follow redirects, but the Next.js server has no such list; tracked in the production note (egress allowlist).",
+    evidence: ["convex/lib/outbox.ts#u.hostname === \"n8n\"", "convex/outbox.ts#redirect: \"manual\""],
+  },
+  "13.2.6": {
+    status: "gap",
+    reason:
+      "With no documented per-connection settings (13.1.2) there is nothing to follow; the code's own settings (60 s fetch timeout, outbox backoff, n8n retries) match spec §6.6 but are not a per-service configuration; tracked in Layer 4.",
+    evidence: ["convex/lib/outbox.ts#export const FETCH_TIMEOUT_MS = 60_000"],
+  },
+  "13.3.1": {
+    status: "gap",
+    reason:
+      "Secrets sit in .env (mode 600), .env.local, the Convex env and n8n's encrypted credentials, never in source (tests and gitleaks check), but no vault or HSM creates, guards or destroys them, on spec §7's known-gaps list for the production note.",
+    evidence: [
+      "scripts/gen-secrets.sh#chmod 600 .env",
+      "tests/unit/workflow-exports.test.ts#no hmacSecret or password key holds a value",
+      `${SECRETS}#No secrets manager or hardware module creates, guards or destroys them`,
+      `${SPEC}#13.3.1 (vault)`,
+    ],
+  },
+  "13.3.2": {
+    status: "gap",
+    reason:
+      "Compose passes each container only the secrets it names and n8n's Code nodes can't read env, but one .env on the host holds every compose secret and any Convex function can read every Convex env var; spec §7 lists 13.3.2 with the vault gap, for the production note.",
+    evidence: [
+      "docker-compose.yml#N8N_BLOCK_ENV_ACCESS_IN_NODE: \"true\"",
+      "tests/unit/compose-retention.test.ts#Code nodes cannot read the container's environment",
+      `${SECRETS}#on the host holds every compose secret`,
+      `${SPEC}#13.3.1/13.3.2 (gap: no vault locally)`,
+    ],
+  },
+  "13.3.3": {
+    status: "gap",
+    reason:
+      "Every cryptographic operation runs in ordinary processes with the key in memory (the Convex runtime, n8n's Node.js, the openssl CLI), not in a vault or HSM, on spec §7's known-gaps list for the production note.",
+    evidence: [`${INV}#every cryptographic operation runs inside the Convex, n8n, Node.js or openssl process`, `${SPEC}#13.3.3 (crypto in an isolated security module)`],
+  },
+  "13.3.4": {
+    status: "gap",
+    reason:
+      "No secret expires: rotation is manual, by the steps in secrets-and-rotation.md, and the HMAC keys can't overlap (fixed key IDs, current key only); scheduled rotation with a previous-key window is tracked in Layer 4.",
+    evidence: [`${SECRETS}#So a new key reuses the old key ID, and the two can never be valid at once.`, KEY_ROTATION],
+  },
+  "13.4.1": {
+    status: "gap",
+    reason:
+      ".git is never served (on next dev /.git/HEAD and /.git/config gave 404; Convex gets bundled functions only), but locally Next.js runs from the git checkout, so the folder is readable by the app; shipping build output only is tracked in the production note.",
+    evidence: ["README.md#npm run build && npm run start"],
+  },
+  "13.4.2": {
+    status: "gap",
+    reason:
+      "Convex redacts errors to clients (REDACT_LOGS_TO_CLIENT) and n8n's diagnostics are off, but the README's local run is next dev, and production modes (next start on a host, Convex's hosted service) are hosting settings, unverified; tracked in the production note.",
+    evidence: ["docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"", "docker-compose.yml#N8N_DIAGNOSTICS_ENABLED: \"false\"", "README.md#npm run dev"],
+  },
+  "13.4.3": {
+    status: "gap",
+    reason:
+      "No directory is listed: on next dev /public/, /_next/ and /_next/static/ answer 404, and Convex and n8n serve no file tree, but next start and the production host were not checked and Next.js documents no such guarantee; an E2E check is tracked in Layer 4.",
+    evidence: [],
+  },
+  "13.4.4": {
+    status: "gap",
+    reason:
+      "Nothing echoes TRACE locally (Convex and Mailpit 405, n8n 404, next dev 500, the Convex dashboard renders its page), but Next.js and the dashboard don't refuse it and production fronts are unverified; tracked in Layer 4 with 4.1.4's method handling.",
+    evidence: [],
+  },
+  "13.4.5": {
+    status: "gap",
+    reason:
+      "Convex's metrics endpoint is off and n8n's /metrics answers 404, but n8n serves its public API's Swagger UI and OpenAPI file without sign-in (/api/v1/docs/ answered 200, localhost only); turning both off in compose is tracked in Layer 4.",
+    evidence: ["docker-compose.yml#DISABLE_METRICS_ENDPOINT: \"true\""],
+  },
+  "13.4.6": {
+    status: "gap",
+    reason:
+      "Next.js sends no X-Powered-By and Convex's /version answers unknown, but n8n's editor page names release n8n@3.4.1 to anyone and Mailpit's API reports v1.34.1 (both localhost only); production note: keep n8n's editor and Mailpit off public networks.",
+    evidence: ["next.config.ts#poweredByHeader: false"],
+  },
+  "13.4.7": {
+    status: "gap",
+    reason:
+      "Next.js serves any file placed in public/ (only SVGs today) and its build output under /_next/static, with no configured extension allowlist; an allowlist is tracked in Layer 4.",
+    evidence: ["public/next.svg"],
+  },
 };
