@@ -113,7 +113,7 @@ describe("ASVS matrix rows", () => {
 
   it.each(ROWS)("%s: reason is one non-empty line of at most 300 characters, free of conformance words", (_id, row) => {
     expect(row.reason.trim()).not.toBe("");
-    expect(row.reason).not.toMatch(/\n/);
+    expect(row.reason).not.toMatch(/[\n\r\u2028\u2029]/);
     expect(row.reason.length).toBeLessThanOrEqual(300);
     expect(row.reason).not.toMatch(BANNED);
   });

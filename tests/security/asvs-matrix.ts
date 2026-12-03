@@ -70,10 +70,11 @@ export const MATRIX: Record<string, Row> = {
   "1.2.5": {
     status: "owned",
     reason:
-      "No LendLoop code runs an OS command (Convex functions run in isolates; the Next server spawns nothing), and n8n's Code nodes may require only crypto, so a workflow can't reach child_process.",
+      "No LendLoop runtime code runs an OS command (Convex runs in isolates, the Next server spawns nothing), n8n's Code nodes may require only crypto, and the operator scripts take no arguments, read only the operator's .env, pattern-check the keys and pipe Convex env values on stdin.",
     evidence: [
       "infra/n8n/n8n-task-runners.json#\"NODE_FUNCTION_ALLOW_BUILTIN\": \"crypto\"",
       "tests/unit/workflow-exports.test.ts#every Code node is JavaScript and requires nothing but crypto",
+      "scripts/setup-automation.sh#each piped on stdin (never in argv)",
     ],
   },
   "1.2.6": { status: "N/A", reason: "No LDAP anywhere: users authenticate through Clerk and data lives in Convex.", evidence: [] },
@@ -95,8 +96,12 @@ export const MATRIX: Record<string, Row> = {
   "1.3.2": {
     status: "owned",
     reason:
-      "Lint bans eval and new Function, the production CSP has no 'unsafe-eval' (asserted; only next dev adds it), and n8n's Code nodes are operator-written workflow code that treats payload values as data.",
-    evidence: ["eslint.config.mjs#\"no-eval\": \"error\"", "tests/e2e/headers.spec.ts#not.toContain(\"'unsafe-eval'\")"],
+      "Lint bans eval and new Function, the production CSP has no 'unsafe-eval' (asserted; only next dev adds it), and n8n's operator-written Code nodes run in a runner started with --disallow-code-generation-from-strings and treat payload values as data.",
+    evidence: [
+      "eslint.config.mjs#\"no-eval\": \"error\"",
+      "tests/e2e/headers.spec.ts#not.toContain(\"'unsafe-eval'\")",
+      "infra/n8n/n8n-task-runners.json#--disallow-code-generation-from-strings",
+    ],
   },
   "1.3.3": {
     status: "owned",
@@ -194,10 +199,14 @@ export const MATRIX: Record<string, Row> = {
   "2.1.1": {
     status: "owned",
     reason:
-      "Each input's rules are written down: name and description lengths and the category and condition allow-lists in spec §6.2, and per-function rules (date window, reason length, the link rule, page size) in authorization.md.",
+      "The rules are written down by kind: lengths in spec §6.2, the category and condition values and the character rules in the Layer 0–1 plan, the date, reason and page-size rules in authorization.md, and the email address rule in README §8 (from email.ts).",
     evidence: [
       "docs/superpowers/specs/2026-12-01-lendloop-design.md#Length limits: name 1–80, description ≤ 500",
+      "docs/superpowers/plans/2026-12-01-lendloop-layer0-1.md#**Categories** (fixed list)",
+      "docs/superpowers/plans/2026-12-01-lendloop-layer0-1.md#Hostile or odd text in tool names",
       "docs/security/authorization.md#Dates are validated (start today to 90 days ahead, at most 30 days)",
+      "README.md#accepts exactly one plain mailbox",
+      "convex/lib/email.ts#SINGLE_ADDRESS",
     ],
   },
   "2.1.2": {
@@ -302,7 +311,7 @@ export const MATRIX: Record<string, Row> = {
   "2.4.2": {
     status: "gap",
     reason:
-      "Every user and admin mutation shares a humanTiming bucket (one a second after a burst of 10), so up to 10 near-instant submissions pass with no minimum interval, a burst the Layer 2 plan accepted.",
+      "Every user and admin mutation shares a humanTiming bucket (one a second after a burst of 10), so up to 10 near-instant submissions pass with no minimum interval between them, tracked in Layer 4 (a minimum interval, or an owner acceptance).",
     evidence: [
       "convex/lib/limits.ts#humanTiming: { kind: \"token bucket\", rate: 60, period: MINUTE, capacity: 10 }",
       "docs/superpowers/plans/2026-12-02-lendloop-layer2.md#10 in a burst are ok, the 11th is denied",
@@ -319,7 +328,7 @@ export const MATRIX: Record<string, Row> = {
   "3.2.1": {
     status: "gap",
     reason:
-      "Responses the proxy skips (static files, public SVGs opened directly, the HTML 404) carry a CSP with script-src 'none' (asserted), but Convex's API and /n8n/* JSON responses have no nosniff, sandbox or Sec-Fetch check, tracked in Layer 4 (the routes) and the production note (Convex's API).",
+      "Responses the proxy skips carry a CSP with script-src 'none' (asserted for a JS chunk, /favicon.ico and the HTML 404; public SVGs only by the same /(.*) rule), but Convex's API and /n8n/* JSON have no nosniff, sandbox or Sec-Fetch check: Layer 4 (routes), production note (Convex's API).",
     evidence: ["next.config.ts#script-src 'none'", "tests/e2e/headers.spec.ts#responses the proxy skips carry the fallback CSP and nosniff"],
   },
   "3.2.2": {
@@ -382,7 +391,7 @@ export const MATRIX: Record<string, Row> = {
   "3.4.3": {
     status: "owned",
     reason:
-      "Every proxied response gets Clerk's strict policy (fresh nonce, 'strict-dynamic', object-src and base-uri 'none'; D1, D2) and documents the proxy skips allow no script; Chromium refuses an injected script, and D2 accepts Clerk's default hosts and style-src 'unsafe-inline'.",
+      "Proxied responses get Clerk's strict policy (fresh nonce, 'strict-dynamic', object-src and base-uri 'none'; D2 accepts Clerk's hosts and inline styles), skipped documents allow no script, Chromium refuses injected script, and Convex's JSON needs none (not a document, and 3.4.3 doesn't say all).",
     evidence: [
       "proxy.ts#contentSecurityPolicy: { strict: true",
       "lib/csp.ts#\"base-uri\": [\"none\"]",
@@ -521,8 +530,8 @@ export const MATRIX: Record<string, Row> = {
   "4.1.1": {
     status: "gap",
     reason:
-      "Next.js pages and /signed-out send charset=utf-8, but the /n8n/* routes send application/json and public SVGs image/svg+xml with no charset, and Convex's own API responses were not checked; tracked in Layer 4.",
-    evidence: ["convex/lib/functions.ts#\"content-type\": \"application/json\"", "app/signed-out/route.ts#text/html; charset=utf-8"],
+      "Next.js pages, /signed-out and the 429 send charset=utf-8 and JSON needs none (RFC 8259 defines no charset parameter), but public SVGs are served as image/svg+xml with no charset, and Convex's own API responses were not checked; tracked in Layer 4.",
+    evidence: ["app/signed-out/route.ts#text/html; charset=utf-8", "public/next.svg"],
   },
   "4.1.2": {
     status: "gap",

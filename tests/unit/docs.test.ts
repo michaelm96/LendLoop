@@ -22,12 +22,13 @@ const BANNED = /\b(compliant|certified|certification)\b/i;
 // Inline code spans only: fenced blocks hold commands, not citations.
 const tokens = (md: string) => [...md.replace(/^```[\s\S]*?^```/gm, "").matchAll(/`([^`\n]+)`/g)].map((m) => m[1]);
 
+// The skip rules look at the path part only (before the first #), so a needle may hold spaces, colons or a URL.
 function citationProblem(token: string): string | null {
-  if (/\s/.test(token) || token.includes("://")) return null;
-  if (LINE_CITE.test(token)) return "cite a symbol, not a line";
-  if (token.includes(":")) return null; // a Convex function ref such as internal/admin:setRole
   const hash = token.indexOf("#");
   const path = hash === -1 ? token : token.slice(0, hash);
+  if (/\s/.test(path) || path.includes("://")) return null;
+  if (LINE_CITE.test(path)) return "cite a symbol, not a line";
+  if (path.includes(":")) return null; // a Convex function ref such as internal/admin:setRole
   if (!ROOT_ENTRIES.has(path.split("/")[0]) && !EXT.test(path)) return null;
   if (UNTRACKED_OK.some((p) => path.startsWith(p))) return null;
   if (!exists(path)) return "path does not exist";
@@ -71,13 +72,18 @@ describe("docs", () => {
     ["tests/e2e/headers.spec.ts:3", "cite a symbol, not a line"],
     ["convex/nope.ts", "path does not exist"],
     ["setup-automation.sh", "path does not exist"],
-    ["convex/lib/validation.ts#no such needle anywhere", null], // has whitespace: not a token
     ["convex/lib/validation.ts#noSuchNeedleAnywhere", "needle not found"],
     ["convex/lib/validation.ts#hasLink", null],
+    // A needle may hold spaces (a test title): only the path part decides whether the token is a citation.
+    ["convex/lib/validation.ts#no such needle anywhere", "needle not found"],
+    ["tests/unit/validation.test.ts#a soft hyphen inside the TLD", null],
+    ["lib/csp.ts#ws:// only, never this", "needle not found"],
+    ["npx convex run x#y z", null], // whitespace in the path part: a command, not a citation
     ["internal/admin:setRole", null],
     ["playwright/.auth/lender.json", null],
     ["users.ensure", null],
     ["https://example.com/x.ts", null],
+    ["https://example.com/x.ts#a fragment", null],
   ])("control: %j → %j", (token, expected) => {
     expect(citationProblem(token)).toBe(expected);
   });
