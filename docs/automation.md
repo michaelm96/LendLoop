@@ -146,10 +146,10 @@ Evidence is cited as `path#needle`: the file, plus text that occurs in it. `Rn` 
   - The notify and overdue workflows both name it as their error workflow (`tests/unit/workflow-exports.test.ts#notify and overdue report to the error workflow`).
   - It sends Convex a signed report with four fields and never the error's message, which may hold personal data (`tests/unit/workflow-exports.test.ts#never sends the error message or stack (they may hold PII)`).
   - If that report fails after 3 tries, it emails the operator mailbox instead (`n8n/workflows/lendloop-errors.json#ops@lendloop.test`, `tests/integration/automation.int.test.ts#Convex down: a failed run can't be reported, so the operator gets the four-field email instead`).
-- **A false failure report from a harmless race.**
-  - A reminder claim refused for the loan's state is a `CONFLICT` (`convex/n8n.ts#loan_not_overdue_1_to_7_days`). That happens when the loan was returned or closed between the list and the claim.
-  - A `CONFLICT` is a 400, so the per-loan Claim fails into Report claim failure and the run writes an `n8n_error`, although nothing went wrong.
-  - A claim refused for the borrower is `send: false` instead and reports nothing (R76).
+- **No failure report from a harmless race.**
+  - A loan can be returned or closed between the list and its claim. That claim is answered `send: false`, audited with `skip=loan_state`, as a claim refused for the borrower is (R76). It is never a 400, so no `n8n_error` is written (`convex/n8n.ts#A loan returned or closed between the list and the claim`, `tests/convex/n8n-routes.test.ts#the race: a loan listed, then returned before its claim`).
+  - The per-loan path sends only when `send` is true (`tests/unit/workflow-exports.test.ts#$json.send === true`).
+  - A claim outside the loan's 1-7 day window is still a `CONFLICT` (`convex/n8n.ts#loan_not_overdue_1_to_7_days`), so it fails into Report claim failure. No race leads there: the claim's `forDate` comes from the list.
 - **The bad-signature alarm (R47).**
   - Requests refused before their signature verifies (an oversize body or a bad signature) are counted in one global bucket of 10 a minute.
   - The 11th in a window writes one `n8n_auth_failures` event (`convex/lib/limits.ts#n8nAuthProbe`, `convex/n8n.ts#export const authProbe`).
@@ -168,7 +168,7 @@ Evidence is cited as `path#needle`: the file, plus text that occurs in it. `Rn` 
   - The notify workflow's failed branch ends at its 502 reply (R13).
   - Such a failure shows only on the row: `send_failed`, and later `dead`.
   - Only a failed claim call fails the run into the error workflow.
-- **A reminder skipped for its borrower leaves no automation event.**
+- **A reminder skipped for its borrower or the loan's state leaves no automation event.**
   - A loan left off the list, or a claim answered `send: false`, writes no event.
   - A refused claim leaves only its audit reason, `skip=<reason>` (R76).
 - **Some refused requests reach only the log.** Replays, stale requests and unknown key IDs write an `n8n.reject` line but don't feed the alarm (Layer 4, `tasks/todo.md#signing v2 with key rotation`).
@@ -274,6 +274,7 @@ That has these effects:
 | Outbox sweep | 25 rows a minute; expired send leases first (`convex/lib/outbox.ts#SWEEP_BATCH`) | The rest wait for the next minute and show in the Pending count |
 | Overdue list | 200 loans, oldest end date first (`convex/n8n.ts#OVERDUE_MAX`) | A list that reaches 200 writes one `overdue_capped` event per day |
 | Escalations | 200 a run, queued and skipped together (`convex/jobs.ts#const CAP = 200`) | The rest go in the next daily run |
+| Overdue scan | 1,000 loans read a list, skipped ones included (`convex/n8n.ts#OVERDUE_SCAN_LIMIT`) | The list stops early, with a warn line `n8n.overdue_scan_capped` |
 | Escalation scan | 1,000 loans read a run (`convex/jobs.ts#ESCALATION_SCAN_LIMIT`) | A warn line `jobs.escalation_scan_capped` |
 | Request expiry | 200 a run (`convex/jobs.ts#const CAP = 200`) | The rest go in the next daily run |
 | A signed request body | 16,384 bytes at Convex (`convex/lib/signing.ts#MAX_BODY_BYTES`); 0.0625 MiB (65,536 bytes) at n8n (`docker-compose.yml#N8N_PAYLOAD_SIZE_MAX`) | 400 at Convex |
@@ -282,14 +283,13 @@ That has these effects:
 - **Everything resource-heavy**, the user-facing functions included, is listed with its defence in `docs/security/connections.md#Resource-heavy functionality` (ASVS 15.1.3), and the numbers above are pinned there.
 - **Throughput (inferred).** The sweep starts at most 25 attempts a minute, 1,500 an hour. If more than that keep arriving, the Pending count grows.
 - **The overdue cap.** It counts listed loans, so loans already reminded don't use it up (`tests/convex/n8n-routes.test.ts#the 200 cap counts listed loans, not scanned ones`). A full list repeats the same oldest 200 every day, so newer overdue loans get no reminder until older ones leave the 7-day window (`convex/n8n.ts#A full list repeats the same oldest 200 every day`).
-- **The overdue scan is unbounded (carry 28).**
-  - It reads approved loans in the 7-day window, about 3 reads each, until it has listed 200.
-  - Loans it skips (reminded today, no usable address, no tool) don't count toward the 200, so nothing bounds how many it reads.
-  - The code's shortcut comment estimates it fails at roughly 1,350 loans (`convex/n8n.ts#shortcut: the scan is unbounded`). The comment says "simultaneously overdue", but the figure is loans scanned in one list.
-  - Because the scan stops at 200 listed, reaching it takes many skipped loans ahead of the 200th listable one, for example a second run on the same day with a long reminded backlog.
-  - The figure's basis is **inferred**: Convex's limit of 4,096 index ranges per transaction (R61, `tasks/todo.md#4,096 index-range limit`), divided by about 3 reads per loan.
-  - The failure is loud: a 500, the List overdue retries, then the error workflow and an `n8n_error`. But no reminders go out while it lasts.
-  - The fix is to bound the scan like `ESCALATION_SCAN_LIMIT`, if loan volume grows.
+- **The overdue scan is bounded (carry 28).**
+  - It reads approved loans in the 7-day window, oldest first, about 3 reads each, until it has listed 200 or scanned 1,000 (`convex/n8n.ts#export const OVERDUE_SCAN_LIMIT`).
+  - Loans it skips (reminded today, no usable address, no tool) don't count toward the 200, but they count toward the 1,000.
+  - Without that ceiling, roughly 1,350 loans scanned in one list would pass Convex's limit and fail the list with a 500. The figure is **inferred**: Convex's limit of 4,096 index ranges per transaction (R61, `tasks/todo.md#4,096 index-range limit`), divided by about 3 reads per loan.
+  - Reaching 1,000 takes many skipped loans ahead of the 200th listable one, for example a second run on the same day with a long reminded backlog.
+  - Past the ceiling the list stops with what it has and logs `n8n.overdue_scan_capped`, and the run succeeds (`tests/convex/n8n-routes.test.ts#the scan stops at OVERDUE_SCAN_LIMIT loans read`).
+  - The loans behind get no reminder from that list, as with the 200 cap. Unlike the cap, it writes no event: the warn line is its only record (`convex/n8n.ts#shortcut: the scan stops at 1,000 loans scanned per list`).
 
 ## 7. Recipient rules
 
@@ -366,7 +366,7 @@ That has these effects:
   - Only tests send an `eventId` that starts with a loan id (`tests/convex/n8n-routes.test.ts#an eventId whose prefix is a real loan`).
 - **The duplicate windows** in section 2.
 - **The visibility gaps** in section 3.
-- **The unbounded overdue scan** in section 6.
+- **The overdue scan ceiling** in section 6: loans past it wait, with only a log line.
 - **No same-day reminder retry from the schedule** (R23), in section 4.
 
 ## 10. What the tests cover
@@ -381,7 +381,7 @@ That has these effects:
   - The setup owner gate (`tests/unit/setup-automation.test.ts#refuses to change anything while n8n has no owner`).
 - **convex-test** (Convex functions against an in-memory backend, with a fake clock):
   - The outbox (`tests/convex/outbox.test.ts`): the full chain; backoff to `dead`; the 60 s fetch bound; both leases; `sending` rows; malformed attempts; the batch cap; idempotent settles; no personal data in logs.
-  - The n8n routes (`tests/convex/n8n-routes.test.ts`): one claim per attempt; the claim-time re-checks; the R38 race; `sent` and `failed`; the overdue list and its cap event; reminder steps; `recordError`; the alarm.
+  - The n8n routes (`tests/convex/n8n-routes.test.ts`): one claim per attempt; the claim-time re-checks; the R38 race; `sent` and `failed`; the overdue list, its cap event and its scan ceiling; reminder steps and the loan-state race; `recordError`; the alarm.
   - The daily jobs (`tests/convex/jobs.test.ts`): escalation once per loan; the caps; the scan ceiling; request expiry.
 - **Integration** against the live compose stack (`tests/integration/automation.int.test.ts`):
   - both signed directions;

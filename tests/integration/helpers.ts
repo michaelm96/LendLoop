@@ -54,12 +54,12 @@ function key(name: KeyName): string {
 
 export const sign = async (keyName: KeyName, body: string | Uint8Array<ArrayBuffer>) => `v1=${await hmacHex(key(keyName), body)}`;
 
-export type Reply = { status: number; type: string | null; cache: string | null; text: string };
+export type Reply = { status: number; type: string | null; cache: string | null; headers: Headers; text: string };
 export async function post(url: string, body: string | Uint8Array<ArrayBuffer>, signature?: string): Promise<Reply> {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (signature !== undefined) headers[SIGNATURE_HEADER] = signature;
   const res = await fetch(url, { method: "POST", headers, body, redirect: "manual" });
-  return { status: res.status, type: res.headers.get("content-type"), cache: res.headers.get("cache-control"), text: await res.text() };
+  return { status: res.status, type: res.headers.get("content-type"), cache: res.headers.get("cache-control"), headers: res.headers, text: await res.text() };
 }
 // Status and parsed body, for toEqual against the generic replies.
 export const reply = (r: Reply) => ({ status: r.status, body: JSON.parse(r.text) as unknown });

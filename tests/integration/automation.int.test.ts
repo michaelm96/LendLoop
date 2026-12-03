@@ -7,6 +7,7 @@ import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
 import { MAX_BODY_BYTES, buildBody } from "../../convex/lib/signing";
 import { clerkApi } from "../e2e/harness";
+import { SERVICE_HEADERS, serviceHeadersOf } from "../fixtures/service-headers";
 import {
   ALL_SERVICES,
   C2N_ID,
@@ -294,6 +295,46 @@ describe("n8n → Convex routes (N2C)", () => {
     expect(reply(extra)).toEqual(BAD_REQUEST);
     expect(reply(badStep)).toEqual(BAD_REQUEST);
     expect([extra.cache, badStep.cache]).toEqual(["no-store", "no-store"]);
+  });
+
+  // The deployed backend routes a request before any JS runs, so only it shows that the /n8n/ catch-all is reached.
+  // PROPFIND stands in for the methods Convex's router can't take (fetch refuses TRACE): the backend's own 405, bare.
+  it("every /n8n/* reply carries the service headers: 200, 400, 401 and the catch-all's 404; the backend's own 405 carries none", async () => {
+    const bare = (method: string, path: string) => fetch(`${SITE}${path}`, { method, redirect: "manual" });
+    const ok = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-headers` });
+    const extra = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-headers-400`, extra: 1 });
+    const unsigned = await post(route("reminders"), buildBody(N2C_ID, `overdue-${runId}-headers-401`, {}, Date.now()));
+    expect([ok.status, extra.status, unsigned.status]).toEqual([200, 400, 401]);
+    for (const r of [ok, extra, unsigned]) expect(serviceHeadersOf(r.headers), String(r.status)).toEqual(SERVICE_HEADERS);
+    const other = [
+      ...["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH"].map((m) => [m, "/n8n/overdue"]),
+      ["POST", "/n8n/nope"],
+      ["GET", "/n8n/"],
+    ];
+    for (const [method, path] of other) {
+      const res = await bare(method, path);
+      const body = await res.text();
+      expect([res.status, method === "HEAD" ? "" : body], `${method} ${path}`).toEqual([404, method === "HEAD" ? "" : '{"error":"not_found"}']);
+      expect(serviceHeadersOf(res.headers), `${method} ${path}`).toEqual(SERVICE_HEADERS);
+    }
+    const propfind = await bare("PROPFIND", "/n8n/overdue");
+    await propfind.arrayBuffer();
+    expect(propfind.status).toBe(405);
+    expect(propfind.headers.get("x-content-type-options")).toBeNull(); // the vendor residual, recorded by the matrix
+  });
+
+  // The harmless race: a loan returned between the list and its claim. Its claim is a skip, not a 400, so the per-loan
+  // Claim never fails into the error workflow and no n8n_error is written.
+  it("a loan returned between the overdue list and its claim: the claim is 200 {send:false}, and no reminder row", async () => {
+    const forDate = (JSON.parse((await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-race-date` })).text) as { forDate: string }).forDate;
+    const s = seedOverdueLoan(`race-${runId}`, forDate);
+    seeded.push(s);
+    const listed = JSON.parse((await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-race` })).text) as { loans: { loanId: string }[] };
+    expect(listed.loans.map((l) => l.loanId)).toContain(s.loanId);
+    convexRun("internal/admin:closeLoan", { loanId: s.loanId, outcome: "returned" });
+    const claim = { eventId: `${s.loanId}:reminder:${forDate}`, loanId: s.loanId, forDate, step: "claim", executionId: `race-${runId}` };
+    expect(reply(await signedPost(route("reminders"), "LENDLOOP_N2C_KEY", N2C_ID, claim))).toEqual({ status: 200, body: { send: false } });
+    expect(convexData<Reminder>("reminders").filter((r) => r.loanId === s.loanId)).toEqual([]);
   });
 
   it("a lone surrogate in a signed field is a 400, never a 500, on the real backend", async () => {

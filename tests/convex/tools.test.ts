@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConvexError } from "convex/values";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
+import { PUBLIC_SCAN_LIMIT } from "../../convex/tools";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Who } from "./setup";
 
 // Freeze only Date so "today" is deterministic; convex-test still needs real setTimeout.
@@ -403,6 +404,28 @@ describe("tools.listPublic", () => {
     expect(items).toHaveLength(100);
     expect(items[0].name).toBe("t104");
     expect(items[99].name).toBe("t005");
+  });
+
+  // Anyone may call it, so the read is bounded: tools that don't qualify still count toward PUBLIC_SCAN_LIMIT.
+  describe("the scan stops at PUBLIC_SCAN_LIMIT tools read", () => {
+    // One available tool, then n newer ones of a suspended owner, which the newest-first scan reads first.
+    async function behind(n: number) {
+      const { t, users } = await setup();
+      await seedTool(t, users.owner, { name: "oldest" });
+      await setSuspended(t, users.other, 1);
+      await t.run(async (ctx) => {
+        for (let i = 0; i < n; i++) await ctx.db.insert("tools", { ...input, name: `hidden ${i}`, ownerId: users.other, createdAt: 2000 + i, updatedAt: 1 });
+      });
+      return (await t.query(api.tools.listPublic, {})).map((x) => x.name);
+    }
+
+    it("exactly the limit read: the last tool is listed", async () => {
+      expect(await behind(PUBLIC_SCAN_LIMIT - 1)).toEqual(["oldest"]);
+    });
+
+    it("one more: the list stops before it and returns what qualified", async () => {
+      expect(await behind(PUBLIC_SCAN_LIMIT)).toEqual([]);
+    });
   });
 
   it("works for signed-in callers too and never leaks owner fields", async () => {

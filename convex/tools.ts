@@ -9,6 +9,9 @@ import { publicQuery, userMutation, userQuery } from "./lib/functions";
 import { validateToolInput } from "./lib/validation";
 
 const LIST_MAX = 100;
+// Tools listPublic reads per call, qualifying or not: anyone may call it, and each tool costs about 2 reads (its owner,
+// its approved loans), so a call reads at most about 1,000 index ranges, a quarter of Convex's 4,096 (inferred, R61).
+export const PUBLIC_SCAN_LIMIT = 500;
 
 const toolFields = { name: v.string(), category: vCategory, condition: vCondition, description: v.string() };
 
@@ -16,8 +19,10 @@ export const listPublic = publicQuery({
   args: {},
   handler: async ({ db, today }): Promise<PublicToolDto[]> => {
     const out: PublicToolDto[] = [];
-    // shortcut: scans newest-first until 100 qualify; unavailable/suspended tools are skipped. Add an indexed flag if the catalogue grows large.
+    let scanned = 0;
+    // shortcut: reads newest-first until 100 qualify or 500 are read, so with more than 400 unavailable or hidden tools among the newest 500 the page shows fewer than 100, silently; add an indexed availability flag if the catalogue grows that large.
     for await (const t of db.query("tools").withIndex("by_removed", (q) => q.eq("removedAt", undefined)).order("desc")) {
+      if (scanned++ >= PUBLIC_SCAN_LIMIT) break;
       if (!(await ownerActive(db, t))) continue;
       if ((await getAvailability(db, t._id, today)).state !== "available") continue;
       out.push(toPublicTool(t));

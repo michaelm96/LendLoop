@@ -8,6 +8,7 @@ import { n8nRoute, systemMutation } from "../../convex/lib/functions";
 import { rateLimiter } from "../../convex/lib/limits";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, buildBody, hmacHex, oneOf, text } from "../../convex/lib/signing";
 import { FORBIDDEN } from "../../convex/lib/validation";
+import { SERVICE_HEADERS, serviceHeadersOf } from "../fixtures/service-headers";
 import { metaSwitch, serviceRef } from "./probe";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 
@@ -939,7 +940,7 @@ describe("n8nRoute", () => {
   async function expectResponse(res: Response, status: number, body: string) {
     expect(res.status).toBe(status);
     expect(res.headers.get("content-type")).toBe("application/json");
-    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(serviceHeadersOf(res.headers)).toEqual(SERVICE_HEADERS);
     expect(await res.text()).toBe(body);
   }
   const rejects = (logs: Line[]) => logs.filter((l) => l.event === "n8n.reject");
@@ -956,7 +957,7 @@ describe("n8nRoute", () => {
     const res = await post(t, body);
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toBe("application/json");
-    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(serviceHeadersOf(res.headers)).toEqual(SERVICE_HEADERS);
     expect(await res.json()).toMatchObject({ eventId: "evt-1", checkEventId: "evt-1" });
     expect(rejects(logs)).toEqual([]);
     await expectResponse(await post(t, body), 401, GENERIC[401]);
