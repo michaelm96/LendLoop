@@ -1,5 +1,6 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
-import { NextResponse } from "next/server";
+import { NextResponse, type NextRequest } from "next/server";
+import { log } from "./convex/lib/log";
 import { cspDirectives } from "./lib/csp";
 import { allow, clientIp } from "./lib/publicLimit";
 
@@ -11,15 +12,57 @@ const isProtected = createRouteMatcher([
   "/admin(.*)",
 ]);
 
+// ASVS 4.1.4: pages take GET, HEAD and OPTIONS, and POST only as a server action (Next-Action). TRACE never gets here:
+// Next can't build a WHATWG Request for it and answers 500 itself.
+const ALLOW = "GET, HEAD, OPTIONS";
+// ASVS 13.4.7: the only file types the web tier serves: build output and the favicon. The matcher below skips exactly
+// these, so any other extension that reaches the proxy is refused before Next looks for a file.
+const SERVED = /\.(?:js|css|ico)$/i;
+
+const text = (status: number, body: string, headers: Record<string, string> = {}) =>
+  new NextResponse(body, { status, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...headers } });
+
+// Names the client in log lines, never its address (Personal data): an HMAC of the limiter's key (the first
+// x-forwarded-for hop, which Next fills from the socket when absent) under a key made per process and never stored. One
+// client's lines link up while the process runs; an unkeyed hash of an IPv4 address could be reversed by trying them all.
+const CLIENT_KEY = crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+async function clientTag(req: NextRequest): Promise<string> {
+  try {
+    const ip = new TextEncoder().encode(clientIp(req.headers.get("x-forwarded-for")));
+    const mac = new Uint8Array(await crypto.subtle.sign("HMAC", await CLIENT_KEY, ip), 0, 8);
+    return Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return "unknown"; // a logging failure must not turn a refusal into a 500
+  }
+}
+
+// One line per refusal (ASVS 16.3.3). The requestId is minted here, never read from the client.
+const logRefusal = async (event: string, req: NextRequest) =>
+  log("warn", event, { requestId: crypto.randomUUID(), path: req.nextUrl.pathname, method: req.method, client: await clientTag(req) });
+
 export default clerkMiddleware(async (auth, req) => {
+  const { method } = req;
+  const { pathname } = req.nextUrl;
+  // Route handlers under /api/ answer 405 themselves, for the methods they don't export.
+  if (!pathname.startsWith("/api/")) {
+    if (method === "OPTIONS") return new NextResponse(null, { status: 204, headers: { Allow: ALLOW } });
+    if (method !== "GET" && method !== "HEAD" && !(method === "POST" && req.headers.has("next-action"))) {
+      await logRefusal("proxy.method_refused", req);
+      return text(405, "Method Not Allowed", { Allow: ALLOW });
+    }
+  }
+  // Judged decoded: Next also serves a file by its decoded path, so /x%2Ebak would find x.bak.
+  let file = pathname;
+  try {
+    file = decodeURIComponent(pathname);
+  } catch {} // malformed: Next answers 400 itself
+  if (/\.[^/.]*$/.test(file) && !SERVED.test(file)) return text(404, "Not Found");
   // The public page renders for anyone, so it is limited per client IP (lib/publicLimit.ts). HEAD renders like GET.
-  if ((req.method === "GET" || req.method === "HEAD") && req.nextUrl.pathname === "/") {
+  if ((method === "GET" || method === "HEAD") && pathname === "/") {
     const { ok, retryAfterSec } = allow(clientIp(req.headers.get("x-forwarded-for")), Date.now());
     if (!ok) {
-      return new NextResponse("Too Many Requests", {
-        status: 429,
-        headers: { "Retry-After": String(retryAfterSec), "Cache-Control": "no-store" },
-      });
+      await logRefusal("proxy.rate_limited", req);
+      return text(429, "Too Many Requests", { "Retry-After": String(retryAfterSec) });
     }
   }
   if (!isProtected(req)) return;
@@ -34,8 +77,6 @@ export default clerkMiddleware(async (auth, req) => {
 });
 
 export const config = {
-  matcher: [
-    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
-    "/(api|trpc)(.*)",
-  ],
+  // The extension allow-list (SERVED above), anchored at the end so /x.css.map still reaches the proxy.
+  matcher: ["/((?![^?]*\\.(?:js|css|ico)$).*)", "/(api|trpc)(.*)"],
 };

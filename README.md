@@ -132,9 +132,11 @@ Audit rows are append-only and keep their text: a suspension's `reason` stays in
 ## 6. Run the app
 
 ```bash
-npm run dev                          # http://localhost:3000
-npm run build && npm run start       # production build
+npm run build && npm run start       # http://localhost:3000, the production build: run and review LendLoop this way
+npm run dev                          # development only
 ```
+
+`npm run dev` is for development only: its error overlay shows stack traces and source, and its CSP allows `'unsafe-eval'`.
 
 The production build **requires the Convex backend to be running**, because `/` is statically generated.
 

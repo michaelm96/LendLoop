@@ -48,10 +48,11 @@ Read-only reads and probes against the local compose stack and a `next dev` serv
     - the unauthenticated settings answer (`/rest/settings`) carries no version;
     - the editor page's `n8n:config:sentry` meta tag decodes to `release: n8n@3.4.1`;
     - TRACE on `/` answered 404.
+    - `/assets` redirected (301) to `/assets/`, which answered 404, so no listing.
 - **Postgres 17:** role `n8n` has `rolsuper` true. Its password verifier is SCRAM-SHA-256 with 4,096 iterations (`scram_iterations` is 4,096). `ssl` is off.
-- **Convex backend:** `/version` answered `unknown`. Its responses carry no `Server` or version header. TRACE answered 405 on both the API and the HTTP-actions port. The container's admin-key script runs `generate_key` with `INSTANCE_NAME` and `INSTANCE_SECRET`.
+- **Convex backend:** `/version` answered `unknown`. Its responses carry no `Server` or version header. TRACE answered 405 on both the API and the HTTP-actions port, and so did PUT and DELETE on `/api/query`. `/static/` answered 404. The container's admin-key script runs `generate_key` with `INSTANCE_NAME` and `INSTANCE_SECRET`.
 - **Convex dashboard:** sends `X-Powered-By: Next.js`. TRACE on `/` answered 200 with its normal page, which did not echo a probe header.
-- **Mailpit v1.34.1:** `/api/v1/info` reports `"Version":"v1.34.1"`, and the URL path /api/v1/swagger.json answered 200, both without sign-in. TRACE answered 405.
+- **Mailpit v1.34.1:** `/api/v1/info` reports `"Version":"v1.34.1"`, and the URL path /api/v1/swagger.json answered 200, both without sign-in. TRACE answered 405. `/dist/` and `/api/` answered 404, so no listing.
 - **Next.js, LendLoop's app, on `next dev`:**
   - The URL paths /.git/HEAD, /.git/config, /.env, /.env.local, /package.json and /next.config.ts answered 404.
   - `/.git/`, `/public/`, `/_next/` and `/_next/static/` redirected (308) to the path without the slash, which answered 404, so no listing.

@@ -75,7 +75,7 @@ These apply to every third-party component: npm packages (direct and transitive)
 
 - **Why:** the web app: server rendering, the proxy that sets headers and gates signed-in pages, and the admin server actions.
 - **Pin:** `package.json#"next": "16.4.6"`, with React 19.3.0.
-- **Risk:** a large framework in front of every page. It tells every page its version (`window.next.version`), its pages answer PUT, DELETE and PATCH, and `next dev` shows stack traces in its overlay.
+- **Risk:** a large framework in front of every page. It tells every page its version (`window.next.version`), its pages would render for any method (`proxy.ts` answers 405 to all but GET, HEAD, OPTIONS and server-action POSTs), and `next dev` shows stack traces in its overlay (the README runs `next start`).
 - **Mitigation:** the proxy is not the only gate: Convex re-checks identity and role on every call; strict headers and a nonce CSP on every response; `poweredByHeader: false`.
 - **Update policy:** the time frames above. Next.js advisories are frequent, so the weekly CI audit matters most here.
 

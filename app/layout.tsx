@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { ClerkProvider } from "@clerk/nextjs";
 import type { ReactNode } from "react";
+import { BrowserSupportBanner } from "../components/BrowserSupportBanner";
 import ConvexClientProvider from "./ConvexClientProvider";
 import "./globals.css";
 
@@ -19,6 +20,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     >
       <html lang="en">
         <body>
+          <BrowserSupportBanner />
           <ConvexClientProvider>{children}</ConvexClientProvider>
         </body>
       </html>

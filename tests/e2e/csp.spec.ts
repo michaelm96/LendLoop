@@ -21,6 +21,24 @@ test("an injected inline script is refused and seen by the guard", async ({ brow
   await context.close();
 });
 
+// ASVS 3.7.5: docs/security/browser-features.md says a browser without CSP violation events gets a warning.
+test("a browser without SecurityPolicyViolationEvent sees the warning; a current one doesn't", async ({ browser }) => {
+  const warning = /missing security features LendLoop relies on/;
+  const old = await browser.newContext();
+  await old.addInitScript(() => delete (window as { SecurityPolicyViolationEvent?: unknown }).SecurityPolicyViolationEvent);
+  const oldPage = await old.newPage();
+  await openApp(oldPage);
+  await expect(oldPage.getByRole("status").filter({ hasText: warning })).toBeVisible();
+  await old.close();
+
+  const current = await browser.newContext();
+  const page = await current.newPage();
+  await openApp(page); // waits for Clerk, so React has hydrated and the check has run
+  await expect(page.getByText(warning)).toHaveCount(0);
+  expect(await flushedCspViolations(page)).toEqual([]);
+  await current.close();
+});
+
 test("Clerk's account modal opens without violations", async ({ browser }) => {
   const context = await browser.newContext({ storageState: statePath("lender") });
   const page = await context.newPage();

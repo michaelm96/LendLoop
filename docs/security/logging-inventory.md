@@ -8,7 +8,7 @@ Evidence is cited as `path#needle`. What was read off the running stack is in [O
 
 | Layer | What | Format | Where | Who can read it | Kept |
 |---|---|---|---|---|---|
-| Next.js server | Next.js's own request and error output; nothing from LendLoop's code | Next.js's text lines | The output of the process running `next dev` or `next start` | Whoever runs the process | Not stored |
+| Next.js server | LendLoop's refusal lines from `proxy.ts` and the admin server action's lines; Next.js's own request and error output | One JSON object per line from LendLoop; Next.js's text lines | The output of the process running `next dev` or `next start` | Whoever runs the process | Not stored |
 | Convex function logs | LendLoop's decision, error and job lines; Convex's own function errors | One JSON object per line from LendLoop; Convex's text for its own errors | The backend's log stream (`npx convex logs`, the dashboard's Logs page) | The operator (admin key) | A bounded window: about 3.8 hours on 2026-12-03 |
 | Convex `auditEvents` table | Every audited decision and change | A Convex document | The Convex database | The operator (admin key) | 365 days |
 | Convex backend container output | HTTP access log with client IP addresses (Personal), admin-key use, backend warnings | Text lines | Docker's `local` log driver on the host | The host's Docker users | 100 MB per container |
@@ -23,10 +23,12 @@ No layer ships its logs anywhere else: no log stream, collector or error tracker
 
 ## Next.js
 
-- **LendLoop's code writes no log line.** No file in `app/`, `components/`, `lib/` or `proxy.ts` calls `console`.
+- **LendLoop's lines** go through the single encoder below, as one JSON object per line with `at` (UTC), `level` and `event`:
+  - `proxy.ts` writes `proxy.method_refused` for each `405` and `proxy.rate_limited` for each `429` from the `/` limit, with `requestId` (minted per request, never read from the client), `path`, `method` and `client`. `client` names the client, never its address (`proxy.ts#never its address`): 16 hex digits of an HMAC-SHA-256 of the limiter's key, the first `x-forwarded-for` hop, under a key made per process and never stored. One client's lines link up until the process restarts. Next fills `x-forwarded-for` from the socket when a request has none, and a client can set it itself, as for the `/` limit (README §8). Tested in `tests/unit/proxy.test.ts#a 405 writes one line: requestId, event, path, method, client; never the address`.
+  - The admin server action writes `clerk.ban.done` and `clerk.unban.done` on success, `clerk.ban.failed` when Clerk refuses a ban or unban, and `admin.action.failed` when the Convex call throws something other than a decision. Each carries `op` and the Convex user id, no personal data (`app/(signed-in)/admin/actions.ts#No PII in the line`). Tested in `tests/app/admin-actions.test.ts#Clerk ban throws: clerk 'failed', the Convex suspension stands, and one PII-free log line names the failure`.
 - **Next.js's own output.** `next dev` prints each request and every server-side error with its stack to the terminal; `next start` prints server-side errors. Clerk's middleware prints its own errors (for example a failed handshake). The output is not captured or kept anywhere.
 - **The error boundaries** (`app/error.tsx#never error.message`, `app/global-error.tsx`) show a fixed message and log nothing, so an error in the browser leaves no record.
-- **Not logged:** a `429` from the `/` limit, a failed Clerk ban in the admin server action (the admin sees a retry button instead), and any client-side error.
+- **Not logged:** a request refused for its file extension (a `404` from `proxy.ts`), a `TRACE` (Next answers `500` before `proxy.ts` runs, and prints the error), and any client-side error.
 
 ## Convex function logs
 
@@ -86,7 +88,9 @@ What counts as a security event, and where it is recorded:
 - **Authorization decisions:** `authz.deny` lines for every denial; `authz.allow` lines for queries and `users.ensure`; audit rows for mutations, allowed and denied.
 - **Authentication at Convex:** a missing, invalid or pending token is an `authz.deny` with `UNAUTHENTICATED`; a first sign-in is the audit row `user.first_seen`, a reactivated account `user.reactivated`. Sign-in itself happens at Clerk.
 - **Input validation and business rules:** a refusal by LendLoop's checks is an `authz.deny` (with `INVALID_INPUT`, `CONFLICT`, `NOT_FOUND` or `FORBIDDEN`) and, for a mutation, a deny row; a refusal by Convex's argument validator is Convex's own `ArgumentValidationError` line.
-- **Anti-automation:** a rate-limited call is an `authz.deny` with `RATE_LIMITED`, with no audit row. A `429` from the `/` limit is not logged.
+- **Anti-automation:** a rate-limited call is an `authz.deny` with `RATE_LIMITED`, with no audit row. A `429` from the `/` limit is a `proxy.rate_limited` line.
+- **HTTP methods:** a method outside a page's allow-list (GET, HEAD, OPTIONS, and POST only as a server action) is a `proxy.method_refused` line.
+- **Suspension at Clerk:** a ban or unban Clerk refuses is a `clerk.ban.failed` line; the Convex suspension, and its audit row, stand.
 - **The n8n routes:** every refusal is an `n8n.reject` with a categorical reason; a burst of refusals before the signature is checked also writes one `n8n_auth_failures` automation event per minute (R47).
 - **Operator commands:** an allow is an audit row with actor `operator`; a deny is an `authz.deny` line only. The backend's container output records each admin-key use.
 - **Automation failures:** dead notifications, failed reminders and n8n's error reports are automation events, shown in the admin "Automation health" view.
@@ -100,7 +104,7 @@ Every timestamp LendLoop writes is UTC: ISO 8601 with `Z` in log lines, epoch mi
 
 - **No separate log system** (ASVS 16.4.3, a known gap in spec §7). Every log stays on the host or inside the backend. The production note names Convex log streams to Datadog (`docs/superpowers/specs/2026-12-01-lendloop-design.md#The production note names Convex log streams → Datadog.`).
 - **Anyone with the admin key or Docker access can edit or delete logs**, audit rows included.
-- **Next.js writes no log of its own**, and browser-side errors are reported nowhere.
+- **Next.js's own output** (its request lines and server errors) is not in LendLoop's format and isn't encoded, and browser-side errors are reported nowhere.
 - **What Clerk records** about sign-ins, failures and factors, who can see it and for how long, was not checked.
 
 ## Observed on the running stack (2026-12-03)

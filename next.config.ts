@@ -11,8 +11,8 @@ const nextConfig: NextConfig = {
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
           { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
           { key: "X-Frame-Options", value: "DENY" },
-          // The fallback for responses proxy.ts never sees: static files, public/ files opened as documents, and the
-          // HTML 404 Next serves for skipped paths that don't exist (/missing.png). On every proxied response, Clerk's
+          // The fallback for responses proxy.ts never sees: static files (.js, .css, .ico) and the HTML 404 Next serves
+          // for skipped paths that don't exist (/missing.js). On every proxied response, Clerk's
           // nonce CSP replaces this header (not added beside it), so script-src 'none' never reaches an app page (3.4.3).
           { key: "Content-Security-Policy", value: "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; script-src 'none'" },
           { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=()" },

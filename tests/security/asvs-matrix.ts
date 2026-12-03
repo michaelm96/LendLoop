@@ -191,7 +191,7 @@ export const MATRIX: Record<string, Row> = {
       "tests/unit/validation.test.ts#rejects bidi controls",
     ],
   },
-  "1.3.4": { status: "N/A", reason: "No SVG or any other file is accepted from users; the only SVGs are the app's own in public/.", evidence: [] },
+  "1.3.4": { status: "N/A", reason: "No SVG or any other file is accepted from users, and the app serves no SVG.", evidence: [] },
   "1.3.5": {
     status: "N/A",
     reason: "No user content is interpreted as Markdown, CSS, BBCode or a template: it renders as React text and goes into plain-text email.",
@@ -400,11 +400,10 @@ export const MATRIX: Record<string, Row> = {
 
   // V3 Web Frontend Security
   "3.1.1": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "No document yet states the browser features LendLoop expects (HTTPS, HSTS, a nonce CSP, COOP, CORP) or what happens without them, though the headers exist (3.4.x); the statement is tracked in Layer 4.",
-    evidence: [],
+      "browser-features.md states the features LendLoop expects (HTTPS, HSTS, the nonce CSP, COOP, CORP, Clear-Site-Data, SameSite cookies), what a browser without each loses, and what LendLoop does: a warning when CSP support is missing, no warning for the rest, which a page can't detect.",
+    evidence: ["docs/security/browser-features.md#Feature by feature", "docs/security/browser-features.md#The one check: CSP support"],
   },
   "3.2.1": {
     status: "gap",
@@ -615,19 +614,28 @@ export const MATRIX: Record<string, Row> = {
     evidence: [],
   },
   "3.7.5": {
-    status: "gap",
-    cause: "app",
-    reason: "With no document stating what LendLoop expects of a browser (3.1.1) there is no documented behaviour to follow, and nothing warns a browser without CSP or COOP support; tracked in Layer 4.",
-    evidence: [],
+    status: "owned",
+    reason:
+      "As browser-features.md states, every page warns (role=status) when the browser has no SecurityPolicyViolationEvent and stays silent in a current browser (E2E tested with the event deleted); for the features a page can't detect, the documented behaviour is no warning.",
+    evidence: [
+      "components/BrowserSupportBanner.tsx#SecurityPolicyViolationEvent",
+      "tests/e2e/csp.spec.ts#a browser without SecurityPolicyViolationEvent sees the warning; a current one doesn't",
+      "docs/security/browser-features.md#The one check: CSP support",
+    ],
   },
 
   // V4 API and Web Service
   "4.1.1": {
     status: "gap",
-    cause: "app",
+    cause: "vendor",
     reason:
-      "Next.js pages, /signed-out and the 429 send charset=utf-8 and JSON needs none (RFC 8259 defines no charset parameter), but public SVGs are served as image/svg+xml with no charset, and Convex's own API responses were not checked; tracked in Layer 4.",
-    evidence: ["app/signed-out/route.ts#text/html; charset=utf-8", "public/next.svg"],
+      "Pages, /signed-out and the proxy's 404, 405 and 429 send charset=utf-8 (tested), JSON needs none and no SVG is served, but Next.js sends RSC and server-action payloads as text/x-component and its TRACE 500 as text/plain, with no charset, and Convex's were not all checked; production note.",
+    evidence: [
+      "app/signed-out/route.ts#text/html; charset=utf-8",
+      "proxy.ts#\"Content-Type\": \"text/plain; charset=utf-8\"",
+      "tests/e2e/headers.spec.ts#files outside the extension allow-list answer the proxy's 404",
+      "node_modules/next/dist/server/app-render/flight-render-result.js#contentType: _approuterheaders.RSC_CONTENT_TYPE_HEADER",
+    ],
   },
   "4.1.2": {
     status: "gap",
@@ -644,11 +652,16 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["lib/publicLimit.ts#x-forwarded-for is client-controlled", "tests/unit/public-limit.test.ts#without x-forwarded-for every request shares the"],
   },
   "4.1.4": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "The /n8n/* routes take POST only (Convex answers other methods 404) and /signed-out answers 405 to all but GET, HEAD and OPTIONS, but Next pages render for POST, PUT, DELETE and PATCH (seen on next dev); tracked in Layer 4.",
-    evidence: ["convex/http.ts#POST only", "app/signed-out/route.ts#export function GET"],
+      "proxy.ts lets pages take GET, HEAD, OPTIONS (204) and POST as a server action only, and answers 405 with Allow to the rest before auth (tested); /api/ route handlers 405 what they don't export, /n8n/* takes POST only, Convex's API 405s PUT and DELETE, and TRACE gets Next's 500.",
+    evidence: [
+      "proxy.ts#const ALLOW = \"GET, HEAD, OPTIONS\"",
+      "tests/unit/proxy.test.ts#method allow-list",
+      "tests/e2e/headers.spec.ts#on a page answers 405 with Allow",
+      "convex/http.ts#POST only",
+      OBSERVED,
+    ],
   },
   "4.1.5": {
     status: "gap",
@@ -734,7 +747,7 @@ export const MATRIX: Record<string, Row> = {
   "5.2.4": { status: "N/A", reason: "No file is stored for users: Convex file storage is unused.", evidence: [] },
   "5.2.5": { status: "N/A", reason: "No archive is accepted, so none can carry a symlink.", evidence: [] },
   "5.2.6": { status: "N/A", reason: "No image is accepted from users.", evidence: [] },
-  "5.3.1": { status: "N/A", reason: "No uploaded or generated file is stored in a public folder: public/ holds only the app's own SVGs.", evidence: [] },
+  "5.3.1": { status: "N/A", reason: "No uploaded or generated file is stored in a public folder: the app has no public/ folder.", evidence: [] },
   "5.3.2": { status: "N/A", reason: "No file path is built from user data: LendLoop's server code does no file operations.", evidence: [] },
   "5.3.3": { status: "N/A", reason: "No server-side file processing or decompression.", evidence: [] },
   "5.4.1": { status: "N/A", reason: "No file is served for download, so no filename is taken from a user or set in Content-Disposition.", evidence: [] },
@@ -1912,22 +1925,26 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Convex redacts errors to clients (REDACT_LOGS_TO_CLIENT) and n8n's diagnostics are off, but the README's local run is next dev, and production modes (next start on a host, Convex's hosted service) are hosting settings, unverified; tracked in the production note.",
-    evidence: ["docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"", "docker-compose.yml#N8N_DIAGNOSTICS_ENABLED: \"false\"", "README.md#npm run dev"],
+      "The README runs next start, whose error responses carry no stack and whose pages no dev overlay (E2E tested), Convex redacts errors to clients (REDACT_LOGS_TO_CLIENT) and n8n's diagnostics are off, but production modes (the Next host, Convex's hosted service) are hosting settings; production note.",
+    evidence: [
+      "docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"",
+      "docker-compose.yml#N8N_DIAGNOSTICS_ENABLED: \"false\"",
+      "README.md#npm run build && npm run start",
+      "tests/e2e/headers.spec.ts#error responses show no stack and no dev overlay",
+    ],
   },
   "13.4.3": {
-    status: "gap",
-    cause: "unverified",
+    status: "inherited",
     reason:
-      "No directory is listed: on next dev /public/, /_next/ and /_next/static/ answer 404, and Convex and n8n serve no file tree, but next start and the production host were not checked and Next.js documents no such guarantee; an E2E check is tracked in Layer 4.",
-    evidence: [OBSERVED],
+      "No web server in the stack lists a directory: on next start /public/, /_next/ and /_next/static/ answer 404 once Next drops the trailing slash (E2E tested), and n8n's /assets/, Mailpit's /dist/ and Convex's /static/ answer 404 (observed).",
+    evidence: ["tests/e2e/headers.spec.ts#no directory listing for /public/, /_next/ or /_next/static/", OBSERVED],
   },
   "13.4.4": {
     status: "gap",
-    cause: "app",
+    cause: "vendor",
     reason:
-      "Nothing echoes TRACE locally (Convex and Mailpit 405, n8n 404, next dev 500, the Convex dashboard renders its page), but Next.js and the dashboard don't refuse it and production fronts are unverified; tracked in Layer 4 with 4.1.4's method handling.",
-    evidence: [OBSERVED],
+      "Nothing echoes TRACE: Next.js answers 500 before proxy.ts runs, as it can't build a Request for TRACE (E2E tested on next start), Convex and Mailpit answer 405 and n8n 404, but the Convex dashboard answers 200 with its page (vendor) and production fronts are unverified; production note.",
+    evidence: ["tests/e2e/headers.spec.ts#TRACE is refused and echoes nothing", OBSERVED],
   },
   "13.4.5": {
     status: "gap",
@@ -1944,11 +1961,14 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["node_modules/next/dist/client/app-bootstrap.js#const version = \"16.4.6\"", "next.config.ts#poweredByHeader: false", OBSERVED],
   },
   "13.4.7": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "Next.js serves any file placed in public/ (only SVGs today) and its build output under /_next/static, with no configured extension allowlist; an allowlist is tracked in Layer 4.",
-    evidence: ["public/next.svg"],
+      "The web tier serves only .js, .css and .ico: proxy.ts's matcher skips exactly those (anchored, so /x.css.map still reaches it) and the proxy answers 404 to any other extension, under /_next/static as anywhere, before Next looks for a file (unit and E2E tested).",
+    evidence: [
+      "proxy.ts#const SERVED",
+      "tests/unit/proxy.test.ts#file-extension allow-list",
+      "tests/e2e/headers.spec.ts#files outside the extension allow-list answer the proxy's 404",
+    ],
   },
 
   // V14 Data Protection. Levels and the field inventory are in docs/security/data-classification.md, which also holds
@@ -2006,7 +2026,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "hosting",
     reason:
-      "No cache sits in front of the app locally, signed-in pages are no-store and a missing file answers 404 (tested for /missing.png), but no cache is set to store only expected content types and a production CDN's rules are unverified; production note.",
+      "No cache sits in front of the app locally, signed-in pages are no-store and a missing file answers 404 (tested for /missing.js), but no cache is set to store only expected content types and a production CDN's rules are unverified; production note.",
     evidence: ["tests/e2e/headers.spec.ts#responses the proxy skips carry the fallback CSP and nosniff", "next.config.ts#Signed-in pages must never be cached (ASVS 14.3.2)"],
   },
   "14.2.6": {
@@ -2257,10 +2277,15 @@ export const MATRIX: Record<string, Row> = {
   },
   "16.2.1": {
     status: "gap",
-    cause: "app",
+    cause: "vendor",
     reason:
-      "Convex log lines and audit rows carry a UTC time, requestId, function, actor and decision, but function logs hold no source address and the Next.js server writes no line of its own (a 429 on / or a failed Clerk ban leaves none); Layer 4.",
-    evidence: [LOG_AT, "tests/convex/wrappers.test.ts#deny log line carries the same requestId as the audit row", `${LOGS}#Not logged:`],
+      "Convex lines and audit rows carry UTC time, requestId, function, actor and decision; Next's lines time, event and requestId or target id, proxy refusals a keyed client tag (tested); but Convex function logs hold no source address, which only its access log has, joined by time alone; production note.",
+    evidence: [
+      LOG_AT,
+      "tests/convex/wrappers.test.ts#deny log line carries the same requestId as the audit row",
+      "tests/unit/proxy.test.ts#a 405 writes one line: requestId, event, path, method, client; never the address",
+      `${LOGS}#LendLoop's lines`,
+    ],
   },
   "16.2.2": {
     status: "gap",
@@ -2319,8 +2344,13 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Wrapper denies (validation, business rules, rate limits), n8n signature failures and retention are logged as logging-inventory.md defines, and Convex logs its own validator refusals, but a 429 on / and CSP violations are not logged; Layer 4.",
-    evidence: [`${LOGS}#Security events`, GENERIC_N8N, CONVEX_ECHO],
+      "Wrapper denies (validation, business rules, rate limits), n8n signature failures, retention, a 429 on / and a refused HTTP method are logged as logging-inventory.md defines, and Convex logs its own validator refusals, but CSP violations are not reported or logged (3.4.7); Layer 4.",
+    evidence: [
+      `${LOGS}#Security events`,
+      GENERIC_N8N,
+      CONVEX_ECHO,
+      "tests/unit/proxy.test.ts#a 429 on / writes one line naming the client the limiter counted",
+    ],
   },
   "16.3.4": {
     status: "gap",
@@ -2359,11 +2389,16 @@ export const MATRIX: Record<string, Row> = {
     evidence: [`${SPEC}#The production note names Convex log streams → Datadog.`, `${LOGS}#No separate log system`],
   },
   "16.5.1": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "The UI and error boundaries show fixed text, /n8n/* answers generic bodies (tested), and Convex hides other errors only because REDACT_LOGS_TO_CLIENT is set (carry 1), but the README's next dev shows stack traces in its overlay; production note (next start).",
-    evidence: ["docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"", `${LOGS}#Generic errors to clients (carry 1)`, "app/error.tsx#never error.message", GENERIC_N8N],
+      "The UI and error boundaries show fixed text, /n8n/* answers generic bodies, error responses under next start (the README's run) carry no stack and no page mounts the dev overlay (both tested), and Convex hides other errors because REDACT_LOGS_TO_CLIENT is set (carry 1).",
+    evidence: [
+      "docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"",
+      `${LOGS}#Generic errors to clients (carry 1)`,
+      "app/error.tsx#never error.message",
+      GENERIC_N8N,
+      "tests/e2e/headers.spec.ts#error responses show no stack and no dev overlay",
+    ],
   },
   "16.5.2": {
     status: "owned",
