@@ -13,7 +13,7 @@ Evidence is cited as `path#needle`. Spike probes P5–P17 are in `docs/spike/lay
   - `iss` and `aud`, which must match;
   - `exp`.
 
-  Sources: [Convex's backend source](https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs), P5 and P17. Convex does not check `nbf` (matrix 9.2.1).
+  Sources: [Convex docs](https://docs.convex.dev/auth/advanced/custom-auth), P5 and P17. The algorithm list (RS256 and EdDSA) and the absence of an `nbf` check come from [Convex's backend source](https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs) at `d7c94a2`, which was not matched to the running image (matrix 9.1.2, 9.2.1).
 - **The Next.js server** checks the same cookie through Clerk's middleware to gate signed-in pages (`proxy.ts#await auth.protect()`). Server actions pass the user's own JWT on to Convex (`app/(signed-in)/admin/actions.ts#{ token }`).
 - **Who manages sessions.** Clerk is the only system that holds LendLoop sessions.
   - Google sign-in, through Clerk's shared development OAuth client, only proves identity to Clerk. Clerk then starts its own session with its own lifetime.
@@ -55,6 +55,55 @@ LendLoop deviates on both: 7 days, and no inactivity timeout.
   - sign-out and suspension end the session (next section);
   - Clerk's reverification before sensitive account changes once 10 minutes have passed.
 - **Production.** Clerk Pro, then a lifetime of at most 24 hours (12 for AAL3) and an inactivity timeout of at most 1 hour (15 minutes for AAL3). This is tracked in the production note.
+
+## Sign-in protection
+
+The project controller read these values from the development instance's Clerk Dashboard on 2026-12-03, with the owner's OK. It was a read only, and the dialog was cancelled without saving.
+
+| Page | Setting | Value read |
+|---|---|---|
+| Protect → Sign-in security | Device Trust | Active |
+| | Lock accounts after failed sign-ins | Active: 10 failed attempts allowed, then locked for 1 hour (a time limit; the same applies when a user is locked from the dashboard) |
+| | Prevent user enumeration | Active |
+| User & authentication → Password | Sign-up with password | on |
+| | Add password to account | on |
+| | Reverification with password | on |
+| | Minimum password length | 15 characters |
+| | Reject compromised passwords | on |
+| | Enforce minimum password strength | off |
+| | Password rules (character composition) | none |
+
+README §4 turns bot protection on (`README.md#Bot protection`). It was not read on 2026-12-03.
+
+### How these defend against credential stuffing and brute force
+
+This covers ASVS 6.1.1 and 6.3.1.
+
+- **Credential stuffing.**
+  - Clerk rejects a new or changed password found in HaveIBeenPwned's breach data.
+  - A user whose correct password turns up there must reset it before sign-in completes ([Clerk: passwords](https://clerk.com/docs/guides/secure/password-protection-and-rules)).
+  - A correct stolen password still needs the user's TOTP code or a backup code (see MFA enforcement).
+- **Brute force.**
+  - During sign-in, the lockout counts failed password attempts, password resets, backup-code requests, email and phone codes, and TOTP attempts ([Clerk: lockout](https://clerk.com/docs/guides/secure/user-lockout)). Reverification is not on that list.
+  - After 10 failures the account is locked for an hour.
+  - The 15-character minimum and the breach check rule out short and known passwords.
+- **Enumeration.**
+  - Clerk's bulk protection is always on and rate-limits checking many addresses ([Clerk: user enumeration protection](https://clerk.com/docs/guides/secure/user-enumeration-protection)).
+  - Whether this instance uses the strict level, which hides whether an address has an account, was not recorded: the dashboard row says only "Active".
+  - Clerk's docs cover neither the forgot-password flow nor response timing (matrix 6.3.8).
+- **Composition.** No character rules and no strength score are enforced. Any password of 15 or more characters that isn't breached is accepted (matrix 6.2.5).
+
+### Malicious lockout is not prevented
+
+This is matrix 6.1.1.
+
+- Clerk tracks each user's failed attempts, so the lockout is per account. Anyone who knows an account's email address can lock it with 10 wrong passwords, and can do so again every hour.
+- What bounds the harm:
+  - the lock lifts by itself after an hour;
+  - the attacker gains no access, only blocks sign-in;
+  - bulk enumeration protection rate-limits finding addresses.
+- Bot protection may raise the cost. Whether it covers sign-in attempts was not checked.
+- Choosing lockout settings that weigh this is tracked in the production note.
 
 ## Ending a session
 
@@ -111,8 +160,9 @@ Suspension is how an account is disabled.
 
 ### Users ending their own sessions
 
-- Clerk's account page (user menu, then "Manage account") lists the user's active sessions and signs out any other one. Each sign-out goes through reverification ([Clerk's UI source](https://github.com/clerk/javascript/blob/a1d96f181f0d58d70e0bb2720f30f5bbf2e95a7b/packages/ui/src/components/UserProfile/ActiveDevicesSection.tsx), [Clerk: reverification](https://clerk.com/docs/guides/secure/reverification)).
-- Changing the password offers "sign out of all other devices", checked by default ([Clerk's UI source](https://github.com/clerk/javascript/blob/63864a8a9262f24b15bd4626b1a49f1dbab83989/packages/ui/src/components/UserProfile/PasswordForm.tsx)).
+- Clerk's account page (user menu, then "Manage account") lets the user revoke a session, behind reverification ([Clerk: reverification](https://clerk.com/docs/guides/secure/reverification)).
+- The list of active devices, with sign-out offered for every session but the current one, comes from [Clerk's UI source](https://github.com/clerk/javascript/blob/a1d96f181f0d58d70e0bb2720f30f5bbf2e95a7b/packages/ui/src/components/UserProfile/ActiveDevicesSection.tsx) at `a1d96f1`. That commit was not matched to the build the app loads.
+- Changing the password offers "sign out of all other devices", checked by default. This is from [Clerk's UI source](https://github.com/clerk/javascript/blob/63864a8a9262f24b15bd4626b1a49f1dbab83989/packages/ui/src/components/UserProfile/PasswordForm.tsx) at `63864a8`, also not matched.
 
 ## MFA enforcement
 
@@ -211,5 +261,10 @@ Strength is not enforced the same on every row: the last one reaches Convex with
   - adding or changing an email;
   - reverification by reset code.
 - **No step-up for admin actions yet** (7.5.3; Layer 4). TOTP step-up is unproven (P6 covered only a password user).
-- **No current password on change.** Clerk's password form asks for the current password only when reverification is off. This instance shows a 10-minute reverification window, so a password change within 10 minutes of sign-in asks for nothing more (6.2.3; [Clerk's UI source](https://github.com/clerk/javascript/blob/63864a8a9262f24b15bd4626b1a49f1dbab83989/packages/ui/src/components/UserProfile/PasswordForm.tsx)).
+- **No current password on change.**
+  - Clerk's password form asks for the current password only when reverification is off. This is from Clerk's UI source at `63864a8`, not matched to the running build.
+  - This instance has reverification on: a 10-minute window, and "Reverification with password: on" (read 2026-12-03).
+  - So a password change within 10 minutes of sign-in asks for nothing more (6.2.3).
+- **Malicious lockout is not prevented** (6.1.1; production note).
+- **Clerk's password field is unverified.** That it is masked and allows paste is known only from Clerk's UI source at `f50f48c`, not matched to the running build (6.2.6, 6.2.7). An E2E check of the hosted form is tracked in Layer 4.
 - **No concurrent-session limit** is defined (7.1.2).

@@ -10,12 +10,14 @@ export type Status = "owned" | "inherited" | "gap" | "N/A";
 export type Row = { status: Status; reason: string; evidence: string[] }; // evidence: "path#needle" | "path" | "https://…"
 
 // Vendor sources for V6–V10, each fetched on 2026-12-03 to confirm the claim it backs. Source files are pinned to a
-// commit; the self-hosted Convex image and the Clerk UI build the app loads were not matched to those commits.
+// commit; the self-hosted Convex image and the Clerk UI build the app loads were not matched to those commits, so a
+// reason citing source says so, and no owned or inherited row rests on source alone.
 const CONVEX_AUTH_SRC =
   "https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs";
 const OIDC_VERIFIER_SRC =
   "https://github.com/ramosbugs/openidconnect-rs/blob/b83c7e2d0ed177f6126ae6c60dbda23e1b5bf51b/src/verification/mod.rs";
 const CONVEX_IDENTITY = "https://docs.convex.dev/auth/functions-auth";
+const CONVEX_CUSTOM_AUTH = "https://docs.convex.dev/auth/advanced/custom-auth";
 const CLERK_PASSWORD_INPUT_SRC =
   "https://github.com/clerk/javascript/blob/f50f48cf3c67807c8def30d4a6d29d6c7bf904d2/packages/ui/src/elements/PasswordInput.tsx";
 const CLERK_ACTIVE_DEVICES_SRC =
@@ -28,6 +30,7 @@ const CLERK_SESSION_OPTIONS = "https://clerk.com/docs/guides/secure/session-opti
 const CLERK_REVERIFICATION = "https://clerk.com/docs/guides/secure/reverification";
 const CLERK_PASSWORDS = "https://clerk.com/docs/guides/secure/password-protection-and-rules";
 const CLERK_LOCKOUT = "https://clerk.com/docs/guides/secure/user-lockout";
+const CLERK_ENUMERATION = "https://clerk.com/docs/guides/secure/user-enumeration-protection";
 const CLERK_LINKING = "https://clerk.com/docs/guides/configure/auth-strategies/social-connections/account-linking";
 const CLERK_SOCIAL = "https://clerk.com/docs/nextjs/guides/configure/auth-strategies/social-connections/overview";
 const CLERK_MFA_RECOVERY = "https://clerk.com/docs/guides/secure/mfa-recovery";
@@ -680,8 +683,8 @@ export const MATRIX: Record<string, Row> = {
   "6.1.1": {
     status: "gap",
     reason:
-      "README turns on Clerk's bot protection and MFA is required, but no LendLoop doc states the lockout threshold (Clerk's default for new instances is 10 failures, then 1 hour; not read here) or how malicious lockout is avoided; tracked in Layer 4.",
-    evidence: ["README.md#Bot protection", CLERK_LOCKOUT],
+      "sessions.md now states Clerk's controls and values (Clerk Dashboard, read 2026-12-03: lockout after 10 failures for 1 hour, breach check, MFA), but the lockout counts per account, so anyone who knows an address can lock it hourly: malicious lockout is not prevented; production note.",
+    evidence: ["docs/security/sessions.md#Malicious lockout is not prevented", CLERK_LOCKOUT],
   },
   "6.1.2": {
     status: "gap",
@@ -697,42 +700,44 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.2.1": {
     status: "inherited",
-    reason: "Clerk enforces a minimum length of 15 characters, set in README §4 and recorded on the instance by the spike (2026-12-01).",
-    evidence: [PASSWORD_POLICY, "README.md#Reject compromised passwords"],
+    reason:
+      "Clerk enforces a minimum length of 15 characters (Clerk Dashboard, read 2026-12-03; also recorded by the spike on 2026-12-01, and set by README §4).",
+    evidence: [PASSWORD_POLICY, CLERK_PASSWORDS, "docs/security/sessions.md#Minimum password length"],
   },
   "6.2.2": {
     status: "inherited",
     reason:
-      "Users change their password on Clerk's account page, reached from the user menu LendLoop shows on every signed-in page; Clerk's form runs the update through reverification (Clerk's UI source).",
-    evidence: [CLERK_PASSWORD_FORM_SRC, CLERK_USER_BUTTON, "app/(signed-in)/layout.tsx#<UserButton />"],
+      "Users change their password on Clerk's account page, which the user menu on every signed-in page opens ('Manage account'), and Clerk's prebuilt components put the change behind reverification (Clerk docs).",
+    evidence: [CLERK_USER_BUTTON, CLERK_REVERIFICATION, "app/(signed-in)/layout.tsx#<UserButton />"],
   },
   "6.2.3": {
     status: "gap",
     reason:
-      "Clerk's password form asks for the current password only while reverification is off (Clerk's UI source); this instance shows a 10-minute reverification window, so a change soon after sign-in needs neither (live form not observed); production note.",
+      "Clerk's password form asks for the current password only while reverification is off (from source at 63864a8, not matched to the running build); reverification is on (Clerk Dashboard, read 2026-12-03), so a change soon after sign-in needs neither; production note.",
     evidence: [CLERK_PASSWORD_FORM_SRC, CLERK_REVERIFICATION, "docs/security/sessions.md#No current password on change"],
   },
   "6.2.4": {
     status: "inherited",
     reason:
-      "Clerk rejects a new or changed password found in HaveIBeenPwned's breach corpus (common passwords among them, inferred); the check is on (README §4, recorded in the spike) and the minimum length is 15.",
-    evidence: [PASSWORD_POLICY, CLERK_PASSWORDS],
+      "Clerk rejects a new or changed password found in HaveIBeenPwned's breach corpus (common passwords among them, inferred); the check is on (Clerk Dashboard, read 2026-12-03; README §4) and the minimum length is 15.",
+    evidence: [PASSWORD_POLICY, CLERK_PASSWORDS, "docs/security/sessions.md#Reject compromised passwords"],
   },
   "6.2.5": {
-    status: "gap",
+    status: "inherited",
     reason:
-      "README §4 sets only length and the breach check, and the spike recorded no character-type rule, but Clerk's composition settings on this instance were never read (inherited, unverified); reading and recording them is tracked in Layer 4.",
-    evidence: [PASSWORD_POLICY],
+      "Any composition is allowed: the Clerk Dashboard, read 2026-12-03, shows no password rules and minimum-strength enforcement off, so the only limits are the 15-character minimum and the breach check.",
+    evidence: [CLERK_PASSWORDS, "docs/security/sessions.md#Password rules (character composition)"],
   },
   "6.2.6": {
-    status: "inherited",
-    reason: "Clerk's password field is type=password, masked by default, with a button that shows the whole password (Clerk's UI source).",
+    status: "gap",
+    reason:
+      "Clerk's password field is type=password, masked by default with a show button, but only from source at f50f48c, not matched to the running build, with no doc or probe (inherited, unverified); an E2E check of the hosted form is tracked in Layer 4.",
     evidence: [CLERK_PASSWORD_INPUT_SRC],
   },
   "6.2.7": {
-    status: "inherited",
+    status: "gap",
     reason:
-      "Clerk's password field is a plain type=password input with no paste or copy handler, so paste and password managers work (Clerk's UI source; not observed in a browser).",
+      "Clerk's password field has no paste or copy handler, so paste and password managers should work, but only from source at f50f48c, not matched to the running build, with no doc or probe (inherited, unverified); an E2E check is tracked in Layer 4.",
     evidence: [CLERK_PASSWORD_INPUT_SRC],
   },
   "6.2.8": {
@@ -762,14 +767,14 @@ export const MATRIX: Record<string, Row> = {
   "6.2.12": {
     status: "inherited",
     reason:
-      "Clerk checks every new or changed password against HaveIBeenPwned and rejects a breached one, and makes a user whose correct password turns up there reset it; the check is on (README §4, recorded in the spike).",
-    evidence: [PASSWORD_POLICY, CLERK_PASSWORDS],
+      "Clerk checks every new or changed password against HaveIBeenPwned and rejects a breached one, and makes a user whose correct password turns up there reset it; the check is on (Clerk Dashboard, read 2026-12-03; README §4).",
+    evidence: [PASSWORD_POLICY, CLERK_PASSWORDS, "docs/security/sessions.md#Reject compromised passwords"],
   },
   "6.3.1": {
-    status: "gap",
+    status: "inherited",
     reason:
-      "Clerk's protection runs (bot protection on per README §4; Clerk locks an account after repeated failed passwords and codes), but its settings on this instance were not read and LendLoop documents none (6.1.1); tracked in Layer 4.",
-    evidence: ["README.md#Bot protection", CLERK_LOCKOUT],
+      "The controls sessions.md documents are on (Clerk Dashboard, read 2026-12-03): a lockout after 10 failed attempts for 1 hour, counting passwords, codes and TOTP (Clerk docs), the breach check, and MFA on every user sign-in.",
+    evidence: [CLERK_LOCKOUT, CLERK_PASSWORDS, "docs/security/sessions.md#How these defend against credential stuffing and brute force", "README.md#Require multi-factor authentication"],
   },
   "6.3.2": {
     status: "owned",
@@ -819,8 +824,8 @@ export const MATRIX: Record<string, Row> = {
   "6.3.8": {
     status: "gap",
     reason:
-      "Clerk's sign-in names a missing account (form_identifier_not_found) unless its enumeration protection is on, and that setting and the sign-up and reset answers were not read or probed here (inherited, unverified); tracked in Layer 4.",
-    evidence: [CLERK_FAPI_ERRORS, "docs/spike/layer0-results.md#P8"],
+      "Clerk's enumeration protection is active (Clerk Dashboard, read 2026-12-03), but whether at the strict level, which hides that an account exists, was not recorded (Layer 4), and Clerk documents neither the reset flow nor timing (production note).",
+    evidence: [CLERK_ENUMERATION, "docs/security/sessions.md#Prevent user enumeration"],
   },
   "6.4.1": {
     status: "gap",
@@ -916,8 +921,8 @@ export const MATRIX: Record<string, Row> = {
   "6.6.3": {
     status: "gap",
     reason:
-      "Clerk counts failed email codes toward its account lockout (Clerk docs), but this instance's lockout values were not read (6.1.1) and the attempts allowed per code are undocumented (inherited, unverified); tracked in Layer 4.",
-    evidence: [CLERK_LOCKOUT],
+      "Clerk's lockout is on (10 failures, 1 hour; Clerk Dashboard, read 2026-12-03) and counts email codes and resets during sign-in (Clerk docs), but reverification codes are not listed as counted (inherited, unverified); tracked in the production note.",
+    evidence: [CLERK_LOCKOUT, "docs/security/sessions.md#Lock accounts after failed sign-ins"],
   },
   "6.6.4": {
     status: "N/A",
@@ -943,8 +948,8 @@ export const MATRIX: Record<string, Row> = {
   "6.8.2": {
     status: "gap",
     reason:
-      "Convex verifies the signature of every Clerk JWT with keys from Clerk's discovery document (Convex source), but how Clerk checks Google's assertions is undocumented and untested (inherited, unverified); tracked in the production note.",
-    evidence: [CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#Could not verify OIDC token claim"],
+      "Convex validates every Clerk JWT against the JWKS from Clerk's discovery (Convex docs; source at d7c94a2, not matched to the running image), but how Clerk checks Google's assertions is undocumented and untested (inherited, unverified); production note.",
+    evidence: [CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#Could not verify OIDC token claim"],
   },
   "6.8.3": { status: "N/A", reason: "No SAML anywhere: Clerk's tokens are JWTs and Google sign-in is OAuth.", evidence: [] },
   "6.8.4": {
@@ -978,8 +983,8 @@ export const MATRIX: Record<string, Row> = {
   "7.2.1": {
     status: "inherited",
     reason:
-      "Tokens are checked only on servers: Convex verifies every Clerk JWT on each call (signature, iss, aud, exp; Convex source, P5, P17), and the Next server gates pages through Clerk's middleware; no browser check decides access.",
-    evidence: [AUD_CONVEX, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#P5", "proxy.ts#await auth.protect()"],
+      "Tokens are checked only on servers: Convex validates every Clerk JWT on each call (Convex docs, P5, P17; detail from source at d7c94a2, not matched to the running image), and the Next server gates pages through Clerk's middleware.",
+    evidence: [AUD_CONVEX, CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#P5", "proxy.ts#await auth.protect()"],
   },
   "7.2.2": {
     status: "inherited",
@@ -1031,8 +1036,8 @@ export const MATRIX: Record<string, Row> = {
   "7.4.3": {
     status: "inherited",
     reason:
-      "Clerk's password form offers to sign out all other devices, checked by default, and its account page lists active sessions and signs out any other one, after an MFA change too (Clerk's UI source); the user menu is on every signed-in page.",
-    evidence: [CLERK_PASSWORD_FORM_SRC, CLERK_ACTIVE_DEVICES_SRC, CLERK_USER_BUTTON, "app/(signed-in)/layout.tsx#<UserButton />"],
+      "Clerk's account page revokes the user's other sessions behind reverification (Clerk docs), after an MFA change too, and its password form offers to sign out other devices, checked by default (source at 63864a8, not matched to the running build).",
+    evidence: [CLERK_REVERIFICATION, CLERK_USER_BUTTON, CLERK_PASSWORD_FORM_SRC, CLERK_ACTIVE_DEVICES_SRC, "app/(signed-in)/layout.tsx#<UserButton />"],
   },
   "7.4.4": {
     status: "owned",
@@ -1046,12 +1051,8 @@ export const MATRIX: Record<string, Row> = {
   "7.4.5": {
     status: "owned",
     reason:
-      "An admin ends one user's sessions by suspending them: the flag stops their tokens at once and the Clerk ban revokes the sessions (owner decision 2026-12-02); there is no end-all-sessions control, and a direct admin.suspendUser call skips the ban (Layer 4).",
-    evidence: [
-      "tasks/todo.md#Covered in Layer 1 by account suspension through the Clerk ban",
-      "app/(signed-in)/admin/actions.ts#users.banUser",
-      "tests/e2e/flows.spec.ts#suspension locks the user out",
-    ],
+      "Covers ending an individual user's sessions: suspension (the Convex flag stops their tokens at once) plus the Clerk ban (revokes their sessions), by owner decision 2026-12-02; LendLoop has no all-users termination, and a direct admin.suspendUser call skips the ban (Layer 4).",
+    evidence: ["tasks/todo.md#Covered in Layer 1 by account suspension through the Clerk ban", "app/(signed-in)/admin/actions.ts#users.banUser", "tests/e2e/flows.spec.ts#suspension locks the user out"],
   },
   "7.5.1": {
     status: "gap",
@@ -1062,8 +1063,8 @@ export const MATRIX: Record<string, Row> = {
   "7.5.2": {
     status: "inherited",
     reason:
-      "Clerk's account page lists the user's active sessions and signs out any other one behind reverification (Clerk's UI source), which asks again once 10 minutes have passed since the last sign-in or reverification (Clerk docs).",
-    evidence: [CLERK_ACTIVE_DEVICES_SRC, CLERK_REVERIFICATION],
+      "Clerk's account page lets users revoke their sessions behind reverification, which asks again once 10 minutes have passed (Clerk docs), so it shows them; its active-devices list is from source at a1d96f1, not matched to the running build.",
+    evidence: [CLERK_REVERIFICATION, CLERK_USER, CLERK_ACTIVE_DEVICES_SRC],
   },
   "7.5.3": {
     status: "gap",
@@ -1194,38 +1195,38 @@ export const MATRIX: Record<string, Row> = {
   "9.1.1": {
     status: "inherited",
     reason:
-      "Convex verifies every Clerk JWT's signature with the keys from Clerk's OIDC discovery before accepting its claims (Convex source; P17's refusal names the check); the step-up token is not built (Layer 4).",
-    evidence: [CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#Could not verify OIDC token claim", "convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN"],
+      "Convex validates each Clerk JWT against the JWKS from Clerk's OIDC discovery before accepting its claims (Convex docs; P17's refusal names the signature check; source at d7c94a2, not matched to the running image); the step-up token is Layer 4.",
+    evidence: [CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#Could not verify OIDC token claim", "convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN"],
   },
   "9.1.2": {
-    status: "inherited",
+    status: "gap",
     reason:
-      "Convex's OIDC verifier allows only RS256 and EdDSA, both asymmetric, so 'none' and HMAC key confusion are refused (Convex source), and Clerk's tokens pass it (P5); the step-up token, HMAC by design, is Layer 4.",
+      "Convex's OIDC verifier allows only RS256 and EdDSA, refusing 'none' and HMAC key confusion, but only from source at d7c94a2, not matched to the running image, and Convex's docs don't say (inherited, unverified); production note: check the deployed Convex.",
     evidence: [CONVEX_AUTH_SRC, OIDC_VERIFIER_SRC, "docs/spike/layer0-results.md#P5"],
   },
   "9.1.3": {
     status: "inherited",
     reason:
-      "Keys come only from the issuer set in auth.config.ts: Convex fetches that issuer's discovery document and verifies against that key set (Convex source; header keys such as jku are not consulted, inferred); the step-up token is Layer 4.",
-    evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN", CONVEX_AUTH_SRC],
+      "Keys come only from the issuer set in auth.config.ts: Convex needs that domain's discovery and JWKS routes and an exact iss match (Convex docs; source at d7c94a2, not matched to the running image, uses no header key); step-up token: Layer 4.",
+    evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN", CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC],
   },
   "9.2.1": {
     status: "gap",
     reason:
-      "Convex refuses a Clerk JWT past its exp (P17: refused 5 s after it), but its OIDC verifier never checks nbf (Convex source; openidconnect has no nbf check), tracked in the production note; the step-up token is Layer 4.",
+      "Convex refuses a Clerk JWT past exp (P17: refused 5 s after), but its OIDC verifier has no nbf check (source at d7c94a2 and openidconnect b83c7e2, not matched to the running image); production note: an upstream nbf check, or confirm hosted Convex.",
     evidence: ["docs/spike/layer0-results.md#P17", CONVEX_AUTH_SRC, OIDC_VERIFIER_SRC],
   },
   "9.2.2": {
     status: "gap",
     reason:
-      "Convex takes any JWT from Clerk's issuer with aud 'convex', and LendLoop adds only the sts check; that no other Clerk token type (such as a JWT template) carries that audience was not checked (inherited, unverified); Layer 4, as is the step-up token.",
+      "Convex takes any JWT from Clerk's issuer with aud 'convex', and LendLoop adds only the sts check; that no other Clerk token type (such as a JWT template) carries that audience was not checked (inherited, unverified); listing them is tracked in Layer 4.",
     evidence: [AUD_CONVEX, "convex/lib/authz.ts#isActiveSession"],
   },
   "9.2.3": {
     status: "inherited",
     reason:
-      "Convex accepts only tokens whose aud is 'convex', the applicationID in auth.config.ts (Convex source requires the match; P5: a token without it got NoAuthProvider); the step-up token's binding is Layer 4.",
-    evidence: [AUD_CONVEX, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#No auth provider found matching the given token"],
+      "Convex accepts only tokens whose aud equals the applicationID 'convex' in auth.config.ts (Convex docs; P5: a token without it got NoAuthProvider; source at d7c94a2 agrees, not matched to the running image); step-up token: Layer 4.",
+    evidence: [AUD_CONVEX, CONVEX_CUSTOM_AUTH, "docs/spike/layer0-results.md#No auth provider found matching the given token", CONVEX_AUTH_SRC],
   },
   "9.2.4": {
     status: "inherited",
@@ -1274,8 +1275,8 @@ export const MATRIX: Record<string, Row> = {
   "10.3.1": {
     status: "inherited",
     reason:
-      "Convex, the resource server, accepts only tokens whose aud is 'convex', the applicationID in auth.config.ts (Convex source requires the match; P5: a token without that aud got NoAuthProvider).",
-    evidence: [AUD_CONVEX, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#No auth provider found matching the given token"],
+      "Convex, the resource server, accepts only tokens whose aud equals the applicationID 'convex' in auth.config.ts (Convex docs; P5: a token without it got NoAuthProvider; source at d7c94a2 agrees, not matched to the running image).",
+    evidence: [AUD_CONVEX, CONVEX_CUSTOM_AUTH, "docs/spike/layer0-results.md#No auth provider found matching the given token", CONVEX_AUTH_SRC],
   },
   "10.3.2": {
     status: "owned",
@@ -1332,14 +1333,14 @@ export const MATRIX: Record<string, Row> = {
   "10.5.3": {
     status: "gap",
     reason:
-      "Convex finds Clerk's keys through the configured issuer's discovery document and requires each token's iss to match (Convex source), but how Clerk loads Google's metadata is undocumented (inherited, unverified); tracked in the production note.",
-    evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN", CONVEX_AUTH_SRC],
+      "Convex requires each token's iss to equal the configured domain and finds keys through its discovery (Convex docs; source at d7c94a2, not matched to the running image), but how Clerk loads Google's metadata is undocumented (inherited, unverified); production note.",
+    evidence: ["convex/auth.config.ts#CLERK_JWT_ISSUER_DOMAIN", CONVEX_CUSTOM_AUTH, CONVEX_AUTH_SRC],
   },
   "10.5.4": {
     status: "gap",
     reason:
-      "Convex requires aud to equal its applicationID 'convex' (Convex source; P5), but whether Clerk checks the aud of Google's ID tokens against its client ID is undocumented (inherited, unverified); tracked in the production note.",
-    evidence: [AUD_CONVEX, CONVEX_AUTH_SRC, "docs/spike/layer0-results.md#P5"],
+      "Convex requires aud to equal its applicationID 'convex' (Convex docs; P5), but whether Clerk checks the aud of Google's ID tokens against its client ID is undocumented (inherited, unverified); tracked in the production note.",
+    evidence: [AUD_CONVEX, CONVEX_CUSTOM_AUTH, "docs/spike/layer0-results.md#P5"],
   },
   "10.5.5": { status: "N/A", reason: "No OIDC back-channel logout is used: LendLoop receives no logout token from Clerk or anyone else.", evidence: [] },
   "10.6.1": { status: "N/A", reason: "LendLoop is not an OpenID provider: Clerk issues the identity tokens, and Google runs its own provider (spec §7).", evidence: [NOT_AS] },
