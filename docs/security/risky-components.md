@@ -6,7 +6,7 @@ Evidence is cited as `path#needle`. What was read off the running stack and the 
 
 ## Update and remediation time frames
 
-These apply to every third-party component: npm packages (direct and transitive), container images, and the Clerk script the browser loads. Time is counted from the day an advisory is published.
+These apply to every third-party component: npm packages (direct and transitive), container images, and the Clerk script the browser loads. Time is counted from the day LendLoop detects the advisory, and detection lags publication (below): by up to a week for npm packages and up to a month for images and the Clerk script. Counting from publication would need an advisory feed watched daily, which does not exist yet (Layer 4).
 
 | Severity (the advisory's CVSS rating) | Patched, mitigated or removed within |
 |---|---|

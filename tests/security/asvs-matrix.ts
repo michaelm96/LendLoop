@@ -1831,7 +1831,7 @@ export const MATRIX: Record<string, Row> = {
   "14.2.4": {
     status: "gap",
     reason:
-      "Retention, minimal payloads, log hygiene and access rules run as data-classification.md sets them (tested), but its encryption rules are not met: the Convex and Postgres volumes are unencrypted and every hop inside compose is plain (12.3.x); production note.",
+      "Retention, minimal payloads and access rules run as data-classification.md sets them (tested) and its logging rule only in part (Convex echoes refused arguments), but the Convex and Postgres volumes are unencrypted and compose hops are plain; production note, Layer 4.",
     evidence: [`${DC}#Where the rules are not met locally`, NO_PII_LOGS, "tests/unit/compose-retention.test.ts#retention outside Convex"],
   },
   "14.2.5": {
@@ -1890,7 +1890,7 @@ export const MATRIX: Record<string, Row> = {
   "14.3.3": {
     status: "gap",
     reason:
-      "LendLoop's code writes no browser storage and the Convex client keeps results in memory, but Clerk's script keeps a bot-protection token and a persistent 26-character visitor id in localStorage beside its session cookies (E2E storage state); production note.",
+      "LendLoop's code writes no browser storage and the Convex client keeps results in memory, but Clerk's script keeps a bot-protection token and what is inferred to be a persistent visitor id in localStorage beside its session cookies (E2E storage state); production note.",
     evidence: [`${DC}#Browser storage after sign-in`],
   },
 
@@ -2063,9 +2063,9 @@ export const MATRIX: Record<string, Row> = {
   // V16 Security Logging and Error Handling. docs/security/logging-inventory.md is the inventory (16.1.1) and holds
   // carries 1, 2, 18 and 23. LendLoop's function log lines live only in the backend's bounded log window.
   "16.1.1": {
-    status: "owned",
+    status: "gap",
     reason:
-      "logging-inventory.md covers each layer (Next.js, Convex's function logs, the audit table, container output, n8n's run data and event log, Clerk, the browser): what is logged, its format, where it goes, its use, who can read it and how long it is kept.",
+      "logging-inventory.md gives each layer's events, format, place, use, readers and retention (Next.js, Convex's function logs, the audit table, container output, n8n, the browser), but what Clerk records and how long it keeps it was not checked; Layer 4.",
     evidence: [`${LOGS}#Summary`, `${LOGS}#Observed on the running stack (2026-12-03)`],
   },
   "16.2.1": {

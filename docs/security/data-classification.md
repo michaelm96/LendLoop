@@ -12,7 +12,7 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 |---|---|
 | **Public** | Shown to anyone: the name and category of live, available tools on `/`, and the app's own pages and files. |
 | **Internal** | Shown only to signed-in parties or the operator: loans, tool details, roles, flags, automation events, audit rows, and identifiers (Convex ids, Clerk user ids, `tokenIdentifier`). An identifier names no one by itself, but it links records to one person, so erasure lists where identifiers stay. |
-| **Personal** | Identifies or describes a person: email, display name, and free text an admin writes about a person or listing (suspension and removal reasons). Clerk's profile data, and the persistent visitor id Clerk's script keeps in the browser. |
+| **Personal** | Identifies or describes a person: email, display name, and free text an admin writes about a person or listing (suspension and removal reasons). Clerk's profile data, and the value Clerk's script keeps as `__clerk_protect_pid`, inferred from its name and shape to be a persistent visitor id. |
 | **Secret** | Grants access: keys, passwords and their hashes, TOTP secrets, session and dev-browser tokens, Clerk's bot-protection token, request nonces before use. |
 
 ### Rules per level
@@ -23,12 +23,14 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 | At rest, database level | None needed. | The host's volume encryption. | Encrypted at rest (volume or provider encryption). | An encrypted store (n8n encrypts its credentials; a vault in production, ASVS 13.3.1). |
 | Integrity | Convex transactions. | Convex transactions; HMAC-signed when it crosses between Convex and n8n. | As Internal. | As Internal; the HMAC keys are what make the signatures checkable. |
 | Retention | While listed. | The retention table below. | The retention table; anonymized after 365 days without activity, or on request. | Until rotated (`docs/security/secrets-and-rotation.md`). |
-| Logging | May be logged. | Ids, actions and categorical reasons may be logged. | Never in a log line or an audit row, except where this doc names it (n8n's failed runs, admin-written reasons). | Never logged in any form, hashed or masked included. |
+| Logging | May be logged. | Ids, actions and categorical reasons may be logged. | Never in a log line or an audit row. Known exceptions: n8n's failed runs, admin-written reasons, the n8n owner's own email in n8n's event log, and whatever a caller puts in arguments Convex's validator refuses (Convex echoes them). | Never logged in any form, hashed or masked included. |
 | Who may read the logs that hold it | The operator. | The operator (Convex admin key). | The operator only; n8n's failed runs only the n8n owner. | Not applicable: never logged. |
 | Shown to | Anyone. | The parties and admins, as `docs/security/authorization.md` sets. | The person, and the systems that mail them (n8n, the mail server). Admins and other users see display names, never an email. | Nobody; each service holds its own. |
 | Privacy measures | None needed. | Pseudonymous ids in logs; the outbox stores references only. | Minimal payloads (below); email in no DTO (`convex/lib/dto.ts#Email is in no DTO`); anonymization. | Not applicable. |
 
-**Where the rules are not met locally** (matrix 14.2.4): the Convex volume and Postgres are not encrypted at rest, and every hop inside compose is plain HTTP or SMTP (matrix 12.3.x). Both are tracked in the production note.
+**Where the rules are not met locally** (matrix 14.2.4):
+- The Convex volume and Postgres are not encrypted at rest, and every hop inside compose is plain HTTP or SMTP (matrix 12.3.x). Both are tracked in the production note.
+- The logging rules hold for LendLoop's own lines, not for everything the stack logs. Convex echoes the arguments of a call its validator refuses, so an admin's free-text reason sent with one stray field lands in the function log (matrix 16.2.5, Layer 4). Convex's own snapshot import puts an upload token in the URL, which the backend's access log records (below).
 
 ## Field inventory
 
@@ -62,7 +64,7 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 |---|---|---|---|---|---|
 | Session JWT (`__session` cookie) | Secret; its `email` and `name` claims are Personal and only base64url-encoded, readable by anyone holding the token (claims in P5: `docs/spike/layer0-results.md#The session-token claim names were`) | The browser (script-readable, P7); sent to Next.js and Convex. | The user's own scripts; Next.js; Convex. | Next.js, Convex, Clerk. | 60 s (P17), refreshed by Clerk's script. |
 | `__clerk_db_jwt` (dev instances only), `__client_uat`, `clerk_active_context` | Secret, Internal, Internal | Browser cookies on LendLoop's origin. | The page's scripts. | Clerk. | Until sign-out or expiry. |
-| Clerk's localStorage: `__clerk_environment`, `__clerk_protect_st:<host>`, `__clerk_protect_pid` | Public (the instance's public settings), Secret (a bot-protection token), Personal (a 26-character visitor id) | The browser. | The page's scripts. | Clerk. | Until sign-out's Clear-Site-Data, which covers the whole origin (14.3.1 below). |
+| Clerk's localStorage: `__clerk_environment`, `__clerk_protect_st:<host>`, `__clerk_protect_pid` | Public (the instance's public settings), Secret (a bot-protection token), Personal (a 26-character id, inferred to be a persistent visitor id) | The browser. | The page's scripts. | Clerk. | Until sign-out's Clear-Site-Data, which covers the whole origin (14.3.1 below). |
 | Clerk's account data: email, name, password hash, TOTP secret, backup codes, sessions, devices | Personal, Secret | Clerk. | Clerk; the operator through the Clerk dashboard. | Google, for Google sign-in. | Until the user is deleted in Clerk. |
 | Notification payload | Personal | In flight, Convex to n8n (below). | n8n. | n8n, then the mail server. | Not stored by Convex. |
 | Overdue list | Personal | In flight, Convex to n8n. | n8n. | n8n, then the mail server. | Not stored by Convex. |
