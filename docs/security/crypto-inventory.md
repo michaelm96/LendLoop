@@ -122,6 +122,7 @@ Closure task C6's layout was tried on a separate compose project (`lendloop-c6`)
   - Both stored verifiers, `n8n`'s and `postgres`'s, read `SCRAM-SHA-256$100000`.
   - With `scram_iterations=600000`, both verifiers read `SCRAM-SHA-256$600000`, and n8n then failed to start: "iteration count 600000 exceeds scramMaxIterations of 100000", from its pg client (pg 8.21.0, lib/crypto/sasl.js, read in the image). n8n's database settings pass no `scramMaxIterations`.
   - On the earlier layout, where `n8n` is the bootstrap superuser, `ALTER ROLE n8n NOSUPERUSER` (in a transaction, rolled back) failed: "The bootstrap superuser must have the SUPERUSER attribute." Hence the migration's new cluster.
+- **Rotating n8n's password:** psql's `\password n8n`, re-setting the same value, made a new verifier (its digest changed) that read `SCRAM-SHA-256$100000`, and n8n started and logged in again after a restart.
 - **The migration's commands**, by hand: the dump listed the data of `workflow_entity`, `credentials_entity` and `user`, the restore as `n8n` succeeded, and afterwards n8n kept its owner account (`showSetupOnFirstLoad` false), 3 workflows and 3 credentials, and refused an unsigned notify request with 401.
 - **n8n 3.4.1:**
   - With `N8N_PUBLIC_API_DISABLED` and `N8N_PUBLIC_API_SWAGGERUI_DISABLED`: `/api/v1/docs/` answered 404; creating an API key answered 404; `/api/v1/workflows` answered 401 without a session and 200 with the editor's session cookie. /api/v1/openapi.yml answered 200 without sign-in: n8n's source mounts it whatever these settings say.
