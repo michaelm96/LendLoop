@@ -5,8 +5,11 @@ import { EDGE_ADDRESSES, REFUSED_ADDRESSES } from "../fixtures/addresses";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 
 // Freeze only Date so exact timestamps are deterministic; convex-test still needs real setTimeout.
+// Start before every date a test sets: convex-test's transaction clock never runs backwards, so a
+// start at the real clock would pin later, earlier-dated setSystemTime calls to the real "now".
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(Date.UTC(2026, 10, 1));
 });
 
 afterEach(() => {
