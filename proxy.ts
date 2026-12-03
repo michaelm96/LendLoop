@@ -14,10 +14,12 @@ const isProtected = createRouteMatcher([
 
 // ASVS 4.1.4: pages take GET, HEAD and OPTIONS, and POST only as a server action (Next-Action). TRACE never gets here:
 // Next can't build a WHATWG Request for it and answers 500 itself.
+// Allow leaves POST out: a page takes it only with Next-Action, so it isn't a method a client can use on its own.
 const ALLOW = "GET, HEAD, OPTIONS";
 // ASVS 13.4.7: the only file types the web tier serves: build output and the favicon. The matcher below skips exactly
-// these, so any other extension that reaches the proxy is refused before Next looks for a file.
-const SERVED = /\.(?:js|css|ico)$/i;
+// these, so any other extension that reaches the proxy is refused before Next looks for a file. next dev also serves
+// source maps for its chunks, which DevTools fetch; production builds emit none, so .map stays refused there.
+const SERVED = process.env.NODE_ENV === "development" ? /\.(?:js|css|ico|map)$/i : /\.(?:js|css|ico)$/i;
 
 const text = (status: number, body: string, headers: Record<string, string> = {}) =>
   new NextResponse(body, { status, headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", ...headers } });

@@ -616,11 +616,12 @@ export const MATRIX: Record<string, Row> = {
   "3.7.5": {
     status: "owned",
     reason:
-      "As browser-features.md states, every page warns (role=status) when the browser has no SecurityPolicyViolationEvent and stays silent in a current browser (E2E tested with the event deleted); for the features a page can't detect, the documented behaviour is no warning.",
+      "As browser-features.md states, every page warns (role=status) without SecurityPolicyViolationEvent or structuredClone, its stand-in for 'strict-dynamic' with stated limits, and is silent in a current browser (E2E tested); for features a page can't detect, the documented behaviour is no warning.",
     evidence: [
-      "components/BrowserSupportBanner.tsx#SecurityPolicyViolationEvent",
+      "components/BrowserSupportBanner.tsx#structuredClone",
       "tests/e2e/csp.spec.ts#a browser without SecurityPolicyViolationEvent sees the warning; a current one doesn't",
-      "docs/security/browser-features.md#The one check: CSP support",
+      "tests/e2e/csp.spec.ts#a browser without structuredClone sees the warning",
+      "docs/security/browser-features.md#Limits of the stand-ins",
     ],
   },
 
@@ -629,8 +630,9 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Pages, /signed-out and the proxy's 404, 405 and 429 send charset=utf-8 (tested), JSON needs none and no SVG is served, but Next.js sends RSC and server-action payloads as text/x-component and its TRACE 500 as text/plain, with no charset, and Convex's were not all checked; production note.",
+      "Pages, /signed-out, the proxy's 404, 405 and 429 (tested) and Convex's text bodies (observed) carry charset=utf-8, and JSON needs none, but Next.js sends RSC and server-action payloads as text/x-component, and its TRACE 500 and unknown-action 400 as text/plain, with no charset; production note.",
     evidence: [
+      OBSERVED,
       "app/signed-out/route.ts#text/html; charset=utf-8",
       "proxy.ts#\"Content-Type\": \"text/plain; charset=utf-8\"",
       "tests/e2e/headers.spec.ts#files outside the extension allow-list answer the proxy's 404",
@@ -1936,8 +1938,12 @@ export const MATRIX: Record<string, Row> = {
   "13.4.3": {
     status: "inherited",
     reason:
-      "No web server in the stack lists a directory: on next start /public/, /_next/ and /_next/static/ answer 404 once Next drops the trailing slash (E2E tested), and n8n's /assets/, Mailpit's /dist/ and Convex's /static/ answer 404 (observed).",
-    evidence: ["tests/e2e/headers.spec.ts#no directory listing for /public/, /_next/ or /_next/static/", OBSERVED],
+      "Next's static server refuses directories, and on next start /public/, /_next/ and /_next/static/ answer 404 (E2E tested); n8n's /assets/, Mailpit's /dist/, Convex's /static/ and the dashboard's /_next/ answer 404 too (observed); a production front was not checked.",
+    evidence: [
+      "node_modules/next/dist/server/serve-static.js#We don't allow directories to be read",
+      "tests/e2e/headers.spec.ts#no directory listing for /public/, /_next/ or /_next/static/",
+      OBSERVED,
+    ],
   },
   "13.4.4": {
     status: "gap",
@@ -1963,7 +1969,7 @@ export const MATRIX: Record<string, Row> = {
   "13.4.7": {
     status: "owned",
     reason:
-      "The web tier serves only .js, .css and .ico: proxy.ts's matcher skips exactly those (anchored, so /x.css.map still reaches it) and the proxy answers 404 to any other extension, under /_next/static as anywhere, before Next looks for a file (unit and E2E tested).",
+      "Only .js, .css and .ico files are served (next dev adds .map): the matcher skips exactly those and the proxy 404s any other extension, decoded, under /_next/static too (unit and E2E tested). It doesn't judge a path with no extension; public/ is gone, so no such file is served.",
     evidence: [
       "proxy.ts#const SERVED",
       "tests/unit/proxy.test.ts#file-extension allow-list",
@@ -2279,11 +2285,12 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Convex lines and audit rows carry UTC time, requestId, function, actor and decision; Next's lines time, event and requestId or target id, proxy refusals a keyed client tag (tested); but Convex function logs hold no source address, which only its access log has, joined by time alone; production note.",
+      "Convex lines and audit rows carry UTC time, requestId, function, actor and decision; Next's admin lines the acting admin's subject, proxy refusals a requestId and a keyed tag of a client-settable x-forwarded-for hop (tested); Convex function logs hold no source address; production note.",
     evidence: [
       LOG_AT,
       "tests/convex/wrappers.test.ts#deny log line carries the same requestId as the audit row",
       "tests/unit/proxy.test.ts#a 405 writes one line: requestId, event, path, method, client; never the address",
+      "tests/app/admin-actions.test.ts#Who acted, though Convex never answered",
       `${LOGS}#LendLoop's lines`,
     ],
   },
@@ -2344,7 +2351,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Wrapper denies (validation, business rules, rate limits), n8n signature failures, retention, a 429 on / and a refused HTTP method are logged as logging-inventory.md defines, and Convex logs its own validator refusals, but CSP violations are not reported or logged (3.4.7); Layer 4.",
+      "Wrapper denies, n8n signature failures, retention, a 429 on / and a refused HTTP method are logged as logging-inventory.md defines, and Convex logs its own validator refusals, but CSP violations (3.4.7), the proxy's extension 404s and TRACE (Next's own 500) leave no LendLoop line; Layer 4.",
     evidence: [
       `${LOGS}#Security events`,
       GENERIC_N8N,

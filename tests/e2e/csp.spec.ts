@@ -39,6 +39,17 @@ test("a browser without SecurityPolicyViolationEvent sees the warning; a current
   await current.close();
 });
 
+// structuredClone stands in for 'strict-dynamic' (Safari before 15.4 has the event but ignores 'strict-dynamic').
+// page.goto, not openApp: the check needs only hydration, and Clerk's script may itself need structuredClone.
+test("a browser without structuredClone sees the warning", async ({ browser }) => {
+  const context = await browser.newContext();
+  await context.addInitScript(() => delete (window as { structuredClone?: unknown }).structuredClone);
+  const page = await context.newPage();
+  await page.goto("/");
+  await expect(page.getByRole("status").filter({ hasText: /missing security features LendLoop relies on/ })).toBeVisible();
+  await context.close();
+});
+
 test("Clerk's account modal opens without violations", async ({ browser }) => {
   const context = await browser.newContext({ storageState: statePath("lender") });
   const page = await context.newPage();

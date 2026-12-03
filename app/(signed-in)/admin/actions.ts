@@ -20,14 +20,18 @@ type ConvexStep = (token: string, userId: Id<"users">) => Promise<Result<{ clerk
 async function convexThenClerk(userId: unknown, op: "ban" | "unban", convex: ConvexStep): Promise<AdminActionResult> {
   // Server action arguments come straight from the client: check the types before anything else.
   if (typeof userId !== "string") return skipped("INVALID_INPUT");
-  const token = await (await auth()).getToken();
+  const session = await auth();
+  const token = await session.getToken();
   if (!token) return skipped("UNAUTHENTICATED");
+  // Who acted: the session's Clerk user id, under the key Convex's own lines use (ASVS 16.2.1). It is there even when
+  // the Convex call throws, which leaves no Convex result to read the admin's Convex id from.
+  const subject = session.userId;
   let r: Awaited<ReturnType<ConvexStep>>;
   try {
     r = await convex(token, userId as Id<"users">);
   } catch (e) {
     const code = codeOf(e); // queries deny by throwing ConvexError({ code })
-    if (code === undefined) log("error", "admin.action.failed", { op, userId, error: e instanceof Error ? e.name : typeof e });
+    if (code === undefined) log("error", "admin.action.failed", { op, userId, subject, error: e instanceof Error ? e.name : typeof e });
     return skipped(code);
   }
   if (!r.ok) return skipped(r.code);
@@ -35,11 +39,11 @@ async function convexThenClerk(userId: unknown, op: "ban" | "unban", convex: Con
   try {
     const { users } = await clerkClient();
     await (op === "ban" ? users.banUser(r.data.clerkUserId) : users.unbanUser(r.data.clerkUserId));
-    log("info", op === "ban" ? "clerk.ban.done" : "clerk.unban.done", { op, userId }); // the Convex id only, no PII
+    log("info", op === "ban" ? "clerk.ban.done" : "clerk.unban.done", { op, userId, subject }); // ids only, no PII
     return { ok: true, clerk: "done" };
   } catch (e) {
     // The Convex change stands: the user is already locked out of (or back into) LendLoop. No PII in the line.
-    log("error", "clerk.ban.failed", { op, userId, error: e instanceof Error ? e.name : typeof e });
+    log("error", "clerk.ban.failed", { op, userId, subject, error: e instanceof Error ? e.name : typeof e });
     return { ok: true, clerk: "failed" };
   }
 }

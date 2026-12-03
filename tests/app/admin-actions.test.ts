@@ -15,7 +15,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("@clerk/nextjs/server", () => ({
-  auth: async () => ({ getToken: h.getToken }),
+  auth: async () => ({ getToken: h.getToken, userId: ADMIN }),
   clerkClient: async () => ({ users: { banUser: h.banUser, unbanUser: h.unbanUser } }),
 }));
 vi.mock("convex/nextjs", () => ({ fetchMutation: h.fetchMutation, fetchQuery: h.fetchQuery }));
@@ -26,6 +26,7 @@ const TOKEN = "session-token";
 const USER_ID = "k57abc123users";
 const REASON = "harassment of a lender";
 const CLERK_ID = "user_FROM_CONVEX";
+const ADMIN = "user_ACTING_ADMIN"; // the session's Clerk user id: the "subject" Convex's own lines carry
 const CLERK_ERR = "Clerk exploded with user_FROM_CONVEX in the message";
 
 const fnName = (mock: { mock: { calls: unknown[][] } }, i = 0) =>
@@ -83,7 +84,7 @@ describe("Clerk success log lines", () => {
     const lines = infoLines();
     expect(lines).toHaveLength(1);
     const line = JSON.parse(lines[0]);
-    expect(line).toEqual({ at: expect.any(String), level: "info", event, op, userId: USER_ID });
+    expect(line).toEqual({ at: expect.any(String), level: "info", event, op, userId: USER_ID, subject: ADMIN });
     expect(lines[0]).not.toContain(CLERK_ID);
     expect(lines[0]).not.toContain(REASON);
     expect(lines[0]).not.toContain(TOKEN);
@@ -127,7 +128,7 @@ describe("suspendUserAction", () => {
     const lines = logLines();
     expect(lines).toHaveLength(1);
     const line = JSON.parse(lines[0]);
-    expect(line).toMatchObject({ level: "error", event: "clerk.ban.failed", op: "ban", userId: USER_ID });
+    expect(line).toMatchObject({ level: "error", event: "clerk.ban.failed", op: "ban", userId: USER_ID, subject: ADMIN });
     expect(lines[0]).not.toContain(CLERK_ID);
     expect(lines[0]).not.toContain(REASON);
     expect(lines[0]).not.toContain("exploded");
@@ -148,6 +149,10 @@ describe("suspendUserAction", () => {
     expect(JSON.stringify(r)).not.toContain("secret");
     expectNoClerk();
     expect(logLines().join("\n")).not.toContain("secret detail");
+    // Who acted, though Convex never answered: the session's subject, the key Convex's own lines use.
+    expect(logLines().map((l: string) => JSON.parse(l))).toEqual([
+      { at: expect.any(String), level: "error", event: "admin.action.failed", op: "ban", userId: USER_ID, subject: ADMIN, error: "Error" },
+    ]);
   });
 
   it.each([

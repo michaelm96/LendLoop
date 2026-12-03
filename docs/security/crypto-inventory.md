@@ -50,13 +50,14 @@ Read-only reads and probes against the local compose stack and a `next dev` serv
     - TRACE on `/` answered 404.
     - `/assets` redirected (301) to `/assets/`, which answered 404, so no listing.
 - **Postgres 17:** role `n8n` has `rolsuper` true. Its password verifier is SCRAM-SHA-256 with 4,096 iterations (`scram_iterations` is 4,096). `ssl` is off.
-- **Convex backend:** `/version` answered `unknown`. Its responses carry no `Server` or version header. TRACE answered 405 on both the API and the HTTP-actions port, and so did PUT and DELETE on `/api/query`. `/static/` answered 404. The container's admin-key script runs `generate_key` with `INSTANCE_NAME` and `INSTANCE_SECRET`.
-- **Convex dashboard:** sends `X-Powered-By: Next.js`. TRACE on `/` answered 200 with its normal page, which did not echo a probe header.
+- **Convex backend:** `/version` answered `unknown`. Its responses carry no `Server` or version header. TRACE answered 405 on both the API and the HTTP-actions port, and so did PUT and DELETE on `/api/query`. `/static/` answered 404. Every response with a body was `text/plain; charset=utf-8` (`/version`, `/`, the HTTP-actions port's 404) or `application/json` (the API's 400s, query and action answers, `/api/sync` without an upgrade, the `/n8n/*` 401). The bodiless 404, 405 and `OPTIONS` answers carried no `Content-Type`. The container's admin-key script runs `generate_key` with `INSTANCE_NAME` and `INSTANCE_SECRET`.
+- **Convex dashboard:** sends `X-Powered-By: Next.js`. TRACE on `/` answered 200 with its normal page, which did not echo a probe header. `/_next/` and `/_next/static/` redirected (308) to the path without the slash, which answered 404, so no listing.
 - **Mailpit v1.34.1:** `/api/v1/info` reports `"Version":"v1.34.1"`, and the URL path /api/v1/swagger.json answered 200, both without sign-in. TRACE answered 405. `/dist/` and `/api/` answered 404, so no listing.
 - **Next.js, LendLoop's app, on `next dev`:**
   - The URL paths /.git/HEAD, /.git/config, /.env, /.env.local, /package.json and /next.config.ts answered 404.
   - `/.git/`, `/public/`, `/_next/` and `/_next/static/` redirected (308) to the path without the slash, which answered 404, so no listing.
   - TRACE on `/` and `/tools` answered 500 with an error page that did not echo a probe header.
+  - On `next start`: TRACE answered 500 `Internal Server Error` and a POST with an unknown `Next-Action` answered 400 `Invalid Server Action request.`, both as `text/plain` with no charset.
   - No `X-Powered-By` header.
   - The installed client bootstrap (`node_modules/next/dist/client/app-bootstrap.js#const version = "16.4.6"`) exposes that version to every page as `window.next.version`, in production builds too.
 - **File modes in this checkout:** `.env` is `-rw-------` (`scripts/gen-secrets.sh#chmod 600 .env`). `.env.local`, made by copying the example as README §2 says, is `-rw-r--r--`, readable by every local user.

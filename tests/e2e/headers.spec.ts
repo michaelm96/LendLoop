@@ -103,6 +103,7 @@ test("OPTIONS on a page answers 204 with Allow", async ({ request }) => {
     const res = await request.fetch(path, { method: "OPTIONS", maxRedirects: 0 });
     expect(res.status(), path).toBe(204);
     expect(res.headers()["allow"]).toBe(ALLOW);
+    expectBaselineHeaders(res.headers());
   }
 });
 
@@ -110,7 +111,7 @@ test("OPTIONS on a page answers 204 with Allow", async ({ request }) => {
 test("TRACE is refused and echoes nothing", async ({ request }) => {
   for (const path of PAGES) {
     const res = await request.fetch(path, { method: "TRACE", headers: { "x-trace-probe": "echo-marker-7f3a" } });
-    expect(res.status(), path).toBeGreaterThanOrEqual(400);
+    expect(res.status(), path).toBe(500);
     expect(await res.text()).not.toContain("echo-marker-7f3a");
   }
 });
@@ -130,6 +131,7 @@ test("files outside the extension allow-list answer the proxy's 404", async ({ r
     expect(res.status(), path).toBe(404);
     expect(res.headers()["content-type"]).toBe("text/plain; charset=utf-8");
     expect(await res.text()).toBe("Not Found");
+    expectBaselineHeaders(res.headers());
     noncePolicy(res);
   }
 });

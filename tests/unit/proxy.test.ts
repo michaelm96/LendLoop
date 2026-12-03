@@ -93,6 +93,18 @@ describe("file-extension allow-list", () => {
   );
 });
 
+describe("next dev", () => {
+  it("serves its chunks' source maps; every other refusal stands, and other environments stay strict", async () => {
+    vi.resetModules();
+    vi.stubEnv("NODE_ENV", "development");
+    const dev = (await import("../../proxy")).default as unknown as typeof proxy;
+    expect(await dev(req("/_next/static/chunks/a._.js.map"))).toBeUndefined();
+    for (const path of ["/x.bak", "/x.zip", "/x%2Ebak"]) expect((await dev(req(path)))!.status).toBe(404);
+    expect((await dev(req("/", "PUT")))!.status).toBe(405);
+    expect((await proxy(req("/_next/static/chunks/a._.js.map")))!.status).toBe(404); // loaded under NODE_ENV=test
+  });
+});
+
 describe("matcher", () => {
   const runs = (url: string) => unstable_doesMiddlewareMatch({ config, url });
 
