@@ -43,6 +43,17 @@ const constIn = (path: string, name: string): number => {
 // Every value compose sets for `key` (quotes dropped), as in tests/unit/compose-retention.test.ts.
 const composeValues = (key: string) => [...COMPOSE.matchAll(new RegExp(`^\\s+${key}: ("[^"]*"|\\S+)`, "gm"))].map((m) => m[1].replace(/^"(.*)"$/, "$1"));
 const notSet = (key: string, label: string) => (composeValues(key).length === 0 && !COMPOSE.includes(key) ? label : `${key} is set`);
+// The runner container also takes settings from its launcher config's env-overrides, so a runner setting is "not set"
+// only when neither compose nor that file sets it.
+type RunnerConfig = { "task-runners": { "runner-type": string; "env-overrides"?: Record<string, string> }[] };
+const RUNNERS = JSON.parse(read("infra/n8n/n8n-task-runners.json")) as RunnerConfig;
+const notSetForRunners = (key: string, label: string) => {
+  const set = RUNNERS["task-runners"].filter((r) => key in (r["env-overrides"] ?? {})).map((r) => r["runner-type"]);
+  return set.length > 0 ? `${key} is set for the ${set.join(", ")} runner` : notSet(key, label);
+};
+// The backoff's spread, from both ends of every step: retryDelay at rand 0 and just under 1.
+const jitter = () =>
+  `±${same(BACKOFF_MS.flatMap((ms, i) => [1 - retryDelay(i + 1, 0) / ms, retryDelay(i + 1, 1 - Number.EPSILON) / ms - 1]).map((x) => Math.round(x * 1000) / 10))} %`;
 
 const n = (x: number) => x.toLocaleString("en-US");
 const secs = (ms: number) => `${n(ms / 1000)} s`;
@@ -75,10 +86,10 @@ const PINS: Record<string, () => string> = {
   "Convex → n8n webhook | Request timeout": () => secs(FETCH_TIMEOUT_MS),
   "Convex → n8n webhook | Attempts per notification": () => String(MAX_ATTEMPTS),
   "Convex → n8n webhook | Backoff after a failed attempt": () => BACKOFF_MS.map(dur).join(", "),
-  "Convex → n8n webhook | Backoff jitter": () => `±${Math.round((1 - retryDelay(1, 0) / BACKOFF_MS[0]) * 100)} %`,
+  "Convex → n8n webhook | Backoff jitter": jitter,
   "Convex → n8n webhook | Attempt lease": () => secs(LEASE_MS),
   "Convex → n8n webhook | Send lease": () => secs(SEND_LEASE_MS),
-  "Convex → n8n webhook | Attempts started": () => (sweepMinutes() === 1 ? `${SWEEP_BATCH} a minute` : `${SWEEP_BATCH} every ${sweepMinutes()} minutes`),
+  "Convex → n8n webhook | Attempts started": () => (sweepMinutes() === 1 ? `at most ${SWEEP_BATCH} a minute` : `at most ${SWEEP_BATCH} every ${sweepMinutes()} minutes`),
   "Convex → n8n webhook | Body limit at n8n": () => `${n(payloadMiB() * 1_048_576)} bytes`,
   "Convex → n8n webhook | Freshness window at n8n": () => `±${secs(n8nWindow())}`,
   "n8n → Convex /n8n/* | Request timeout": () => (httpNodes.some((x) => "timeout" in ((x.parameters.options ?? {}) as object)) ? "a node sets a timeout" : secs(n8nHttpDefault())),
@@ -98,8 +109,8 @@ const PINS: Record<string, () => string> = {
   "n8n | Concurrent production executions": () => notSet("N8N_CONCURRENCY_PRODUCTION_LIMIT", "not set (no limit)"),
   "n8n | Execution timeout": () =>
     Object.values(WORKFLOWS).some((w) => "executionTimeout" in w.settings) ? "a workflow sets one" : notSet("EXECUTIONS_TIMEOUT", "not set (no timeout)"),
-  "n8n → task runners | Concurrent tasks per runner": () => notSet("N8N_RUNNERS_MAX_CONCURRENCY", "not set (n8n default)"),
-  "n8n → task runners | Task timeout": () => notSet("N8N_RUNNERS_TASK_TIMEOUT", "not set (n8n default)"),
+  "n8n → task runners | Concurrent tasks per runner": () => notSetForRunners("N8N_RUNNERS_MAX_CONCURRENCY", "not set (n8n default)"),
+  "n8n → task runners | Task timeout": () => notSetForRunners("N8N_RUNNERS_TASK_TIMEOUT", "not set (n8n default)"),
   "n8n → Postgres | Pool size": () => notSet("DB_POSTGRESDB_POOL_SIZE", "not set (n8n default)"),
   "n8n → Postgres | Connection timeout": () => notSet("DB_POSTGRESDB_CONNECTION_TIMEOUT", "not set (n8n default)"),
   "Postgres | Max connections": () => notSet("max_connections", "not set (Postgres default)"),
@@ -196,5 +207,12 @@ describe("connections.md settings are pinned to their sources", () => {
   it("control: a setting compose sets is not reported as not set", () => {
     expect(notSet("N8N_PAYLOAD_SIZE_MAX", "not set")).toBe("N8N_PAYLOAD_SIZE_MAX is set");
     expect(notSet("N8N_NO_SUCH_SETTING", "not set")).toBe("not set");
+    expect(notSetForRunners("NODE_FUNCTION_ALLOW_BUILTIN", "not set")).toBe("NODE_FUNCTION_ALLOW_BUILTIN is set for the javascript runner");
+    expect(notSetForRunners("N8N_PAYLOAD_SIZE_MAX", "not set")).toBe("N8N_PAYLOAD_SIZE_MAX is set");
+  });
+
+  it("control: the jitter pin reads both ends of every backoff step", () => {
+    expect(jitter()).toBe("±10 %");
+    expect(retryDelay(5, 1 - Number.EPSILON) / BACKOFF_MS[4]).toBeCloseTo(1.1);
   });
 });

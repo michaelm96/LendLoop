@@ -85,7 +85,7 @@ LendLoop runs its own keys through the key lifecycle of [NIST SP 800-57 Part 1 R
 | Cryptoperiod (5.3) | Set per secret by its blast radius, in "Rotation schedule" below. |
 | Key change (8.2.3) | Re-keying by the cut-over in "Rotating the signing keys": a new key under the same key ID. A previous-key window is a Layer 4 item. |
 | Suspended (7.3) | Not used. A key in doubt is treated as compromised. |
-| Deactivated (7.4) | At once on rotation. With no previous-key window, the old key verifies nothing once both sides hold the new one, so it goes from active straight to destroyed. |
+| Deactivated (7.4) | At once on rotation. With no previous-key window, the old key verifies nothing once both sides hold the new one, so the rotation deactivates it and destroys it (below) in the same step. |
 | Compromised (7.5, 5.5) | Rotate at once and follow "Revocation" below. A compromised `N8N_ENCRYPTION_KEY` means the migration described there. |
 | Destroyed (7.6, 8.3.4) | For the HMAC keys, rotation overwrites the old value in every working place: step 1 deletes the `.env` lines, `npx convex env set` replaces the Convex value, and the credential re-import replaces n8n's. For the other secrets, the steps in the table above replace the value in `.env` and in the containers that read it; `INSTANCE_SECRET` has no tested rotation. Copies outside those places, such as backups of `.env`, `pg_dump` files and Convex snapshot exports, keep the old key until they are deleted, so delete them with the rotation. Whether Convex or n8n keeps a replaced value anywhere internally is not documented and was not checked. |
 

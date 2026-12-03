@@ -1535,6 +1535,7 @@ export const MATRIX: Record<string, Row> = {
       `${INV}#review the whole inventory at each monthly update round`,
       `${INV}#Settling it needs a read of the running image's source (matrix 11.1.2).`,
       INV_CONVEX,
+      `${INV}#Supply-chain hashes and signatures`,
       "tests/unit/crypto-inventory.test.ts#every cryptographic call is in a docs/security/crypto-inventory.md row that cites its file",
     ],
   },
@@ -1542,10 +1543,12 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "crypto-inventory.test.ts finds every Node or Web Crypto call, crypto import, openssl command and n8n Crypto node in LendLoop's code, scripts and workflows, and fails on one no inventory row lists; dependencies and platform images are not scanned (Layer 4).",
+      "crypto-inventory.test.ts fails on a new file or a new kind of crypto call (an API, a Web Crypto method, an n8n Crypto node's action and algorithm) in LendLoop's code, scripts and workflows that the inventory doesn't list; dependencies, platform images and YAML aren't scanned (Layer 4).",
     evidence: [
       "tests/unit/crypto-inventory.test.ts#every cryptographic call is in a docs/security/crypto-inventory.md row that cites its file",
       "tests/unit/crypto-inventory.test.ts#control: a call in a file no inventory row cites fails",
+      "tests/unit/crypto-inventory.test.ts#control: a new Web Crypto method in a cited file fails",
+      "tests/unit/crypto-inventory.test.ts#control: a new n8n Crypto node action or algorithm in a cited workflow fails",
       `${INV}#An automated discovery over dependencies and images is a Layer 4 item`,
     ],
   },
@@ -1817,9 +1820,11 @@ export const MATRIX: Record<string, Row> = {
   "13.1.1": {
     status: "owned",
     reason:
-      "connections.md lists every connection LendLoop makes or accepts, with protocol, purpose and who picks the destination, the third parties Clerk's CSP permits, setup-time registries and telemetry left on, says what wasn't traced, and that no user-supplied destination is connected to.",
+      "connections.md lists each connection LendLoop makes or accepts, with protocol, purpose and who picks the destination, including Clerk's Account Portal, Google sign-in, Clerk's emails and the third parties Clerk's CSP permits, says what wasn't traced, and that no user-given destination is used.",
     evidence: [
       "docs/security/connections.md#Communication needs",
+      "docs/security/connections.md#Clerk's Account Portal",
+      "docs/security/connections.md#Clerk, as the OAuth client, completes the Google sign-in.",
       "docs/security/connections.md#No destination comes from a user.",
       "convex/lib/outbox.ts#u.hostname === \"n8n\"",
     ],
@@ -2141,9 +2146,10 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "connections.md lists every resource-heavy function with its defence and why no Convex response outlasts its consumer's timeout, but two scans are unbounded: the overdue list's (carry 28) and the anonymous tools.listPublic's; both Layer 4.",
+      "connections.md lists every resource-heavy function with its defence, but three are unbounded: the overdue scan (carry 28), the anonymous tools.listPublic scan, and the admin's Clerk-ban retry, which a bucket on that path would close; Layer 4.",
     evidence: [
       "docs/security/connections.md#Resource-heavy functionality",
+      "convex/admin.ts#export const confirmSuspended = adminQuery",
       "docs/automation.md#The overdue scan is unbounded (carry 28).",
       "convex/tools.ts#shortcut: scans newest-first until 100 qualify",
     ],
@@ -2251,6 +2257,8 @@ export const MATRIX: Record<string, Row> = {
     evidence: [
       "eslint.config.mjs#eqeqeq: [\"error\", \"always\"]",
       "eslint.config.mjs#processor: n8nCodeNodes",
+      "tests/unit/eslint-workflows.test.ts#a loose == or != in a Code node fails eqeqeq, naming the node",
+      "tests/unit/workflow-exports.test.ts#typeValidation: \"strict\"",
       ".github/workflows/ci.yml#npm run lint",
       "tsconfig.json#\"strict\": true",
       "convex/lib/routeFields.ts#strict positive checks",
