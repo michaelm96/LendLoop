@@ -102,10 +102,13 @@ const clerkCodes = (e: unknown): string[] => {
 // (raw, with the page's URL). A plain Map, not a WeakMap: the fixtures read it after closing the context.
 const violations = new Map<BrowserContext, string[]>();
 
+// The app's origin, from the config's baseURL. test.info() throws outside a test (global setup).
+const appOrigin = () => new URL(test.info().project.use.baseURL!).origin;
+
 // The context's violations on the app's own pages, as `csp-violation <directive> <blockedURI>`. Pages on other origins
 // (Clerk's hosted sign-in has its own CSP) aren't ours to test.
 export function cspViolations(context: BrowserContext): string[] {
-  const app = new URL(test.info().project.use.baseURL!).origin;
+  const app = appOrigin();
   return (violations.get(context) ?? []).flatMap((line) => {
     const at = line.lastIndexOf(" on ");
     return new URL(line.slice(at + 4)).origin === app ? [line.slice(0, at)] : [];
@@ -121,6 +124,7 @@ export async function flushedCspViolations(page: Page): Promise<string[]> {
   return cspViolations(page.context());
 }
 
+let clients = 0;
 const withTestingToken = new WeakSet<BrowserContext>();
 export async function openApp(page: Page, path = "/"): Promise<void> {
   const context = page.context();
@@ -137,6 +141,20 @@ export async function openApp(page: Page, path = "/"): Promise<void> {
     context.on("console", (msg) => {
       if (msg.text().startsWith("csp-violation ")) seen.push(msg.text());
     });
+    // Each browser context is a separate client for the per-IP limit on `/`: the limiter trusts x-forwarded-for by
+    // design (lib/publicLimit.ts), and production overwrites it at the edge. Global setup runs alone, before any test,
+    // and has no test info, so it keeps the shared bucket. The address is unique across worker processes (pid).
+    let origin: string | null = null;
+    try {
+      origin = appOrigin();
+    } catch {}
+    if (origin) {
+      const ip = `2001:db8::${(process.pid >>> 16).toString(16)}:${(process.pid & 0xffff).toString(16)}:${(++clients).toString(16)}`;
+      await context.route(
+        (url) => url.origin === origin && url.pathname === "/",
+        (route) => route.continue({ headers: { ...route.request().headers(), "x-forwarded-for": ip } }),
+      );
+    }
   }
   await page.goto(path);
   await clerk.loaded({ page });
