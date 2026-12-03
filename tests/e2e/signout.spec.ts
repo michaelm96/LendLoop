@@ -1,11 +1,11 @@
-// Sign-out clears client storage (ASVS 14.3.1): Clerk's afterSignOutUrl (app/layout.tsx) sends both sign-out buttons
-// to /signed-out, whose Clear-Site-Data and full page load drop what the signed-in pages left in the browser. Tests run
-// in file order; the signout role belongs to this file alone.
+// Sign-out clears client storage (ASVS 14.3.1). The user menu's sign-out reaches /signed-out through Clerk's
+// afterSignOutUrl (app/layout.tsx); the suspended panel's SignOutButton only through its own redirectUrl prop
+// (components/EnsureUser.tsx), as it defaults to "/". /signed-out's Clear-Site-Data and full page load drop what the
+// signed-in pages left in the browser. Tests run in file order; the signout role belongs to this file alone.
 import { execFileSync } from "node:child_process";
 import { clerk } from "@clerk/testing/playwright";
 import { test, expect, type Page, type Response } from "@playwright/test";
-import { api } from "../../convex/_generated/api";
-import { clerkApi, convexAs, flushedCspViolations, openApp, runUser, signIn, statePath, tokenOf } from "./harness";
+import { clerkApi, flushedCspViolations, openApp, runUser, signIn, statePath } from "./harness";
 
 type Marked = { __heapMarker?: number };
 
@@ -35,7 +35,7 @@ const operator = (fn: string, args: object) =>
   execFileSync("npx", ["convex", "run", fn, JSON.stringify(args)], { stdio: ["ignore", "ignore", "inherit"] });
 
 test("signing out from the user menu clears site data and the page can't come back", async ({ browser }) => {
-  test.setTimeout(180_000); // waits out the session token (60 s) and may wait for a fresh TOTP window
+  test.setTimeout(90_000); // may wait for a fresh TOTP window
   const context = await browser.newContext();
   const page = await context.newPage();
   expect(await signIn(page, "signout")).toEqual({ ok: true, sessionStatus: "active", task: null });
@@ -49,7 +49,7 @@ test("signing out from the user menu clears site data and the page can't come ba
   });
   expect(await page.evaluate(() => caches.keys())).toEqual(["e2e"]);
   const sessionId = await page.evaluate(() => window.Clerk.session!.id);
-  const token = await tokenOf(page);
+  expect((await clerkApi().sessions.getToken(sessionId)).jwt).toBeTruthy(); // control: it mints before sign-out
 
   const loads = signedOutLoads(page);
   await page.locator(".cl-userButtonTrigger").click();
@@ -62,21 +62,18 @@ test("signing out from the user menu clears site data and the page can't come ba
   expect(await page.evaluate(() => caches.keys())).toEqual([]);
   // Observed: single-session sign-out removes the session from the client, so Clerk reports "removed", not "ended".
   expect((await clerkApi().sessions.getSession(sessionId)).status).toBe("removed");
+  // Revoked (7.4.1): Clerk mints no new token for the session. Observed: 404 resource_not_found, "Session not found".
+  // Residual: a token captured before sign-out stays valid until its exp, up to 60 s (spike P17).
+  const refused = { status: 404, errors: [{ code: "resource_not_found" }] };
+  await expect(clerkApi().sessions.getToken(sessionId)).rejects.toMatchObject(refused);
 
-  // Back to /listings (the meta refresh replaced /signed-out in history): no cached copy comes back; it loads again and
-  // the proxy sends the signed-out browser to Clerk's hosted sign-in.
+  // Back to /listings (inferred: the meta refresh replaced /signed-out in history): a fresh round trip to the server,
+  // which sends the signed-out browser to Clerk's hosted sign-in. Playwright runs Chromium without bfcache, and with no
+  // HTTP cache while routes are registered, so this says nothing about bfcache or the "cache" directive.
   await page.goBack();
   await page.waitForURL((u) => u.pathname === "/sign-in");
   await expect(page.getByRole("navigation", { name: "Main" })).toHaveCount(0);
   expect(await flushedCspViolations(page)).toEqual([]);
-
-  // The token taken before sign-out stops working at its exp (60 s lifetime), and Clerk mints no new one (7.4.1).
-  const { exp } = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()) as { exp: number };
-  await new Promise((r) => setTimeout(r, Math.max(0, exp * 1000 + 2000 - Date.now())));
-  // Observed: Convex refuses it at the platform, before our wrappers run, as a plain Error whose message is the
-  // platform's JSON (spike P17), not our ConvexError({ code: "UNAUTHENTICATED" }).
-  const refused = '{"code":"Unauthenticated","message":"Could not verify OIDC token claim.';
-  await expect(convexAs(token).query(api.users.me, {})).rejects.toThrow(refused);
   await context.close();
 });
 
