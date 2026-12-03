@@ -522,12 +522,15 @@ describe("passes (R75): a full delete step runs again in the same run, up to RET
   // m-5: a hand-run pass below 1, fractional or NaN counts as pass 1, so a run still stops at maxPasses.
   it.each([[-5], [NaN], [1.5]])("a hand-run pass of %s counts as pass 1: the next pass is scheduled as pass 2", async (pass) => {
     const w = await world();
-    await bulk(w.t, 501, (db) => row.reminder(db, w, old));
-    vi.setSystemTime(RUN);
-    await w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at: RUN, pass });
-    const scheduled = await w.t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
-    expect(scheduled.map((f) => f.args[0]).filter((a) => a?.runId === "run-p")).toEqual([expect.objectContaining({ step: "reminders", pass: 2 })]);
-    await w.t.finishAllScheduledFunctions(() => {});
+    try {
+      await bulk(w.t, 501, (db) => row.reminder(db, w, old));
+      vi.setSystemTime(RUN);
+      await w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at: RUN, pass });
+      const scheduled = await w.t.run((ctx) => ctx.db.system.query("_scheduled_functions").collect());
+      expect(scheduled.map((f) => f.args[0]).filter((a) => a?.runId === "run-p")).toEqual([expect.objectContaining({ step: "reminders", pass: 2 })]);
+    } finally {
+      await w.t.finishAllScheduledFunctions(() => {});
+    }
     expect(await count(w.t, "reminders")).toBe(0);
     expect(backlog()).toEqual([]);
   });
@@ -547,21 +550,27 @@ describe("passes (R75): a full delete step runs again in the same run, up to RET
   // I-2: the test above shows the run still ends; this one shows the missing pass was read as 1, not as a later pass.
   it("a step with no pass schedules its re-run as pass 2", async () => {
     const w = await world();
-    await bulk(w.t, 501, (db) => row.reminder(db, w, old));
-    vi.setSystemTime(RUN);
-    await w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at: RUN });
-    expect((await scheduledPasses(w.t)).filter((a) => a.step === "reminders").map((a) => a.pass)).toEqual([2]);
-    await w.t.finishAllScheduledFunctions(() => {});
+    try {
+      await bulk(w.t, 501, (db) => row.reminder(db, w, old));
+      vi.setSystemTime(RUN);
+      await w.t.mutation(internal.retention.step, { step: "reminders", counts, runId: "run-p", at: RUN });
+      expect((await scheduledPasses(w.t)).filter((a) => a.step === "reminders").map((a) => a.pass)).toEqual([2]);
+    } finally {
+      await w.t.finishAllScheduledFunctions(() => {});
+    }
   });
 
   // I-3: the cron's entry is pass 1, so a full first step schedules pass 2 (not a later pass).
   it("retention.run is pass 1: a full loans pass schedules loans pass 2", async () => {
     const w = await world();
-    await bulk(w.t, 501, (db) => db.insert("loans", { ...LOAN(w.toolId, w.users), status: "returned", closedAt: old }));
-    vi.setSystemTime(RUN);
-    await w.t.mutation(internal.retention.run, {});
-    expect((await scheduledPasses(w.t)).map((a) => [a.step, a.pass])).toEqual([["loans", 2]]);
-    await w.t.finishAllScheduledFunctions(() => {});
+    try {
+      await bulk(w.t, 501, (db) => db.insert("loans", { ...LOAN(w.toolId, w.users), status: "returned", closedAt: old }));
+      vi.setSystemTime(RUN);
+      await w.t.mutation(internal.retention.run, {});
+      expect((await scheduledPasses(w.t)).map((a) => [a.step, a.pass])).toEqual([["loans", 2]]);
+    } finally {
+      await w.t.finishAllScheduledFunctions(() => {});
+    }
   });
 
   // A2-M1 (ASVS 2.2.1, 14.2.7): a non-finite `at` would turn every cutoff into NaN.

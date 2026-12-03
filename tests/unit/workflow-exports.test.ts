@@ -802,13 +802,14 @@ describe("signed bodies n8n sends (n2c-1)", () => {
   }
 });
 
+const report = async (data: Json) => {
+  const [out] = await runNode(wf(ERRORS), "Sign report", { input: [{ json: data }] });
+  const r = parseSigned(String(out.json.body), { now: NOW, keyId: "n2c-1", fields: ROUTES["automation-errors"] });
+  expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+  return { out, r: r as Extract<typeof r, { ok: true }> };
+};
+
 describe("Sign report (errors)", () => {
-  const report = async (data: Json) => {
-    const [out] = await runNode(wf(ERRORS), "Sign report", { input: [{ json: data }] });
-    const r = parseSigned(String(out.json.body), { now: NOW, keyId: "n2c-1", fields: ROUTES["automation-errors"] });
-    expect(r.ok, r.ok ? "" : r.reason).toBe(true);
-    return { out, r: r as Extract<typeof r, { ok: true }> };
-  };
   it("never sends the error message or stack (they may hold PII)", async () => {
     const { out } = await report(ERROR_DATA);
     const all = JSON.stringify(out.json);
@@ -1083,20 +1084,31 @@ describe("character classes, shared with convex/lib/validation.ts", () => {
     expect(missed).toEqual([]);
   });
 
-  // The node's own replacement, as the node runs it: BAD with its flags, then the same trim and code-point slice. The
-  // test above takes a unit alone and without `g`; this one covers the line feed (not FORBIDDEN, but refused by a
-  // single-line field), the `g` flag (every match, not the first), adjacent bad units and surrogate pairs (ASVS 16.3.4).
-  it("Sign report's replacement turns a string of every bad shape into one Convex accepts, and keeps a valid pair", () => {
-    const d = declared(ERRORS, "Sign report", "BAD")!;
-    const BAD = new RegExp(d.source, d.flags);
+  // Runs the real Sign report node (not a copy of its pipeline) on every bad shape: BAD with its flags, the trim and the
+  // code-point slice are all the node's own. Proves each field comes out as the exact string below and that Convex's
+  // cleanText accepts it (ASVS 16.3.4). Known gap, a Layer 4 item: NFC expansion ("\u0958".repeat(100) grows to 200 code
+  // points under NFC) is not covered, so cleanText can still refuse a field the node accepted.
+  it("Sign report's real node cleans every bad shape to the exact string Convex's cleanText accepts", async () => {
     let refused = "";
     for (let u = 0; u <= 0xffff; u++) if (FORBIDDEN.test(String.fromCharCode(u))) refused += String.fromCharCode(u);
     const emoji = "\u{1F600}"; // one valid surrogate pair
-    const input = `a${refused}b\n\rc\u0000\u0001d${emoji}e\uD800f\uDC00g\uD83D`;
-    const out = [...String(input).replace(BAD, "").trim()].slice(0, 100).join("");
-    expect(out).toBe(`abcd${emoji}efg`);
-    expect(cleanText(out, { multiline: false, min: 1, max: 100 })).toBe(out);
-    expect([FORBIDDEN.test(out), LONE_SURROGATE.test(out)]).toEqual([false, false]);
-    expect(out).toContain(emoji);
+    const input = `a${refused}b\n\rc\u0000\u0001d${emoji}e\uD800f\uDC00g\uD800${emoji}\uDC00h\uD83D${emoji.repeat(150)}`; // over the 100 cap, so the slice counts code points
+    const { r } = await report({
+      execution: { id: "   ", error: { name: "\u3000\u3000TypeError\u3000" }, lastNodeExecuted: "\u00A0" },
+      workflow: { name: input },
+    });
+    expect(r.payload).toEqual({
+      workflow: `abcd${emoji}efg${emoji}h${emoji.repeat(90)}`,
+      executionId: "unknown",
+      node: "unknown",
+      errorClass: "TypeError",
+    });
+    for (const f of ["workflow", "executionId", "node", "errorClass"]) {
+      const v = String(r.payload[f]);
+      expect(cleanText(v, { multiline: false, min: 1, max: 100 }), f).toBe(v);
+    }
+    const w = String(r.payload.workflow);
+    expect([FORBIDDEN.test(w), LONE_SURROGATE.test(w)]).toEqual([false, false]);
+    expect(r.env.eventId).toBe("err-unknown");
   });
 });
