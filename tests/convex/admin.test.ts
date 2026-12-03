@@ -244,10 +244,12 @@ const DENY: Record<Exclude<Caller, "admin">, string> = {
 };
 type Client = ReturnType<typeof caller>;
 type Fx = { ids: Ids; toolId: Id<"tools"> };
-const ADMIN_FNS: { fn: string; action: string; kind: "query" | "mutation"; invoke: (c: Client, fx: Fx) => Promise<unknown> }[] = [
+// What a query returns to the admin: the positive control that the grid's admin row really ran the handler.
+const PAGED = expect.objectContaining({ page: expect.any(Array), isDone: expect.any(Boolean), continueCursor: expect.any(String) });
+const ADMIN_FNS: { fn: string; action: string; kind: "query" | "mutation"; shape?: unknown; invoke: (c: Client, fx: Fx) => Promise<unknown> }[] = [
   { fn: "removeListing", action: "admin.tools.remove", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.removeListing, { toolId: fx.toolId, reason: "spam" }) },
-  { fn: "listLoans", action: "admin.loans.list", kind: "query", invoke: (c) => c.query(api.admin.listLoans, PAGE) },
-  { fn: "listUsers", action: "admin.users.list", kind: "query", invoke: (c) => c.query(api.admin.listUsers, PAGE) },
+  { fn: "listLoans", action: "admin.loans.list", kind: "query", shape: PAGED, invoke: (c) => c.query(api.admin.listLoans, PAGE) },
+  { fn: "listUsers", action: "admin.users.list", kind: "query", shape: PAGED, invoke: (c) => c.query(api.admin.listUsers, PAGE) },
   {
     fn: "setTrustedLender",
     action: "admin.users.setTrusted",
@@ -256,7 +258,8 @@ const ADMIN_FNS: { fn: string; action: string; kind: "query" | "mutation"; invok
   },
   { fn: "suspendUser", action: "admin.users.suspend", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.suspendUser, { userId: fx.ids.owner, reason: "spam" }) },
   { fn: "unsuspendUser", action: "admin.users.unsuspend", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.unsuspendUser, { userId: fx.ids.b2 }) },
-  { fn: "confirmSuspended", action: "admin.users.confirmSuspended", kind: "query", invoke: (c, fx) => c.query(api.admin.confirmSuspended, { userId: fx.ids.b2 }) },
+  { fn: "confirmSuspended", action: "admin.users.confirmSuspended", kind: "query", shape: { clerkUserId: expect.any(String), suspended: true }, invoke: (c, fx) => c.query(api.admin.confirmSuspended, { userId: fx.ids.b2 }) },
+  { fn: "automationHealth", action: "admin.automation_health", kind: "query", shape: { pending: expect.any(Number), dead: expect.any(Number), recent: expect.any(Array) }, invoke: (c) => c.query(api.admin.automationHealth, {}) },
 ];
 
 describe.each(ADMIN_FNS)("admin.$fn by caller", (f) => {
@@ -274,7 +277,7 @@ describe.each(ADMIN_FNS)("admin.$fn by caller", (f) => {
         expect(await p).toMatchObject({ ok: true });
         expect(await rowsFor(t, f.action)).toEqual([expect.objectContaining({ actor: "user", actorId: ids.admin, decision: "allow" })]);
       } else {
-        expect(await p).toBeTruthy();
+        expect(await p).toEqual(f.shape);
       }
       return;
     }
@@ -543,6 +546,161 @@ describe("admin.listLoans", () => {
     for (let i = 0; i < 51; i++) await seedLoan(t, drill, ids.other, "declined", 3, 4);
     expect((await act(t, "admin").query(api.admin.listLoans, page(500))).page).toHaveLength(50);
     expect((await act(t, "admin").query(api.admin.listLoans, page(0))).page).toHaveLength(1);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// F-13: automation health. Outbox rows are counted, never listed (a delivered row keeps a stale lastError); recent lists
+// the failure and ops events only, to admins only (ASVS 8.2.1; 14.2.6: names no one, carries no email).
+describe("admin.automationHealth (F-13)", () => {
+  const FAILURE_KINDS = ["notification_dead", "notification_skipped", "reminder_failed", "escalation_skipped", "n8n_error", "overdue_capped", "n8n_auth_failures"] as const;
+  const health = (t: T) => act(t, "admin").query(api.admin.automationHealth, {});
+  type Ev = [kind: string, at: number, loanId?: Id<"loans">, detail?: string];
+  // Inserted in order, so _creationTime rises with the array, as `at` does in production.
+  const addEvents = (t: T, events: Ev[]) =>
+    t.run(async (ctx) => {
+      for (const [kind, at, loanId, detail] of events)
+        await ctx.db.insert("automationEvents", { ...(loanId ? { loanId } : {}), kind, source: "convex", detail: detail ?? `seeded ${kind}`, at });
+    });
+  async function outboxRows(t: T, loanId: Id<"loans">, recipientId: Id<"users">, rows: [status: Doc<"outbox">["status"], n: number, lastError?: string][]) {
+    await t.run(async (ctx) => {
+      for (const [status, n, lastError] of rows)
+        for (let i = 0; i < n; i++)
+          await ctx.db.insert("outbox", {
+            eventKey: `${loanId}:${status}:${i}:${Math.random()}`,
+            kind: "request_created",
+            loanId,
+            recipientId,
+            status,
+            attempts: status === "pending" ? 0 : 6,
+            nextAttemptAt: i,
+            ...(lastError ? { lastError } : {}),
+          });
+    });
+  }
+  async function loanFixture(t: T, ids: Ids) {
+    return seedLoan(t, await seedTool(t, ids.owner, { name: "Drill" }), ids.other, "approved", -3, 3);
+  }
+
+  it("an empty system: zero counts and no recent events", async () => {
+    const { t } = await setup();
+    expect(await health(t)).toEqual({ pending: 0, dead: 0, recent: [] });
+  });
+
+  it("counts pending and dead outbox rows only: sending, delivered and skipped rows are not counted", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    await outboxRows(t, loanId, ids.owner, [["pending", 2], ["dead", 3, "http_401"], ["sending", 1], ["delivered", 4], ["skipped", 1, "no_email"]]);
+    expect(await health(t)).toEqual({ pending: 2, dead: 3, recent: [] });
+  });
+
+  it("each count stops at 1001 (the UI shows 1000+): dead 1000 → 1000, 1001 → 1001, 1002 → 1001; pending the same", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    await outboxRows(t, loanId, ids.owner, [["dead", 1000]]);
+    expect((await health(t)).dead).toBe(1000);
+    await outboxRows(t, loanId, ids.owner, [["dead", 1]]);
+    expect((await health(t)).dead).toBe(1001);
+    await outboxRows(t, loanId, ids.owner, [["dead", 1], ["pending", 1002]]);
+    expect(await health(t)).toMatchObject({ dead: 1001, pending: 1001 });
+  });
+
+  it("recent lists only the failure and ops kinds, newest first; activity and unknown kinds never", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    const failures: Ev[] = FAILURE_KINDS.map((k, i) => [k, 1_000 + i, k === "overdue_capped" || k === "n8n_auth_failures" ? undefined : loanId]);
+    await addEvents(t, [...failures, ["lender_notified", 2_000, loanId], ["borrower_notified", 2_001, loanId], ["reminder_sent", 2_002, loanId], ["foo", 2_003, loanId]]);
+    expect((await health(t)).recent.map((e) => [e.kind, e.at])).toEqual([...failures].reverse().map(([k, at]) => [k, at]));
+  });
+
+  it("recent holds the newest 20: 20 are all listed, a 21st drops the oldest", async () => {
+    const { t } = await setup();
+    await addEvents(t, Array.from({ length: 20 }, (_, i): Ev => [FAILURE_KINDS[i % FAILURE_KINDS.length], 1_000 + i]));
+    expect((await health(t)).recent.map((e) => e.at)).toEqual(Array.from({ length: 20 }, (_, i) => 1_019 - i));
+    await addEvents(t, [["n8n_error", 1_020]]);
+    expect((await health(t)).recent.map((e) => e.at)).toEqual(Array.from({ length: 20 }, (_, i) => 1_020 - i));
+  });
+
+  it("one kind can fill all 20, and an older event of another kind is merged in only below them", async () => {
+    const { t } = await setup();
+    await addEvents(t, [["notification_dead", 500], ...Array.from({ length: 21 }, (_, i): Ev => ["n8n_error", 1_000 + i])]);
+    const recent = (await health(t)).recent;
+    expect(recent.map((e) => [e.kind, e.at])).toEqual(Array.from({ length: 20 }, (_, i) => ["n8n_error", 1_020 - i]));
+    await addEvents(t, [["notification_dead", 1_010]]);
+    const merged = (await health(t)).recent.map((e) => e.at);
+    expect(merged).toEqual([1_020, 1_019, 1_018, 1_017, 1_016, 1_015, 1_014, 1_013, 1_012, 1_011, 1_010, 1_010, 1_009, 1_008, 1_007, 1_006, 1_005, 1_004, 1_003, 1_002]);
+  });
+
+  it("activity events can't crowd failures out: 100 newer notified events, and every failure is still listed", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    await addEvents(t, [["notification_dead", 1, loanId], ["reminder_failed", 2, loanId]]);
+    await addEvents(t, Array.from({ length: 100 }, (_, i): Ev => [i % 2 ? "lender_notified" : "borrower_notified", 10 + i, loanId]));
+    expect((await health(t)).recent.map((e) => e.kind)).toEqual(["reminder_failed", "notification_dead"]);
+  });
+
+  it("events at the same instant: the later-written comes first", async () => {
+    const { t } = await setup();
+    await addEvents(t, [["notification_dead", 1_000], ["n8n_error", 1_000]]);
+    expect((await health(t)).recent.map((e) => e.kind)).toEqual(["n8n_error", "notification_dead"]);
+  });
+
+  it("each event is kind, at, detail and loanId only; loanId is on the wire only when the event has one", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    await addEvents(t, [
+      ["notification_dead", 1_000, loanId, "attempts=6 lastError=http_401"],
+      ["overdue_capped", 2_000, undefined, "count=200 forDate=2026-12-10"],
+    ]);
+    const { recent } = await health(t);
+    expect(recent).toEqual([
+      { kind: "overdue_capped", at: 2_000, detail: "count=200 forDate=2026-12-10" },
+      { kind: "notification_dead", at: 1_000, loanId, detail: "attempts=6 lastError=http_401" },
+    ]);
+    expect(Object.keys(recent[0]).sort()).toEqual(["at", "detail", "kind"]);
+    expect(Object.keys(recent[1]).sort()).toEqual(["at", "detail", "kind", "loanId"]);
+  });
+
+  it("never an email, a name or an outbox row's lastError: outbox rows are counted, not listed (R37)", async () => {
+    const { t, ids } = await setup();
+    const loanId = await loanFixture(t, ids);
+    // A delivered row keeps the stale lastError of an earlier failed attempt; no event carries that value.
+    await outboxRows(t, loanId, ids.owner, [["delivered", 1, "http_418"], ["dead", 1, "http_401"], ["pending", 1, "timeout"], ["skipped", 1, "no_email"]]);
+    // Every detail shape the writers produce (convex/lib/outbox.ts, convex/outbox.ts, convex/n8n.ts, convex/lib/notify.ts).
+    await addEvents(t, [
+      ["lender_notified", 1, loanId, "kind=request_created"],
+      ["notification_dead", 2, loanId, "attempts=6 lastError=http_401"],
+      ["notification_skipped", 3, loanId, "no_email"],
+      ["reminder_failed", 4, loanId, "forDate=2026-12-09"],
+      ["escalation_skipped", 5, loanId, "lender_inactive"],
+      ["n8n_error", 6, loanId, "workflow=LendLoop - request notification node=Send email error=NodeApiError execution=123"],
+      ["overdue_capped", 7, undefined, "count=200 forDate=2026-12-10"],
+      ["n8n_auth_failures", 8, undefined, "threshold=10 window=60s"],
+    ]);
+    const res = await health(t);
+    expect(Object.keys(res).sort()).toEqual(["dead", "pending", "recent"]);
+    expect(res).toMatchObject({ pending: 1, dead: 1 });
+    expect(res.recent).toHaveLength(7);
+    expectNoEmail(res);
+    const json = JSON.stringify(res);
+    for (const p of Object.values(PEOPLE)) expect(json).not.toContain(p.name);
+    for (const leak of ["http_418", "lastError\"", "recipientId", "eventKey", "source", "_id", "_creationTime", ids.owner]) expect(json).not.toContain(leak);
+  });
+
+  it("logs one allow line per call under its action name; a user's call logs a deny and gets FORBIDDEN", async () => {
+    const { t, ids } = await setup();
+    const logs = captureLogs();
+    await health(t);
+    expect(await convexCode(act(t, "other").query(api.admin.automationHealth, {}))).toEqual({ code: "FORBIDDEN" });
+    expect(logs.filter((l) => l.fn === "admin.automation_health").map((l) => [l.event, l.decision, l.actorId, l.code])).toEqual([
+      ["authz.allow", "allow", ids.admin, undefined],
+      ["authz.deny", "deny", ids.other, "FORBIDDEN"],
+    ]);
+  });
+
+  it("takes no arguments: an extra one is rejected", async () => {
+    const { t } = await setup();
+    await expect(act(t, "admin").query(api.admin.automationHealth, { limit: 5000 } as never)).rejects.toThrow();
   });
 });
 
@@ -1269,5 +1427,48 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     expect(await rowsFor(t, "user.reactivated")).toEqual([expect.objectContaining({ actorId: ids.owner, targetId: ids.owner, decision: "allow" })]);
     expect(await act(t, "owner").query(api.users.me, {})).toMatchObject({ displayName: PEOPLE.owner.name });
     expect(await act(t, "owner").query(api.tools.mine, {})).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// Task 1 carry (Layer 2 retention reads closedAt): every close through these paths stamps it, and only those.
+describe("closedAt on operator and cascade closes", () => {
+  const closedAts = async (t: T, m: Mixed) => {
+    const out: Record<string, number | undefined> = {};
+    for (const [k, id] of Object.entries(m.loans)) out[k] = (await getLoan(t, id))!.closedAt;
+    return out;
+  };
+  const stamped = (keys: readonly string[]) => Object.fromEntries(Object.keys(AFTER_USER_CASCADE).map((k) => [k, keys.includes(k) ? NOWISH : undefined]));
+
+  it("admin suspendUser stamps closedAt on exactly the loans its cascade closes", async () => {
+    const { t, ids } = await setup();
+    const m = await mixedSeed(t, ids);
+    expect(await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.owner, reason: "fraud" })).toMatchObject({ ok: true });
+    expect(await closedAts(t, m)).toEqual(stamped(CLOSED_BY_USER_CASCADE));
+  });
+
+  it("operator suspendUser stamps closedAt on exactly the loans its cascade closes", async () => {
+    const { t, ids } = await setup();
+    const m = await mixedSeed(t, ids);
+    await t.mutation(op.suspendUser, { email: PEOPLE.owner.email, reason: "fraud" });
+    expect(await closedAts(t, m)).toEqual(stamped(CLOSED_BY_USER_CASCADE));
+  });
+
+  it("operator anonymizeUser stamps closedAt on exactly the loans its cascade closes (and closeLoan on the two it closed first)", async () => {
+    const { t, ids } = await setup();
+    const m = await mixedSeed(t, ids);
+    await t.mutation(op.closeLoan, { loanId: m.loans.lendToday, outcome: "returned" });
+    await t.mutation(op.closeLoan, { loanId: m.loans.lendOverdue, outcome: "notReturned" });
+    expect(await closedAts(t, m)).toEqual(stamped(["lendToday", "lendOverdue"]));
+    await t.mutation(op.anonymizeUser, { userId: ids.owner });
+    expect(await closedAts(t, m)).toEqual(stamped([...CLOSED_BY_USER_CASCADE, "lendToday", "lendOverdue"]));
+  });
+
+  it.each(["returned", "notReturned"] as const)("operator closeLoan as %s stamps closedAt", async (outcome) => {
+    const { t, ids } = await setup();
+    const loanId = await seedLoan(t, await seedTool(t, ids.owner), ids.other, "approved", -5, -1);
+    expect(await getLoan(t, loanId)).not.toHaveProperty("closedAt");
+    await t.mutation(op.closeLoan, { loanId, outcome });
+    expect((await getLoan(t, loanId))!.closedAt).toEqual(NOWISH);
   });
 });

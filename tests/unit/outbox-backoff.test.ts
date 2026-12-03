@@ -37,6 +37,8 @@ describe("webhookUrl", () => {
     ["https://n8n:5678/webhook"], // the right host over the wrong scheme
     ["not a url"],
     ["http://user:pw@n8n:5678/webhook"], // credentials in the URL
+    ["http://user@n8n:5678/webhook"], // a username alone
+    ["http://:pw@n8n:5678/webhook"], // a password alone
     ["http://n8n:5678/webhook#"], // the appended path would become a fragment
     ["http://n8n:5678/webhook?x="], // the appended path would become a query
     ["http://evil.example/webhook"],

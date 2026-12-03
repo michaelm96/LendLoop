@@ -1,4 +1,5 @@
 import { convexTest } from "convex-test";
+import rateLimiterTest from "@convex-dev/rate-limiter/test";
 import { expect } from "vitest";
 import schema from "../../convex/schema";
 import { api, internal } from "../../convex/_generated/api";
@@ -16,8 +17,11 @@ export type Who = keyof typeof IDENTITIES;
 export const WHO = Object.keys(IDENTITIES) as Who[];
 
 // `extra` mounts test-only modules (tests/convex/probe.ts) into this test instance; they are never under convex/.
+// Every instance mounts the rate limiter component (and its batchWorker), as convex.config.ts does in production.
 export function makeT(extra: Record<string, () => Promise<unknown>> = {}) {
-  return convexTest(schema, { ...modules, ...extra });
+  const t = convexTest(schema, { ...modules, ...extra });
+  rateLimiterTest.register(t);
+  return t;
 }
 export type T = ReturnType<typeof makeT>;
 

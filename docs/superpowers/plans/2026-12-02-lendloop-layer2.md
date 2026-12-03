@@ -52,7 +52,7 @@ Each decision says what it is, why, and what it costs if it's wrong.
    - outbox sweep: 25 rows a minute
    - overdue list: 200 loans per run
    - request expiry: 200 a day
-   - retention: 500 deletions per table a day, and 100 anonymizations a day
+   - retention: 500 deletions per table a day, and 100 anonymizations a day *(Amended 2026-12-03, ruling R75. Originally: "retention: 500 deletions per table a day, and 100 anonymizations a day" Now: each table step deletes at most 500 rows per transaction. A step that returns a full batch re-runs in the same run (same cutoffs, counts summed), up to 200 passes (`RETENTION.maxPasses`). If pass 200 is still full, the run logs warn `retention.backlog` and the rest waits for the next run. That allows up to 100,000 rows per table per run. Removed tools are the exception: a pass that meets a tool a loan still references is not followed by another pass, and the rest wait for the next run. The users step stays single-pass (100 anonymizations, and it stops once about 100 listings have been removed).)*
 
    Anything over a cap is picked up on a later run.
 9. **The cut line.** Stopping after Task 8 leaves ASVS 2.4.1 (rate limits) and 14.2.7 (retention) as gaps at submission. That reverses the 2026-12-01 decision to move them ahead of the submit point. It's your call, not something that should happen by accident.
@@ -586,7 +586,7 @@ Still unverified, so each has a probe step and a named fallback:
     - **After the claim:**
       - **the call failed, or the reply isn't `send: true`** → Respond 409 `{"error":"not_claimable"}`, and nothing is sent
       - **`send: true`** → Code "Compose": a plain-text subject and body per kind, with CR and LF stripped from every interpolated value
-      - → Send Email: `lendloop-smtp`, `emailFormat: "text"`, `retryOnFail`, `maxTries: 3`, `waitBetweenTries: 5000`, `onError: "continueErrorOutput"`
+      - → Send Email: `lendloop-smtp`, `emailFormat: "text"`, `retryOnFail`, `maxTries: 3`, `waitBetweenTries: 5000`, `onError: "continueErrorOutput"` *(Amended 2026-12-03, ruling R29. Originally `retryOnFail`, `maxTries: 3`, `waitBetweenTries: 5000`. Now no Send Email retry: n8n 3.4.1 re-runs a node whose first item came out as an error, so a retried send can deliver twice after a lost SMTP reply. The outbox backoff is the retry.)*
     - **After Send Email:**
       - **success** → a signed `sent` call (`retryOnFail` **5** × 5000, `onError: "continueRegularOutput"`) → Respond 200 `{"sent":true}`
       - **error output** → a signed `failed` call (same retries) → Respond 502 `{"error":"send_failed"}`
@@ -766,7 +766,7 @@ Still unverified, so each has a probe step and a named fallback:
 **Interfaces:**
 - `convex/lib/limits.ts` exports `rateLimiter = new RateLimiter(components.rateLimiter, LIMITS)`, `LIMITS` (the Global Constraints table) and `type LimitName`.
 - `MutationDef` gains `limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure">`.
-- **The `auditedMutation` order:** `getCaller` → `assertAdmin` → `humanTiming` → (`adminAction` when admin) → `def.limit` → `check`.
+- **The `auditedMutation` order:** `resolveCaller` → `humanTiming` → `assertNotSuspended` → `assertAdmin` → (`adminAction` when admin) → `def.limit` → `check`. *(Amended 2026-12-03, ruling R50. Originally `getCaller` → `assertAdmin` → `humanTiming`, which let a suspended or non-admin caller write one deny audit row per call with no limit.)*
   - **Over a limit:** returns `{ok:false, code:"RATE_LIMITED"}` and logs `authz.deny` with reason `<name> retryAfter=<ms>`. It writes **no audit row**, and no business data.
 - `identityMutation` applies `ensure`, keyed by `identity.subject`.
 - **Test registration:** `import rateLimiterTest from "@convex-dev/rate-limiter/test"; rateLimiterTest.register(t)` inside `makeT`. This was checked against the published 0.4.3 `src/test.ts`, which also registers `rateLimiter/batchWorker`.
@@ -802,7 +802,7 @@ Still unverified, so each has a probe step and a named fallback:
 **Interfaces:**
 - `anonymizeAccount(db: DatabaseWriter, userId: Id<"users">, c: { now; today; requestId; actor: Actor }): Promise<{ declined; cancelled; removedTools }>`. It's exactly the body of the current `anonymizeUser` run, unchanged.
 - `internal.retention.run` (systemMutation):
-  - Deletes per the retention table, at most 500 per table per run. Closed loans come from `by_status_closed` per terminal status; a missing `closedAt` falls back to `_creationTime`.
+  - Deletes per the retention table, at most 500 per table per run. *(Amended 2026-12-03, ruling R75. Originally: "Deletes per the retention table, at most 500 per table per run." Now: each table step deletes at most 500 rows per transaction. A step that returns a full batch re-runs in the same run (same cutoffs, counts summed), up to 200 passes (`RETENTION.maxPasses`). If pass 200 is still full, the run logs warn `retention.backlog` and the rest waits for the next run. That allows up to 100,000 rows per table per run. Removed tools are the exception: a pass that meets a tool a loan still references is not followed by another pass, and the rest wait for the next run. The users step stays single-pass (100 anonymizations, and it stops once about 100 listings have been removed).)* Closed loans come from `by_status_closed` per terminal status; a missing `closedAt` falls back to `_creationTime`.
   - A removed tool is deleted only when `by_tool_status_end` holds no loan for that tool.
   - Anonymizes at most 100 inactive users through `anonymizeAccount`.
   - Writes **one** audit row: action `retention.run`, actor `system`, targetType `retention`, reason `loans=… reminders=… automationEvents=… outbox=… tools=… auditEvents=… anonymized=…`.
@@ -817,9 +817,9 @@ Still unverified, so each has a probe step and a named fallback:
   - In the Layer 3 retention docs, state that erasure reaches n8n only through this max age.
 - **Mailpit** keeps every delivered message. It is dev-only, so document its retention (or set `MP_MAX_MESSAGES`) in the same docs section.
 - **The integration helpers must be reworked.** `tests/integration/helpers.ts` `runOverdue` and its execution lookups read *successful* `execution_entity` rows, so they break once success data is no longer saved. Find runs another way, for example by the CLI's exit status plus Convex state, and keep every integration assertion's meaning.
-- **Pin the binary-data mode.** The overdue workflow's verify step depends on `N8N_DEFAULT_BINARY_DATA_MODE` staying inline: it fails closed to 401, and the reminders go dead. Pin it in compose, and add a test.
+- **Pin the binary-data mode.** The overdue workflow's verify step depends on `N8N_DEFAULT_BINARY_DATA_MODE` staying inline: it fails closed to 401, and the reminders go dead. Pin it in compose, and add a test. *(Amended 2026-12-03, Task 11b ruling. Originally: "Pin the binary-data mode. The overdue workflow's verify step depends on `N8N_DEFAULT_BINARY_DATA_MODE` staying inline". n8n 3.x has no inline binary-data mode: `docker-compose.yml` pins the default, `N8N_DEFAULT_BINARY_DATA_MODE: filesystem`, and `tests/unit/compose-retention.test.ts` pins that line. What keeps the Webhook's raw body inline for Verify is that no workflow sets `binaryMode: "combined"`, so every workflow's settings are pinned instead, in `tests/unit/workflow-exports.test.ts`.)*
 - **Skipped-row fields.** `loan_missing` skips and dead-branch events keep a deleted loan's id. Retention by loan must delete or expire them with the loan's rows. Pin the skipped-row fields.
-- **SMTP timeouts.** Check nodemailer's socket and greeting timeouts against the 600 s n8n send lease, and pin or set them so a hung SMTP cannot outlive the lease.
+- **SMTP timeouts.** Check nodemailer's socket and greeting timeouts against the 600 s n8n send lease, and pin or set them so a hung SMTP cannot outlive the lease. *(Amended 2026-12-03, ruling R70. Originally: "Check nodemailer's socket and greeting timeouts against the 600 s n8n send lease, and pin or set them so a hung SMTP cannot outlive the lease." n8n 3.4.1's Send Email node passes no timeouts to nodemailer, and `executionTimeout` cannot cancel an in-flight send, so neither is set and the lease stays 600 s. The residual: a pathologically slow-but-accepting SMTP server, or a manual same-day re-run during a slow run, can produce a duplicate email. It is documented in Layer 3.)*
 
 - [ ] **Step 1: Write the failing tests:**
   - **Cutoffs:** for each table, a row exactly at the cutoff is kept and a row 1 ms older is deleted.

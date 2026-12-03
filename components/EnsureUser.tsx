@@ -7,6 +7,7 @@ import { useConvexAuth, useMutation } from "convex/react";
 import { catchError, type ErrorInfo } from "next/error";
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 import { api } from "../convex/_generated/api";
+import type { Result } from "../convex/lib/errors";
 import { codeOf, errorMessage } from "../lib/errorMessages";
 import { btn } from "../lib/ui";
 
@@ -18,6 +19,12 @@ export const useMarkSuspended = () => useContext(EnsureContext).markSuspended;
 
 // One ensure call per Clerk session per tab, even across remounts and StrictMode's double effects.
 const ensureCalls = new Map<string, Promise<Outcome>>();
+
+// RATE_LIMITED is not fatal (R52): the first ensure of any window passes, so a subject over the limit already has its
+// users row, and the limit still bounds the writes. Every other refusal shows its panel.
+export function ensureOutcome(r: Result<null>): Outcome {
+  return r.ok || r.code === "RATE_LIMITED" ? "ok" : r.code;
+}
 
 function Panel({ children }: { children: ReactNode }) {
   return (
@@ -74,10 +81,7 @@ export default function EnsureUser({ children }: { children: ReactNode }) {
     if (!isAuthenticated || !sessionId) return;
     let call = ensureCalls.get(sessionId);
     if (!call) {
-      call = ensure().then(
-        (r) => (r.ok ? "ok" : r.code),
-        () => undefined,
-      );
+      call = ensure().then(ensureOutcome, () => undefined);
       ensureCalls.set(sessionId, call);
     }
     let live = true;

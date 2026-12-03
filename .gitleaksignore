@@ -1,0 +1,9 @@
+# Reviewed gitleaks findings that are not secrets (2026-12-03). Each line names one finding: commit, file, rule, line.
+# A new finding, even on the same file, still fails CI.
+
+# A fixed test signing key (a 16-hex pattern repeated four times) used only by the in-memory convex-test suite.
+0ba3d36c57cf655dc9ce2d13f704820a4f72540b:tests/convex/outbox.test.ts:generic-api-key:9
+# n8n credential IDs (references to stored credentials, not their values) in the Layer 0 spike notes.
+6e63f6c349316db25002d0d45f60037dcb879242:docs/spike/layer0-results.md:generic-api-key:202
+# Every value in .env.example is empty; the rule matched across the line break into the next variable's name.
+ff04f2def4ad866919c95ac37ea98bfa48f6ce77:.env.example:generic-api-key:3

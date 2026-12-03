@@ -5,7 +5,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
-import { buildBody } from "../../convex/lib/signing";
+import { MAX_BODY_BYTES, buildBody } from "../../convex/lib/signing";
 import { clerkApi } from "../e2e/harness";
 import {
   ALL_SERVICES,
@@ -27,6 +27,7 @@ import {
   credentialCount,
   healthy,
   executionsAfter,
+  executionsHolding,
   lastExecutionId,
   mail,
   mailStays,
@@ -42,6 +43,7 @@ import {
   seedOverdueLoan,
   sign,
   signedPost,
+  softDeletedAfter,
   unpause,
   until,
   waitForMail,
@@ -179,6 +181,9 @@ describe("Convex → n8n webhook (C2N)", () => {
       return runs.length > 0 ? runs : undefined;
     });
     expect(failed).toHaveLength(1);
+    // The control for the R16 erasure check in the end-to-end test: n8n keeps a failed run with its data
+    // (SAVE_ON_ERROR=all), and the same lookup finds the recipient's address in it.
+    expect(executionsHolding(to)).toEqual([{ id: failed[0].id, kept: true }]);
     const execution = `execution=${failed[0].id}`;
     const event = await until("the n8n_error event for that run", 60_000, () =>
       convexData<AutomationEvent>("automationEvents").find((e) => e.kind === "n8n_error" && e.detail.endsWith(` ${execution}`)),
@@ -232,6 +237,47 @@ describe("n8n → Convex routes (N2C)", () => {
     }
   });
 
+  // R46 on the real runtime: the body is read as a stream up to the cap. Exactly 16 384 signed bytes pass; 16 385 are
+  // refused, here by their declared content-length (fetch sets it from the body, so it can't lie).
+  it("R46: a signed body of exactly 16 384 bytes → 200; 16 385 bytes → 400 with the generic body", async () => {
+    const body = buildBody(N2C_ID, `overdue-${runId}-cap`, {}, Date.now());
+    const exact = body + " ".repeat(MAX_BODY_BYTES - new TextEncoder().encode(body).length);
+    expect((await post(route("overdue"), exact, await sign("LENDLOOP_N2C_KEY", exact))).status).toBe(200);
+    const over = `${exact} `;
+    expect(reply(await post(route("overdue"), over, await sign("LENDLOOP_N2C_KEY", over)))).toEqual(BAD_REQUEST);
+  });
+
+  // R58 M5: the stream branch on the real runtime. A ReadableStream body goes out chunked with no content-length, so only
+  // the streamed cap can refuse it: 1 MiB → 400 with the generic body.
+  it("R46: a 1 MiB streamed body with no content-length → 400 with the generic body", async () => {
+    const chunk = new Uint8Array(64 * 1024).fill(0x20);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (sent >= 1 << 20) return c.close();
+        c.enqueue(chunk);
+        sent += chunk.length;
+      },
+    });
+    const res = await fetch(route("overdue"), { method: "POST", headers: { "content-type": "application/json" }, body, duplex: "half", redirect: "manual" } as RequestInit);
+    expect({ status: res.status, body: JSON.parse(await res.text()) as unknown }).toEqual(BAD_REQUEST);
+  });
+
+  // R47 on the real runtime: refused probes raise one n8n_auth_failures event per minute window, and signed calls still
+  // pass. The bucket is global and other tests probe too, so the test sends 25: a window boundary can't split 25 into
+  // two runs of 10 or fewer. Any event in the window of the first probe counts, whoever raised it.
+  it("R47: a burst of unsigned calls raises an n8n_auth_failures event with only the fixed detail; a signed call still passes", async () => {
+    const windowStart = Math.floor(Date.now() / 60_000) * 60_000;
+    const fresh = buildBody(N2C_ID, `overdue-${runId}-probe`, {}, Date.now());
+    for (let i = 0; i < 25; i++) expect(reply(await post(route(i % 2 ? "overdue" : "reminders"), fresh)), String(i)).toEqual(UNAUTHORIZED);
+    expect((await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-after-probes` })).status).toBe(200);
+    const event = await until("the n8n_auth_failures event", 30_000, () =>
+      convexData<AutomationEvent & { source: string; loanId?: string }>("automationEvents").find((e) => e.kind === "n8n_auth_failures" && e.at >= windowStart),
+    );
+    expect(event).toMatchObject({ source: "convex", detail: "threshold=10 window=60s" });
+    expect(event).not.toHaveProperty("loanId");
+  });
+
   // 15.4.2 on the real backend: the nonce is consumed in the mutation's transaction, so of two identical requests in
   // flight at once exactly one runs. The overdue list changes nothing, so it is the safe route to race.
   it("the same signed request sent twice at once: one 200, and the other is refused as a replay (401)", async () => {
@@ -267,15 +313,17 @@ describe("n8n → Convex routes (N2C)", () => {
 });
 
 describe("end to end: request → outbox → n8n → Mailpit", () => {
-  it("emails the lender exactly once with only their own data, the row is delivered, and a re-sent delivered event sends nothing", async () => {
+  // Poll bounds: waitForMail 120 s + delivered 60 s + mailStays 30 s + n8n's hard delete 180 s = 390 s.
+  it("emails the lender exactly once with only their own data, the row is delivered, a re-sent delivered event sends nothing, and n8n keeps neither run", { timeout: 450_000 }, async () => {
     const toolName = mark("Notify Drill");
+    const before = lastExecutionId();
     const { loanId, startDate, endDate } = await request(toolName);
 
     const [got, ...more] = await waitForMail(lender.email, toolName, 120_000);
     expect(more).toHaveLength(0);
-    expect(got.Subject).toBe(`New request for ${toolName}`);
+    expect(got.Subject).toBe(`New request for "${toolName}"`);
     const m = await expectOnlyRecipient(got.ID, lender.email);
-    expect(m.Text).toContain(`${borrower.displayName} would like to borrow your ${toolName} from ${startDate} to ${endDate}.`);
+    expect(m.Text).toContain(`A LendLoop member, "${borrower.displayName}", would like to borrow your tool "${toolName}" from ${startDate} to ${endDate}.`);
     expect(m.Text).not.toContain(borrower.email);
     // Delivered on the real runtime: Convex's signed POST, with these fetch options, reached n8n and a 2xx settled the
     // row. That the 60 s bound fires is the hung-n8n test's job.
@@ -299,6 +347,17 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
     expect(reply(resent)).toEqual(NOT_CLAIMABLE);
     await mailStays(lender.email, toolName, 1, 30_000);
     expect(rowOf(loanId)?.status).toBe("delivered");
+
+    // R16 (14.2.7): both runs (the send and the refused re-send) succeeded, so n8n keeps neither: no kept run holds the
+    // lender's address. Each run is soft-deleted as it ends and its row, with whatever data it holds in any encoding
+    // (execution_data goes with it, ON DELETE CASCADE), stays only until n8n's next hard-delete tick
+    // (EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL: 1 min, R71). So wait for those rows by id, not by content. The bound:
+    // the next tick comes within 60 s and the soft-deleted rows are already due (deletedAt is back-dated by the 1 h
+    // buffer), plus one more 60 s tick in case one had already read its batch, plus 60 s for the poll and the batch = 180 s.
+    expect(executionsHolding(lender.email).filter((e) => e.kept)).toEqual([]);
+    const unkept = softDeletedAfter(before);
+    await until("n8n to hard-delete this test's unkept runs", 180_000, () => (softDeletedAfter(before).some((id) => unkept.includes(id)) ? undefined : true), 10_000);
+    expect(executionsHolding(lender.email)).toEqual([]); // no data row at all, even one whose execution row is gone (left join)
   });
 });
 
@@ -310,8 +369,11 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
     const s = seedOverdueLoan(`task8-${runId}`, forDate);
     seeded.push(s);
 
+    // R16: a successful run leaves n8n no row, so its status and id come from the CLI's JSON. A failed run is always
+    // kept (SAVE_ON_ERROR=all), so "no kept row" is part of the proof that it succeeded.
     const first = runOverdue();
-    expect([first.exitCode, first.execution?.status, first.errorRuns]).toEqual([0, "success", []]);
+    expect([first.exitCode, first.status, first.execution, first.errorRuns]).toEqual([0, "success", undefined, []]);
+    expect(first.executionId).toMatch(/^\d+$/);
     expect(first.list?.forDate).toBe(forDate);
     // The list carries exactly these fields for the loan: the borrower's own email is the only email (14.2.6).
     expect(first.list?.loans.find((l) => l.loanId === s.loanId)).toEqual({
@@ -326,17 +388,19 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
     // The per-loan path ran to the end: the email went out AND the sent step reached Convex.
     const [got, ...more] = await waitForMail(s.borrowerEmail, s.toolName, 120_000);
     expect(more).toHaveLength(0);
-    expect(got.Subject).toBe(`Please return ${s.toolName}`);
+    expect(got.Subject).toBe(`Please return "${s.toolName}"`);
     const msg = await expectOnlyRecipient(got.ID, s.borrowerEmail);
     expect(msg.Text).toContain(`Hi ${s.borrowerName},`);
-    expect(msg.Text).toContain(`ended on ${s.endDate}`);
+    expect(msg.Text).toContain(`Your loan of the tool "${s.toolName}" ended on ${s.endDate}.`);
     const reminders = () => convexData<Reminder>("reminders").filter((r) => r.loanId === s.loanId);
-    expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: String(first.execution?.id) })]);
+    expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: first.executionId })]);
 
     // The second run is a quiet day for this loan (and, since every listed loan was reminded, for all of them):
     // Split Out emits nothing, the run succeeds, and no error workflow starts.
     const second = runOverdue();
-    expect([second.exitCode, second.execution?.status, second.errorRuns]).toEqual([0, "success", []]);
+    expect([second.exitCode, second.status, second.execution, second.errorRuns]).toEqual([0, "success", undefined, []]);
+    expect(second.executionId).toMatch(/^\d+$/);
+    expect(second.executionId).not.toBe(first.executionId);
     expect(second.list).toEqual({ forDate, loans: [] });
     expect(second.items["Split loans"]).toEqual([0]);
 
@@ -344,8 +408,34 @@ describe("overdue reminders (lendloopOverdue1 through its Manual Trigger)", () =
     const step = (stepName: string) => ({ eventId: `${s.loanId}:reminder:${forDate}`, loanId: s.loanId, forDate, step: stepName, executionId: "task8-duplicate" });
     expect(reply(await signedPost(route("reminders"), "LENDLOOP_N2C_KEY", N2C_ID, step("claim")))).toEqual({ status: 200, body: { send: false } });
     expect(reply(await signedPost(route("reminders"), "LENDLOOP_N2C_KEY", N2C_ID, step("sent")))).toEqual({ status: 200, body: {} });
-    expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: String(first.execution?.id) })]);
+    expect(reminders()).toEqual([expect.objectContaining({ forDate, status: "sent", executionId: first.executionId })]);
     await mailStays(s.borrowerEmail, s.toolName, 1, 10_000);
+  });
+});
+
+// R64 on the real backend: convex-test is the only other proof that by_status_escalated_end with eq("escalatedAt",
+// undefined) finds a loan never escalated. No polling: `convex run` returns once the mutation has committed. Deleting the
+// escalation row "as retention would" is left out: the CLI has no single-document delete (`convex import --replace`
+// would wipe the whole outbox), and the unit tests cover the row-deleted case (tests/convex/jobs.test.ts, R64).
+describe("the escalation marker on the live backend (R64)", () => {
+  it("jobs:daily escalates a loan that ended 8 days ago exactly once and stamps escalatedAt; a second run adds nothing", async () => {
+    const s = seedOverdueLoan(`esc-${runId}`, today, 8);
+    seeded.push(s);
+    expect(s.endDate).toBe(addDays(today, -8));
+    const escalations = () => outboxFor(s.loanId, "overdue_escalation");
+    const loan = () => convexData<{ _id: string; status: string; escalatedAt?: number }>("loans", 300).find((l) => l._id === s.loanId);
+    expect(loan()).toMatchObject({ status: "approved" });
+    expect(loan()?.escalatedAt).toBeUndefined();
+
+    convexRun("jobs:daily");
+    const rows = escalations();
+    expect(rows.map((r) => r.eventKey)).toEqual([`${s.loanId}:escalation`]);
+    const marked = loan();
+    expect(marked).toMatchObject({ status: "approved", escalatedAt: expect.any(Number) });
+
+    convexRun("jobs:daily");
+    expect(escalations().map((r) => r._id)).toEqual([rows[0]._id]);
+    expect(loan()?.escalatedAt).toBe(marked?.escalatedAt);
   });
 });
 
@@ -366,7 +456,7 @@ describe("failures degrade safely", () => {
       await restore("mailpit");
     }
     const [got, ...more] = await waitForMail(lender.email, toolName, 240_000);
-    expect([got.Subject, more.length]).toEqual([`New request for ${toolName}`, 0]);
+    expect([got.Subject, more.length]).toEqual([`New request for "${toolName}"`, 0]);
     expect((await delivered(loanId)).attempts).toBeGreaterThanOrEqual(2);
     await mailStays(lender.email, toolName, 1, 10_000);
   });
@@ -389,7 +479,7 @@ describe("failures degrade safely", () => {
     }
     await n8nReady();
     const [got, ...more] = await waitForMail(lender.email, toolName, 240_000);
-    expect([got.Subject, more.length]).toEqual([`New request for ${toolName}`, 0]);
+    expect([got.Subject, more.length]).toEqual([`New request for "${toolName}"`, 0]);
     expect((await delivered(loanId)).attempts).toBeGreaterThanOrEqual(2);
     await mailStays(lender.email, toolName, 1, 10_000);
   });
@@ -422,7 +512,7 @@ describe("failures degrade safely", () => {
     // n8n now answers the requests it buffered. A stale one may still win the claim (the row is pending at that attempt),
     // or the next retry wins. Either way: exactly one email, and the row ends delivered.
     const [got, ...more] = await waitForMail(lender.email, toolName, 240_000);
-    expect([got.Subject, more.length]).toEqual([`New request for ${toolName}`, 0]);
+    expect([got.Subject, more.length]).toEqual([`New request for "${toolName}"`, 0]);
     await delivered(loanId);
     await mailStays(lender.email, toolName, 1, 15_000);
   });

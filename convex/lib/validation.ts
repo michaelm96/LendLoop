@@ -26,6 +26,17 @@ export function cleanText(s: string, opts: { min: number; max: number; multiline
   return t;
 }
 
+// Text a mail client would turn into a link (R45; ASVS 2.2.1): a URL scheme, `www.`, `@`, a bare domain (a dot, then
+// 2-24 letters, each with its combining marks, then the end or a non-letter: `Bosch.de` and `x.भारत`, not `v2.0`,
+// `St. John` or `e.g. a drill`), or a dotted IPv4 address. Names are mailed from LendLoop's own sender, so a link there
+// would be phishing in genuine LendLoop mail. Matched on a copy: after NFKC, which folds fullwidth lookalikes (`．`, `＠`,
+// `ｗｗｗ`) into ASCII; with the default-ignorable characters removed, which render as nothing and which a URL parser
+// drops (soft hyphen, CGJ, variation selectors: R58); and with the ideographic full stop (U+3002, which NFKC keeps but
+// IDNA reads as a dot) as a dot. They stay storable (VS16 makes emoji), so only the matched copy loses them.
+const LINK = /[a-z][a-z0-9+.-]*:\/\/|www\.|@|\.(?:\p{L}\p{M}*){2,24}(?![\p{L}\p{M}])|\b\d{1,3}(?:\.\d{1,3}){3}\b/iu;
+export const hasLink = (text: string): boolean =>
+  LINK.test(text.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").replace(/\u3002/g, "."));
+
 export function validateToolInput(i: { name: string; category: string; condition: string; description: string }): {
   name: string;
   category: Category;
@@ -33,6 +44,7 @@ export function validateToolInput(i: { name: string; category: string; condition
   description: string;
 } {
   const name = cleanText(i.name, { min: 1, max: LIMITS.nameMax, multiline: false });
+  if (hasLink(name)) bad("name contains a web address");
   const description = cleanText(i.description, { min: 1, max: LIMITS.descriptionMax, multiline: true });
   if (!(CATEGORIES as readonly string[]).includes(i.category)) bad("invalid category");
   if (!(CONDITIONS as readonly string[]).includes(i.condition)) bad("invalid condition");

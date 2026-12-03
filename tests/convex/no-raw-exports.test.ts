@@ -23,7 +23,9 @@ const sources = import.meta.glob(["../../convex/**/*.{ts,tsx,js,jsx,mjs}", "!../
   import: "default",
   eager: true,
 }) as Record<string, string>;
-const loaded = import.meta.glob(["../../convex/**/*.{ts,tsx,js,jsx,mjs}", "!../../convex/_generated/**"], {
+// convex.config.ts is never imported: app.use() throws outside the Convex runtime, and the CLI evaluates it as the
+// component config, never as a function module. The raw-source scans above still read it.
+const loaded = import.meta.glob(["../../convex/**/*.{ts,tsx,js,jsx,mjs}", "!../../convex/_generated/**", "!../../convex/convex.config.ts"], {
   eager: true,
 }) as Record<string, Record<string, unknown>>;
 

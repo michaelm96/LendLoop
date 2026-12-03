@@ -32,7 +32,9 @@ export default defineSchema({
   })
     .index("by_token", ["tokenIdentifier"])
     .index("by_email", ["email"])
-    .index("by_clerk_id", ["clerkUserId"]),
+    .index("by_clerk_id", ["clerkUserId"])
+    // retention's inactive-user scan: eq(anonymizedAt, undefined) leaves anonymized rows out of the range (R61)
+    .index("by_anon_last_seen", ["anonymizedAt", "lastSeenAt"]),
 
   tools: defineTable({
     ownerId: v.id("users"),
@@ -60,12 +62,14 @@ export default defineSchema({
     decidedAt: v.optional(v.number()),
     returnedAt: v.optional(v.number()),
     closedAt: v.optional(v.number()), // set on every terminal transition (retention reads it; absent on pre-Layer-2 rows)
+    escalatedAt: v.optional(v.number()), // the once-per-loan escalation marker; outlives the outbox row (R64)
     version: v.number(), // increments on every transition; part of the outbox eventKey
   })
     .index("by_tool_status_end", ["toolId", "status", "endDate"])
     .index("by_borrower", ["borrowerId"])
     .index("by_lender", ["lenderId"])
     .index("by_status_end", ["status", "endDate"])
+    .index("by_status_escalated_end", ["status", "escalatedAt", "endDate"]) // jobs.daily: loans not yet escalated (R64)
     .index("by_status_start", ["status", "startDate"])
     .index("by_status_closed", ["status", "closedAt"]),
 
@@ -119,6 +123,12 @@ export default defineSchema({
     decision: v.union(v.literal("allow"), v.literal("deny")),
     reason: v.optional(v.string()),
   }).index("by_at", ["at"]),
+
+  // Where retention's two blockable scans resume (R61). A cursor is valid only for the query that produced it.
+  retentionCursors: defineTable({
+    name: v.union(v.literal("tools"), v.literal("users")),
+    cursor: v.union(v.string(), v.null()), // null: start from the beginning
+  }).index("by_name", ["name"]),
 
   usedNonces: defineTable({
     nonce: v.string(),

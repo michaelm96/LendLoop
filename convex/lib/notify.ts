@@ -30,16 +30,21 @@ export async function enqueueNotification(
   });
 }
 
-// The one escalation email per loan (spec §6.6). An inactive lender gets a `skipped` row instead of an email: nextAttemptAt
-// is the settle time retention reads. Never throws for an inactive lender.
+// The one escalation email per loan (spec §6.6). The loan's escalatedAt is the marker, stamped in the same transaction
+// (R64): the outbox row is deleted by retention after 30 or 90 days while the loan may still be approved, so the row
+// alone can't keep it to one. A row from before the marker backfills it with the row's own creation time (when the
+// escalation really happened). An inactive lender gets a `skipped` row instead of an email: nextAttemptAt is the settle
+// time retention reads. Never throws for an inactive lender. Stamping the marker is not a transition: no version bump.
 export async function enqueueEscalation(
   db: DatabaseWriter,
   l: Doc<"loans">,
   now: number,
   lenderActive: boolean,
 ): Promise<"queued" | "skipped" | "exists"> {
+  if (l.escalatedAt !== undefined) return "exists";
   const eventKey = `${l._id}:escalation`;
   const existing = await db.query("outbox").withIndex("by_eventKey", (q) => q.eq("eventKey", eventKey)).first();
+  await db.patch(l._id, { escalatedAt: existing?._creationTime ?? now });
   if (existing !== null) return "exists";
   const row = { eventKey, kind: "overdue_escalation" as const, loanId: l._id, recipientId: l.lenderId, attempts: 0, nextAttemptAt: now };
   if (!lenderActive) {

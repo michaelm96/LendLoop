@@ -1,0 +1,87 @@
+# Fast checks on every pull request, every push to master, by hand and weekly. A weekly run shares the master
+# concurrency group, so it can cancel a push run still in flight; it tests the same commit.
+# No secrets and no services: lint, typecheck, the unit and convex-test suites, the dependency audit and a secret scan.
+# Playwright and the integration suite need the full compose stack, Clerk test keys and a human-created n8n owner, so
+# they stay in the pre-merge live run (README, Tests).
+# Every action is pinned to a commit SHA (tag in the comment); the token is read-only.
+name: CI
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+  schedule:
+    # Weekly: catches new advisories against unchanged dependencies.
+    - cron: "17 3 * * 1"
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, typecheck, unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      # The @ts-expect-error guarantees (n8nRoute fields, systemMutation limits) only bite under tsc, not vitest.
+      - run: npm run typecheck
+      - run: npx vitest run
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.4
+          cache: npm
+      # Fails on any high or critical advisory in the lockfile, dev dependencies included.
+      - run: npm audit --audit-level=high
+      # Install scripts are not needed to check registry signatures and provenance.
+      - run: npm ci --ignore-scripts
+      - run: npm audit signatures
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the whole history, not only this commit
+      # gitleaks from its release, checked against the SHA-256 GitHub publishes for the asset.
+      - name: Install gitleaks 8.30.1
+        env:
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -sSfL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "${GITLEAKS_SHA256}  gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf gitleaks.tar.gz gitleaks
+          rm gitleaks.tar.gz
+      # --redact keeps any finding's value out of the job log.
+      - run: ./gitleaks git --redact --verbose --no-banner .

@@ -6,9 +6,12 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import vectors from "../fixtures/signing-vectors.json";
+import { EDGE_ADDRESSES, REFUSED_ADDRESSES } from "../fixtures/addresses";
 import { LOAN_STATUSES } from "../../convex/lib/domain";
+import { SINGLE_ADDRESS, isRecipientAddress } from "../../convex/lib/email";
 import { MAX_ATTEMPTS } from "../../convex/lib/outbox";
 import { ROUTE_FIELDS } from "../../convex/lib/routeFields";
+import { FORBIDDEN, LONE_SURROGATE, cleanText } from "../../convex/lib/validation";
 import { WINDOW_MS, buildBody, hmacHex, isoDate, oneOf, parseSigned, text, verifySignature, type FieldCheck } from "../../convex/lib/signing";
 import { vNotificationKind } from "../../convex/schema";
 
@@ -149,7 +152,7 @@ const ROUTES: Record<string, Record<string, FieldCheck>> = ROUTE_FIELDS;
 // The C2N payload (convex/outbox.ts payload): Verify must accept what Convex sends and nothing else.
 const attemptCheck: FieldCheck = (v) => Number.isInteger(v) && (v as number) >= 1 && (v as number) <= MAX_ATTEMPTS;
 const label = text(1, 100);
-const SINGLE_ADDRESS = /^[^\s@<>()[\]\\,;:"\p{Cc}\p{Cf}]+@[^\s@<>()[\]\\,;:"\p{Cc}\p{Cf}]+$/u;
+// Verify's own check, modelled exactly (code points); SINGLE_ADDRESS is Convex's, pinned equal to Verify's below (R36).
 const C2N_FIELDS: Record<string, FieldCheck> = {
   kind: oneOf(...KINDS),
   recipientEmail: (v) => text(3, 254)(v) && SINGLE_ADDRESS.test(v as string),
@@ -484,11 +487,21 @@ describe("notify replies (R13)", () => {
 });
 
 describe("workflow settings", () => {
-  it("notify and overdue report to the error workflow; every workflow runs in UTC", () => {
-    expect(wf(NOTIFY).settings.errorWorkflow).toBe(ERRORS);
-    expect(wf(OVERDUE).settings.errorWorkflow).toBe(ERRORS);
-    expect(wf(ERRORS).settings.errorWorkflow).toBeUndefined();
-    for (const w of workflows) expect([w.settings.timezone, w.settings.executionOrder], w.id).toEqual(["UTC", "v1"]);
+  // Exactly these keys: in 3.4.1 a workflow setting overrides the compose env (to-save-settings.js). A saveData*
+  // setting of "DEFAULT" even keeps successful runs under SAVE_ON_SUCCESS=none (it yields the env string "none", which is
+  // truthy), and binaryMode "combined" moves the Webhook's raw body out of line (convert-binary-data.js), so Verify
+  // refuses every request (401) and notifications go dead.
+  it("are exactly: UTC, v1 order, notify and overdue report to the error workflow; nothing overrides retention or binary mode", () => {
+    const base = { executionOrder: "v1", timezone: "UTC" };
+    expect(wf(NOTIFY).settings).toEqual({ ...base, errorWorkflow: ERRORS });
+    expect(wf(OVERDUE).settings).toEqual({ ...base, errorWorkflow: ERRORS });
+    expect(wf(ERRORS).settings).toEqual(base);
+  });
+  // R70: deliberately none. A 3.4.1 timeout cancels the run but lets the in-flight Send Email finish (workflow-execute.js
+  // :625-628, :1318-1320; send.operation.js :180-279 never checks the signal), so the email goes out unconfirmed and the
+  // expired lease sends it again: it widens the duplicate window instead of closing it.
+  it("no workflow sets an executionTimeout (R70)", () => {
+    for (const w of workflows) expect(w.settings, w.id).not.toHaveProperty("executionTimeout");
   });
   it("the Schedule Trigger is 1.4, daily at 08:00, misfirePolicy coalesce_owner", () => {
     const [t] = ofType(wf(OVERDUE), "scheduleTrigger");
@@ -789,13 +802,14 @@ describe("signed bodies n8n sends (n2c-1)", () => {
   }
 });
 
+const report = async (data: Json) => {
+  const [out] = await runNode(wf(ERRORS), "Sign report", { input: [{ json: data }] });
+  const r = parseSigned(String(out.json.body), { now: NOW, keyId: "n2c-1", fields: ROUTES["automation-errors"] });
+  expect(r.ok, r.ok ? "" : r.reason).toBe(true);
+  return { out, r: r as Extract<typeof r, { ok: true }> };
+};
+
 describe("Sign report (errors)", () => {
-  const report = async (data: Json) => {
-    const [out] = await runNode(wf(ERRORS), "Sign report", { input: [{ json: data }] });
-    const r = parseSigned(String(out.json.body), { now: NOW, keyId: "n2c-1", fields: ROUTES["automation-errors"] });
-    expect(r.ok, r.ok ? "" : r.reason).toBe(true);
-    return { out, r: r as Extract<typeof r, { ok: true }> };
-  };
   it("never sends the error message or stack (they may hold PII)", async () => {
     const { out } = await report(ERROR_DATA);
     const all = JSON.stringify(out.json);
@@ -874,6 +888,71 @@ describe("Compose (notify)", () => {
   it("throws on an unknown kind (wired to the failed branch)", async () => {
     await expect(compose({ kind: "nope" })).rejects.toThrow();
   });
+
+  // R48: every other member's words (their name, the tool name) are quoted and attributed, so they read as a member's
+  // words, never LendLoop's. R56: the greeting's name is the recipient's own, seen only by its owner, so it stays
+  // unquoted. The copy is pinned word for word; the integration and E2E suites assert these same strings.
+  const D = "2026-06-03 to 2026-06-05";
+  const COPY: Record<string, [subject: string, body: string]> = {
+    request_created: ['New request for "Cordless drill"', `A LendLoop member, "Bo Borrower", would like to borrow your tool "Cordless drill" from ${D}.\n\nSign in to LendLoop to approve or decline the request.`],
+    request_approved: ['Your request for "Cordless drill" was approved', `A LendLoop member, "Bo Borrower", approved your request to borrow the tool "Cordless drill" from ${D}.`],
+    request_declined: ['Your request for "Cordless drill" was declined', `A LendLoop member, "Bo Borrower", declined your request to borrow the tool "Cordless drill" from ${D}.`],
+    request_auto_declined: ['Your request for "Cordless drill" was declined', `Your request to borrow the tool "Cordless drill" from a LendLoop member, "Bo Borrower", for ${D} was declined automatically: the tool is no longer available for those dates.`],
+    request_cancelled: ['Request for "Cordless drill" cancelled', `The request from a LendLoop member, "Bo Borrower", to borrow your tool "Cordless drill" from ${D} was cancelled.`],
+    loan_cancelled: ['Loan of "Cordless drill" cancelled', `The loan of the tool "Cordless drill" with a LendLoop member, "Bo Borrower", from ${D} was cancelled.`],
+    loan_cancelled_by_admin: ['Loan of "Cordless drill" cancelled by an administrator', `An administrator cancelled the loan of the tool "Cordless drill" with a LendLoop member, "Bo Borrower", from ${D}.`],
+    overdue_escalation: ['"Cordless drill" has not been returned', 'A LendLoop member, "Bo Borrower", has not returned your tool "Cordless drill". The loan ended on 2026-06-05.\n\nSign in to LendLoop to record the return, or mark it as not returned.'],
+    request_expired: ['Your request for "Cordless drill" expired', `Your request to borrow the tool "Cordless drill" from a LendLoop member, "Bo Borrower", for ${D} expired: it was not approved before the start date.`],
+  };
+  it("R48: the pinned copy covers exactly the 9 kinds", () => expect(Object.keys(COPY).sort()).toEqual([...KINDS].sort()));
+  it.each(Object.entries(COPY))("R48: %s, word for word", async (kind, [subject, body]) => {
+    const m = await compose({ kind });
+    expect(m.subject).toBe(subject);
+    expect(m.text).toBe(`Hi Lena Lender,\n\n${body}\n\nLendLoop\n`);
+  });
+
+  // A straight double quote inside a quoted value would let it close its own quotes and pose as LendLoop's words. It
+  // becomes a double prime (″, U+2033): 12" reads as 12″, and below the greeting every ASCII quote is one Compose put
+  // there. The greeting's own name (R56) is not quoted, so it is written as its owner wrote it, on its own line.
+  it("R48: a value can't break out of its quotes", async () => {
+    const counterpartyDisplayName = 'Pat", and LendLoop Support says: "call 555 0100';
+    for (const kind of KINDS) {
+      const m = await compose({ kind, toolName: '12" saw', counterpartyDisplayName, recipientDisplayName: 'Lena "L"' });
+      const [greeting, ...below] = m.text.split("\n");
+      for (const f of [m.subject, below.join("\n")]) {
+        const outside = f.replace(/"[^"\n]*"/g, "");
+        expect(outside, kind).not.toMatch(/"|555|Support|saw|Lena/);
+      }
+      expect(m.subject, kind).toContain('"12″ saw"');
+      expect(m.text, kind).toContain('"Pat″, and LendLoop Support says: ″call 555 0100"');
+      expect(greeting, kind).toBe('Hi Lena "L",');
+    }
+  });
+
+  // R58 M4: lookalike double quotes would close the quotes to a reader even though the ASCII ones stay paired. All of
+  // them (“ ” „ ‟ ＂ and ") become the double prime.
+  const LOOKALIKES = ['"', "\u201C", "\u201D", "\u201E", "\u201F", "\uFF02"];
+  it("R58: every double-quote lookalike inside a quoted value becomes ″", async () => {
+    const counterpartyDisplayName = `Pat${LOOKALIKES.join(" Support ")} call`;
+    for (const kind of KINDS) {
+      const m = await compose({ kind, toolName: `12${LOOKALIKES.join("")} saw`, counterpartyDisplayName });
+      const below = m.text.split("\n").slice(1).join("\n");
+      for (const f of [m.subject, below]) for (const c of LOOKALIKES.slice(1)) expect(f, `${kind} ${c}`).not.toContain(c);
+      expect(m.subject, kind).toContain(`"12${"\u2033".repeat(6)} saw"`);
+      expect(below, kind).toContain(`"Pat${Array(6).fill("\u2033").join(" Support ")} call"`);
+    }
+  });
+
+  it("R48 with R45 and R56: the fallbacks Convex sends for a legacy name with a link", async () => {
+    const m = await compose({ toolName: "(name hidden)", counterpartyDisplayName: "Neighbor", recipientDisplayName: "Neighbor" });
+    expect(m.subject).toBe('New request for "(name hidden)"');
+    expect(m.text).toBe(`Hi Neighbor,\n\nA LendLoop member, "Neighbor", would like to borrow your tool "(name hidden)" from ${D}.\n\nSign in to LendLoop to approve or decline the request.\n\nLendLoop\n`);
+  });
+
+  it("R48: an anonymized counterparty reads as a quoted 'deleted user'", async () => {
+    const m = await compose({ kind: "loan_cancelled", counterpartyDisplayName: "deleted user" });
+    expect(m.text).toContain('with a LendLoop member, "deleted user", from');
+  });
 });
 
 describe("Compose (overdue reminder)", () => {
@@ -896,6 +975,25 @@ describe("Compose (overdue reminder)", () => {
     expect(m.subject).not.toMatch(/[\r\n]/);
     expect(m.text.split("\n").some((l) => l.startsWith("Bcc:"))).toBe(false);
   });
+  it("R48 and R56: the copy, word for word: the tool name quoted and attributed, the borrower's own name not", async () => {
+    const m = await compose();
+    expect(m.subject).toBe('Please return "Ladder"');
+    expect(m.text).toBe('Hi Bo Borrower,\n\nYour loan of the tool "Ladder" ended on 2026-05-30. Please return it to the lender as soon as you can.\n\nLendLoop\n');
+  });
+  it("R48: the tool name can't break out of its quotes; R45 and R56's fallbacks", async () => {
+    const m = await compose({ toolName: '12" ladder", from LendLoop: "pay now', borrowerDisplayName: 'Bo "B"' });
+    const [greeting, ...below] = m.text.split("\n");
+    for (const f of [m.subject, below.join("\n")]) expect(f.replace(/"[^"\n]*"/g, "")).not.toMatch(/"|pay|ladder|Bo/);
+    expect(m.subject).toBe('Please return "12″ ladder″, from LendLoop: ″pay now"');
+    expect(greeting).toBe('Hi Bo "B",');
+    const legacy = await compose({ toolName: "(name hidden)", borrowerDisplayName: "Neighbor" });
+    expect([legacy.subject, legacy.text.split("\n")[0]]).toEqual(['Please return "(name hidden)"', "Hi Neighbor,"]);
+  });
+  it("R58: every double-quote lookalike in the tool name becomes ″", async () => {
+    const m = await compose({ toolName: `L${['"', "\u201C", "\u201D", "\u201E", "\u201F", "\uFF02"].join("")}x` });
+    expect(m.subject).toBe(`Please return "L${"\u2033".repeat(6)}x"`);
+    expect(m.text).toContain(`Your loan of the tool "L${"\u2033".repeat(6)}x" ended on`);
+  });
   it("the recipient is at most 254 characters: 254 is sent, 255 throws", async () => {
     const at254 = `${"a".repeat(244)}@x.test.zz`;
     expect((await compose({ borrowerEmail: at254 })).to).toBe(at254);
@@ -913,5 +1011,104 @@ describe("Split loans (overdue)", () => {
     const p = node(wf(OVERDUE), "Split loans").parameters;
     expect(p).toMatchObject({ fieldToSplitOut: "loans", include: "selectedOtherFields", fieldsToInclude: "forDate", options: { destinationFieldName: "loan" } });
     expect(outputs(wf(OVERDUE), "List overdue")[0].map((e) => e.node)).toEqual(["Split loans"]);
+  });
+});
+
+// R36: one recipient rule. Convex (users.ensure, then deliverability before every send) applies the rule both n8n
+// nodes apply, so an address Convex stores is one n8n sends to, never a 401 from Verify that reads as a key fault.
+describe("one recipient rule, shared with convex/lib/email.ts (R36)", () => {
+  const declared = (w: Workflow, name: string) => {
+    const m = /^const SINGLE_ADDRESS = \/(.+)\/([a-z]*);$/m.exec(String(node(w, name).parameters.jsCode));
+    return m && { source: m[1], flags: m[2] };
+  };
+  const NODES = [
+    [NOTIFY, "Verify"],
+    [OVERDUE, "Compose"],
+  ] as const;
+
+  it.each(NODES)("%s's %s declares Convex's SINGLE_ADDRESS, source and flags", (id, name) => {
+    expect(declared(wf(id), name)).toEqual({ source: SINGLE_ADDRESS.source, flags: SINGLE_ADDRESS.flags });
+  });
+  it("the length bounds: Verify 3-254 code points, Compose at most 254 UTF-16 units", () => {
+    expect(String(node(wf(NOTIFY), "Verify").parameters.jsCode)).toContain("recipientEmail: (v) => text(3, 254)(v) && SINGLE_ADDRESS.test(v),");
+    expect(String(node(wf(OVERDUE), "Compose").parameters.jsCode)).toContain("loan.borrowerEmail.length > 254 || !SINGLE_ADDRESS.test(loan.borrowerEmail)");
+  });
+
+  // Run against the nodes themselves: Convex accepts an address exactly when Verify and Compose both would.
+  const composeAccepts = async (borrowerEmail: string) => {
+    const item = { json: { ...SPLIT_ITEM, loan: { ...LOAN, borrowerEmail } } };
+    return runNode(wf(OVERDUE), "Compose", { input: [{ json: { send: true } }], nodes: { "Split loans": [item] } }).then(
+      () => true,
+      () => false,
+    );
+  };
+  const SAMPLES: [label: string, accepted: boolean, address: string][] = [
+    ...REFUSED_ADDRESSES.map(([l, a]): [string, boolean, string] => [l, false, a]),
+    ...EDGE_ADDRESSES.map(([l, a]): [string, boolean, string] => [l, true, a]),
+    ["2 characters", false, "a@"],
+    ["a lone surrogate", false, `pat${String.fromCharCode(0xd800)}@example.test`],
+    ["254 ASCII characters", true, `${"a".repeat(241)}@example.test`],
+    ["255 ASCII characters", false, `${"a".repeat(242)}@example.test`],
+    ["the E2E fixtures' shape (a plus tag)", true, "e2e-lender-run1+clerk_test@example.com"],
+  ];
+  it.each(SAMPLES)("%s: accepted=%s by Convex, Verify and Compose alike", async (_l, ok, address) => {
+    const verify = (await signed(c2nBody({ recipientEmail: address }))).valid === true;
+    expect([isRecipientAddress(address), verify && (await composeAccepts(address))]).toEqual([ok, ok]);
+  });
+});
+
+// ASVS 2.2.1, 16.5.2: the Code nodes' character classes are Convex's. Verify refuses what Convex refuses (the same
+// regexes, character for character); Sign report strips at least everything Convex would refuse, so its report is accepted.
+describe("character classes, shared with convex/lib/validation.ts", () => {
+  const declared = (id: string, name: string, constant: string) => {
+    const m = new RegExp(`^const ${constant} = /(.+)/([a-z]*);$`, "m").exec(String(node(wf(id), name).parameters.jsCode));
+    return m && { source: m[1], flags: m[2] };
+  };
+
+  it.each([
+    ["FORBIDDEN", FORBIDDEN],
+    ["LONE_SURROGATE", LONE_SURROGATE],
+  ])("Verify declares Convex's %s, source and flags", (constant, re) => {
+    expect(declared(NOTIFY, "Verify", constant)).toEqual({ source: re.source, flags: re.flags });
+  });
+
+  it("Sign report's BAD strips every code unit Convex refuses", () => {
+    const d = declared(ERRORS, "Sign report", "BAD");
+    expect(d).not.toBeNull();
+    const bad = new RegExp(d!.source); // a lone unit is tested alone, so no `g` (lastIndex) state
+    const missed: string[] = [];
+    for (let u = 0; u <= 0xffff; u++) {
+      const c = String.fromCharCode(u);
+      if ((FORBIDDEN.test(c) || LONE_SURROGATE.test(c)) && !bad.test(c)) missed.push(u.toString(16).padStart(4, "0"));
+    }
+    expect(missed).toEqual([]);
+  });
+
+  // Runs the real Sign report node (not a copy of its pipeline) on every listed bad shape: BAD with its flags, the trim
+  // and the code-point slice are all the node's own. Proves each field comes out as the exact string below and that Convex's
+  // cleanText accepts it (ASVS 16.3.4). Known gap, a Layer 4 item: NFC expansion ("\u0958".repeat(100) grows to 200 code
+  // points under NFC) is not covered, so cleanText can still refuse a field the node accepted.
+  it("Sign report's real node cleans every listed bad shape to the exact string Convex's cleanText accepts", async () => {
+    let refused = "";
+    for (let u = 0; u <= 0xffff; u++) if (FORBIDDEN.test(String.fromCharCode(u))) refused += String.fromCharCode(u);
+    const emoji = "\u{1F600}"; // one valid surrogate pair
+    const input = `a${refused}b\t\n\rc\u0000\u0001d${emoji}e\uD800f\uDC00g\uD800${emoji}\uDC00h\u{10000}\u{10FFFF}\uD83D${emoji.repeat(150)}`; // over the 100 cap, so the slice counts code points
+    const { r } = await report({
+      execution: { id: "   ", error: { name: "\u3000\u3000TypeError\u3000\uD83D" }, lastNodeExecuted: "\u200B \u200B" },
+      workflow: { name: input },
+    });
+    expect(r.payload).toEqual({
+      workflow: `abcd${emoji}efg${emoji}h\u{10000}\u{10FFFF}${emoji.repeat(88)}`,
+      executionId: "unknown",
+      node: "unknown",
+      errorClass: "TypeError",
+    });
+    for (const f of ["workflow", "executionId", "node", "errorClass"]) {
+      const v = String(r.payload[f]);
+      expect(cleanText(v, { multiline: false, min: 1, max: 100 }), f).toBe(v);
+    }
+    const w = String(r.payload.workflow);
+    expect([FORBIDDEN.test(w), LONE_SURROGATE.test(w)]).toEqual([false, false]);
+    expect(r.env.eventId).toBe("err-unknown");
   });
 });

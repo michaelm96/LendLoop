@@ -7,7 +7,19 @@ import { internal } from "./_generated/api";
 import type { DatabaseReader } from "./_generated/server";
 import { systemAction, systemMutation, systemQuery } from "./lib/functions";
 import { log } from "./lib/log";
-import { FETCH_TIMEOUT_MS, LEASE_MS, MAX_ATTEMPTS, SWEEP_BATCH, markDelivered, markFailed, webhookUrl, type LastError } from "./lib/outbox";
+import {
+  FETCH_TIMEOUT_MS,
+  LEASE_MS,
+  MAX_ATTEMPTS,
+  SWEEP_BATCH,
+  deliverability,
+  mailedName,
+  mailedToolName,
+  markDelivered,
+  markFailed,
+  webhookUrl,
+  type LastError,
+} from "./lib/outbox";
 import { SIGNATURE_HEADER, buildBody, hmacHex } from "./lib/signing";
 
 const ref = { id: v.id("outbox"), attempt: v.number() };
@@ -43,21 +55,9 @@ export const payload = systemQuery({
   handler: async ({ db }, { id, attempt }) => {
     const row = await db.get(id);
     if (row === null || row.status !== "pending" || row.attempts !== attempt) return { state: "stale" as const };
-    const skip = (reason: LastError) => ({ state: "skip" as const, reason });
-    const loan = await db.get(row.loanId);
-    if (loan === null) return skip("loan_missing");
-    const tool = await db.get(loan.toolId); // a soft-removed tool still has a name: its cancellation emails go out
-    if (tool === null) return skip("tool_missing");
-    const recipient = await db.get(row.recipientId);
-    if (recipient === null) return skip("recipient_missing");
-    if (recipient.anonymizedAt !== undefined) return skip("recipient_anonymized");
-    if (!recipient.email) return skip("no_email");
-    // An escalation waits in the outbox (backoff, sweep) after the daily job enqueued it, so it is re-checked here: the
-    // loan may have closed, or the lender been suspended, since (Decision 4; ASVS 2.3.1). Other kinds still go (R24).
-    if (row.kind === "overdue_escalation") {
-      if (loan.status !== "approved") return skip("loan_not_overdue");
-      if (recipient.suspendedAt !== undefined) return skip("recipient_suspended");
-    }
+    const d = await deliverability(db, row);
+    if (typeof d === "string") return { state: "skip" as const, reason: d };
+    const { loan, tool, recipient, email } = d;
     const counterparty = await db.get(row.recipientId === loan.lenderId ? loan.borrowerId : loan.lenderId);
     // Exactly these fields reach n8n (ASVS 14.2.6): the recipient's own email is the only email, and no internal id is
     // among them. The envelope eventId (the eventKey) embeds the loan id and, but for an escalation, the recipient's user id.
@@ -66,11 +66,10 @@ export const payload = systemQuery({
       eventId: row.eventKey,
       fields: {
         kind: row.kind,
-        recipientEmail: recipient.email,
-        recipientDisplayName: recipient.displayName || "Neighbor",
-        counterpartyDisplayName:
-          counterparty === null || counterparty.anonymizedAt !== undefined ? "deleted user" : counterparty.displayName || "Neighbor",
-        toolName: tool.name,
+        recipientEmail: email,
+        recipientDisplayName: mailedName(recipient.displayName),
+        counterpartyDisplayName: counterparty === null || counterparty.anonymizedAt !== undefined ? "deleted user" : mailedName(counterparty.displayName),
+        toolName: mailedToolName(tool.name),
         startDate: loan.startDate,
         endDate: loan.endDate,
         status: loan.status,
@@ -159,6 +158,15 @@ export const deliver = systemAction({
     if (sent === 502) {
       log("info", "outbox.left_to_n8n", { requestId, outboxId: id, attempt });
       return null;
+    }
+    // n8n replies 409 when Convex refused its claim. Up to the 60 s fetch timeout may pass between payload and that
+    // claim, so if the row stopped being deliverable since, the refusal is labelled a skip with that reason, not a
+    // failure (attempt 6 would go dead) (R38). This only classifies: the skip is decided in this query and applied by
+    // settle, which re-checks state and attempt only, so a row that changes in between fails closed (no email). The
+    // send itself is gated atomically at the claim (ASVS 15.4.2).
+    if (sent === 409) {
+      const again = await runQuery(internal.outbox.payload, { id, attempt });
+      if (again.state === "skip") return settle("skipped", again.reason);
     }
     return settle("failed", `http_${sent}`);
   },

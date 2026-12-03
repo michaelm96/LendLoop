@@ -43,6 +43,7 @@ async function lenderLoan(db: DatabaseReader, user: Doc<"users">, loanId: Id<"lo
 
 export const request = userMutation({
   action: "loans.request",
+  limit: "loanRequest",
   args: { toolId: v.id("tools"), startDate: v.string(), endDate: v.string() },
   check: async ({ db, user, today }, args) => {
     const tool = await db.get(args.toolId);
@@ -72,6 +73,7 @@ export const request = userMutation({
 
 export const cancel = userMutation({
   action: "loans.cancel",
+  limit: "loanAction",
   args: byId,
   check: async ({ db, user, today }, { loanId }) => {
     const loan = await db.get(loanId);
@@ -97,6 +99,7 @@ export const cancel = userMutation({
 
 export const approve = userMutation({
   action: "loans.approve",
+  limit: "loanAction",
   args: byId,
   check: async ({ db, user, today }, { loanId }) => {
     const loan = await lenderLoan(db, user, loanId);
@@ -139,6 +142,7 @@ export const approve = userMutation({
 
 export const decline = userMutation({
   action: "loans.decline",
+  limit: "loanAction",
   args: byId,
   check: async ({ db, user }, { loanId }) => {
     const loan = await lenderLoan(db, user, loanId);
@@ -154,6 +158,7 @@ export const decline = userMutation({
 // Returned and not returned notify nobody (spec §4.1 item 6).
 export const markReturned = userMutation({
   action: "loans.returned",
+  limit: "loanAction",
   args: byId,
   check: async ({ db, user, today }, { loanId }) => {
     const loan = await lenderLoan(db, user, loanId);
@@ -169,6 +174,7 @@ export const markReturned = userMutation({
 
 export const markNotReturned = userMutation({
   action: "loans.not_returned",
+  limit: "loanAction",
   args: byId,
   check: async ({ db, user, today }, { loanId }) => {
     const loan = await lenderLoan(db, user, loanId);

@@ -47,7 +47,8 @@ it("docs/security/authorization.md is generated from the matrix", () => {
 // Matrix completeness (both directions) and kind restrictions, using the same wrapper tag as no-raw-exports.
 // Visibility comes from Convex's own registration flags, never from the file path: a public function placed under
 // internal/ still lands in the public set and fails the MATRIX comparison.
-const loaded = import.meta.glob(["../../convex/**/*.ts", "!../../convex/_generated/**"], { eager: true }) as Record<
+// convex.config.ts (the component config) defines no functions and only loads in the Convex runtime.
+const loaded = import.meta.glob(["../../convex/**/*.ts", "!../../convex/_generated/**", "!../../convex/convex.config.ts"], { eager: true }) as Record<
   string,
   Record<string, unknown>
 >;
@@ -103,10 +104,12 @@ describe("matrix completeness", () => {
     expect(jobs.map((j) => j.job)).toContain("outbox-sweep"); // not vacuous
     for (const { job, fn } of jobs) expect(SYSTEM_FUNCTIONS.find((s) => s.fn === fn)?.trigger, `${job} → ${fn}`).toContain(job);
   });
-  it("the cron schedules are the plan's: the outbox sweep every minute, the loan jobs daily at 00:15 UTC", () => {
+  it("the cron schedules are the plan's: the outbox sweep every minute, the loan jobs daily at 00:15 UTC, retention daily at 03:00 UTC, the nonce purge hourly at :30", () => {
     expect(Object.fromEntries(Object.entries(crons.crons).map(([job, c]) => [job, c.schedule]))).toEqual({
       "outbox-sweep": { type: "interval", minutes: 1 },
       "loan-jobs": { type: "daily", hourUTC: 0, minuteUTC: 15 },
+      retention: { type: "daily", hourUTC: 3, minuteUTC: 0 },
+      "nonce-purge": { type: "hourly", minuteUTC: 30 },
     });
   });
   it("the HTTP routes are exactly HTTP_ROUTES, and every route handler is built by n8nRoute", () => {

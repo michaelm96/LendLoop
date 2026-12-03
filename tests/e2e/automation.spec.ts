@@ -3,7 +3,7 @@
 // (more where its own poll bounds add up to more) and
 // polls the Mailpit API with a bound (never a fixed sleep). Only notify-lender and notify-borrower act here, so nothing
 // mixes with flows.spec.ts; every email count is scoped to this test's recipient and its own tool name (R17).
-import { test as base, expect, type Page } from "@playwright/test";
+import { test as base, errors, expect, type Page } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
 import { NOREPLY, addressesIn, clearMail, compose, mailStays, mailTo, message, n8nReady, outboxFor, restore, until, waitForMail } from "../integration/helpers";
@@ -80,6 +80,27 @@ async function oneEmail(to: string, subject: string, timeoutMs = 120_000) {
   return m;
 }
 
+// F-12: the party's loan row shows `text` in its automation activity. A bounded poll that reloads the page each time, so
+// the text comes from a fresh query, not only from the live subscription. One probe takes at most 15 s (10 s load +
+// 5 s for the row); `until` may pass its deadline check just before 30 s, sleep 2 s, then probe once more: 47 s per call.
+// Only a timeout (the page or the row not there yet) retries; anything else fails at once with its own message: a
+// failed navigation, or not exactly one row for the tool.
+const ACTIVITY_POLL_MS = 30_000;
+const rowShows = (page: Page, path: "/incoming" | "/requests", tool: Tool, text: string) =>
+  until(`${path} to show "${text}" on ${tool.name}`, ACTIVITY_POLL_MS, async () => {
+    const row = page.getByRole("main").getByRole("listitem").filter({ hasText: tool.name });
+    try {
+      await page.goto(path, { timeout: 10_000 });
+      await row.first().waitFor({ timeout: 5_000 }); // the list loads after the page
+    } catch (e) {
+      if (e instanceof errors.TimeoutError) return undefined;
+      throw e;
+    }
+    const texts = await row.allTextContents(); // no wait: the list is loaded
+    if (texts.length !== 1) throw new Error(`expected exactly one ${path} row for ${tool.name}, found ${texts.length}`);
+    return texts[0].includes(text) ? true : undefined;
+  });
+
 const delivered = (loanId: string, kind: string) =>
   until(`the ${kind} row to be delivered`, 60_000, () => {
     const rows = outboxFor(loanId, kind);
@@ -87,22 +108,30 @@ const delivered = (loanId: string, kind: string) =>
   });
 
 test("request then approve: one email each, to the right person, naming the tool and the other party only", async ({ as }) => {
-  test.setTimeout(420_000); // poll bounds: 2 x (120 s email + 60 s delivered) + 2 x 10 s holds = 380 s, plus the UI
+  // Poll bounds, every poll counted one way. `until`: its bound + one 2 s sleep + one last probe. `mailStays`: its span +
+  // one last probe + one 2 s sleep. Probe allowances: a Mailpit read 1 s and an `npx convex data` read 10 s (the helpers
+  // set no timeout), a rowShows probe 15 s (enforced).
+  //   per side: email 120+2+1 = 123 s, delivered 60+2+10 = 72 s, activity row 30+2+15 = 47 s = 242 s; two sides = 484 s
+  //   holds: 2 x (10+1+2) = 26 s; all polls = 510 s
+  // Plus 40 s for the UI, the hooks and the four Mailpit reads outside a poll = 550 s.
+  test.setTimeout(550_000);
   const [lender, borrower] = [runUser(LENDER), runUser(BORROWER)];
   const lenderPage = await as(LENDER);
   const tool = await lenderTool(lenderPage, "Notify Happy Saw");
   const borrowerPage = await as(BORROWER);
   await requestInUi(borrowerPage, tool);
 
-  const created = await oneEmail(lender.email, `New request for ${tool.name}`);
-  expect(created.Text).toContain(`${borrower.firstName} would like to borrow your ${tool.name} from ${addDays(tool.today, 1)} to ${addDays(tool.today, 2)}.`);
+  const created = await oneEmail(lender.email, `New request for "${tool.name}"`);
+  expect(created.Text).toContain(`A LendLoop member, "${borrower.firstName}", would like to borrow your tool "${tool.name}" from ${addDays(tool.today, 1)} to ${addDays(tool.today, 2)}.`);
   const [loan] = await myLoans(borrowerPage, tool);
   await delivered(loan.id, "request_created");
+  await rowShows(lenderPage, "/incoming", tool, "Lender notified"); // F-12, after the real n8n delivery
 
   await act(lenderPage, "/incoming", tool, /^Approve/, "Request approved.");
-  const approved = await oneEmail(borrower.email, `Your request for ${tool.name} was approved`);
-  expect(approved.Text).toContain(`${lender.firstName} approved your request to borrow ${tool.name}`);
+  const approved = await oneEmail(borrower.email, `Your request for "${tool.name}" was approved`);
+  expect(approved.Text).toContain(`A LendLoop member, "${lender.firstName}", approved your request to borrow the tool "${tool.name}"`);
   await delivered(loan.id, "request_approved");
+  await rowShows(borrowerPage, "/requests", tool, "Borrower notified");
   // Held, not counted once: a duplicate send would land after the row is delivered.
   await mailStays(borrower.email, tool.name, 1, 10_000);
   await mailStays(lender.email, tool.name, 1, 10_000); // nothing more to the lender
@@ -115,7 +144,7 @@ test("double-clicking Request makes one loan and one email", async ({ as }) => {
   await requestInUi(borrowerPage, tool, "dblclick");
 
   expect(await myLoans(borrowerPage, tool)).toHaveLength(1);
-  await oneEmail(lender.email, `New request for ${tool.name}`);
+  await oneEmail(lender.email, `New request for "${tool.name}"`);
   await mailStays(lender.email, tool.name, 1, 15_000); // a second loan would have been emailed in the same sweep
   expect(await myLoans(borrowerPage, tool)).toHaveLength(1);
 });
@@ -127,9 +156,9 @@ test("the borrower cancels: the lender gets exactly one cancellation email", asy
   await requestInUi(borrowerPage, tool);
   await act(borrowerPage, "/requests", tool, /^Cancel request/, "Request cancelled.");
 
-  const cancelled = await oneEmail(lender.email, `Request for ${tool.name} cancelled`);
-  expect(cancelled.Text).toContain(`The request from ${runUser(BORROWER).firstName} to borrow your ${tool.name}`);
-  await oneEmail(lender.email, `New request for ${tool.name}`); // the request itself, once
+  const cancelled = await oneEmail(lender.email, `Request for "${tool.name}" cancelled`);
+  expect(cancelled.Text).toContain(`The request from a LendLoop member, "${runUser(BORROWER).firstName}", to borrow your tool "${tool.name}"`);
+  await oneEmail(lender.email, `New request for "${tool.name}"`); // the request itself, once
   await mailStays(lender.email, tool.name, 2, 10_000);
 });
 
@@ -141,12 +170,12 @@ test("the lender declines: the borrower gets exactly one decline and no approval
   await requestInUi(borrowerPage, tool);
   await act(lenderPage, "/incoming", tool, /^Decline/, "Request declined.");
 
-  const declined = await oneEmail(borrower.email, `Your request for ${tool.name} was declined`);
-  expect(declined.Text).toContain(`${runUser(LENDER).firstName} declined your request to borrow ${tool.name}`);
+  const declined = await oneEmail(borrower.email, `Your request for "${tool.name}" was declined`);
+  expect(declined.Text).toContain(`A LendLoop member, "${runUser(LENDER).firstName}", declined your request to borrow the tool "${tool.name}"`);
   const [loan] = await myLoans(borrowerPage, tool);
   await delivered(loan.id, "request_declined");
   await mailStays(borrower.email, tool.name, 1, 10_000);
-  expect(await mailTo(borrower.email, `Your request for ${tool.name} was approved`)).toEqual([]);
+  expect(await mailTo(borrower.email, `Your request for "${tool.name}" was approved`)).toEqual([]);
 });
 
 test("n8n stopped when the request is made: the request succeeds at once, and exactly one email arrives after n8n is back", async ({ as }) => {
@@ -169,7 +198,7 @@ test("n8n stopped when the request is made: the request succeeds at once, and ex
     await restore("n8n", "n8n-runners");
   }
   await n8nReady();
-  await oneEmail(lender.email, `New request for ${tool.name}`, 240_000);
+  await oneEmail(lender.email, `New request for "${tool.name}"`, 240_000);
   const [loan] = await myLoans(borrowerPage, tool);
   expect((await delivered(loan.id, "request_created")).attempts).toBeGreaterThanOrEqual(2);
   await mailStays(lender.email, tool.name, 1, 10_000);

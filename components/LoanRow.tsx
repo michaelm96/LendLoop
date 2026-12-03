@@ -4,6 +4,7 @@ import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import type { LoanDto } from "../convex/lib/dto";
 import type { Result } from "../convex/lib/errors";
+import { activityLine } from "../lib/activity";
 import { PHASE_LABEL, STATUS_LABEL } from "../lib/labels";
 import { effectiveToday } from "../lib/today";
 import { btn } from "../lib/ui";
@@ -45,6 +46,12 @@ export default function LoanRow({ loan, as, today: serverToday }: { loan: LoanDt
         {loan.startDate} to {loan.endDate} · Status: {STATUS_LABEL[status]}
         {loan.phase && ` · ${PHASE_LABEL[loan.phase]}`}
       </p>
+      {/* Automation activity (F-12), newest first: plain text, no live region (the row's status is the action result). */}
+      {loan.activity.map((a, i) => (
+        <p key={i} className="text-sm">
+          {activityLine(a)}
+        </p>
+      ))}
       {actions.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {actions.map(([label, run, done]) => (

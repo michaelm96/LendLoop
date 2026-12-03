@@ -1,26 +1,29 @@
 import { writeAudit } from "./lib/audit";
 import { LIMITS } from "./lib/domain";
 import { toMe } from "./lib/dto";
+import { isRecipientAddress } from "./lib/email";
 import { AppError } from "./lib/errors";
 import { identityMutation, userQuery } from "./lib/functions";
-import { cleanText } from "./lib/validation";
+import { cleanText, hasLink } from "./lib/validation";
 
-// Provisioning must never fail on a claim: anything unusable becomes "Neighbor".
+// Provisioning must never fail on a claim: anything unusable becomes "Neighbor", a name with a link included (R45: the
+// name is mailed from LendLoop's own sender).
 function displayNameFrom(raw: unknown): string {
   if (typeof raw !== "string") return "Neighbor";
   const cut = [...raw.normalize("NFC").trim()].slice(0, LIMITS.displayNameMax).join("");
   try {
-    return cleanText(cut, { min: 1, max: LIMITS.displayNameMax, multiline: false });
+    const name = cleanText(cut, { min: 1, max: LIMITS.displayNameMax, multiline: false });
+    return hasLink(name) ? "Neighbor" : name;
   } catch (e) {
     if (e instanceof AppError) return "Neighbor";
     throw e;
   }
 }
 
-// The email later becomes an n8n recipient, so even a signed claim is shape-checked (no CR/LF, controls, bidi).
-const EMAIL = /^[^\s@\p{Cc}\p{Cf}]+@[^\s@\p{Cc}\p{Cf}]+$/u;
+// The email later becomes an n8n recipient, so even a signed claim must pass n8n's own rule (R36); anything else is
+// stored as no email.
 function emailFrom(raw: unknown): string | undefined {
-  return typeof raw === "string" && raw.length <= 254 && EMAIL.test(raw) ? raw : undefined;
+  return isRecipientAddress(raw) ? raw : undefined;
 }
 
 export const ensure = identityMutation({

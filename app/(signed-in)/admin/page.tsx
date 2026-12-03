@@ -6,6 +6,7 @@ import { ResultMessage, useSubmit } from "../../../components/ResultMessage";
 import { api } from "../../../convex/_generated/api";
 import { LIMITS, LOAN_STATUSES, type LoanStatus } from "../../../convex/lib/domain";
 import type { AdminUserDto, ToolCardDto } from "../../../convex/lib/dto";
+import { countLabel } from "../../../lib/activity";
 import { errorMessage } from "../../../lib/errorMessages";
 import { CATEGORY_LABEL, PHASE_LABEL, STATUS_LABEL } from "../../../lib/labels";
 import { btn, field } from "../../../lib/ui";
@@ -14,6 +15,59 @@ import { retryClerkBanAction, suspendUserAction, unsuspendUserAction, type Admin
 const BAN_FAILED = "User is locked out of LendLoop, but the sign-in ban failed —";
 const UNBAN_FAILED = "User is unsuspended in LendLoop, but the sign-in ban could not be lifted. Lift it in the Clerk dashboard.";
 const table = "w-full border-collapse text-left text-sm [&_td]:border-t [&_td]:border-neutral-300 [&_td]:p-2 [&_th]:p-2 dark:[&_td]:border-neutral-700";
+
+// F-13. Counts only, never an outbox row (R37); every value is a React text node, never HTML.
+function AutomationHealthSection() {
+  const health = useQuery(api.admin.automationHealth);
+  return (
+    <section aria-labelledby="automation-health" className="space-y-3">
+      <h2 id="automation-health" className="text-lg font-semibold">
+        Automation health
+      </h2>
+      {health === undefined ? (
+        <p role="status">Loading…</p>
+      ) : (
+        <>
+          <dl className="flex flex-wrap gap-6 text-sm">
+            <div>
+              <dt className="font-medium">Pending notifications</dt>
+              <dd>{countLabel(health.pending)}</dd>
+            </div>
+            <div>
+              <dt className="font-medium">Dead notifications</dt>
+              <dd>{countLabel(health.dead)}</dd>
+            </div>
+          </dl>
+          {health.recent.length === 0 ? (
+            <p>No recent automation failures.</p>
+          ) : (
+            <table className={table}>
+              <caption className="sr-only">Recent automation failures, newest first</caption>
+              <thead>
+                <tr>
+                  <th scope="col">When (UTC)</th>
+                  <th scope="col">Kind</th>
+                  <th scope="col">Loan</th>
+                  <th scope="col">Detail</th>
+                </tr>
+              </thead>
+              <tbody>
+                {health.recent.map((e, i) => (
+                  <tr key={i}>
+                    <td>{new Date(e.at).toISOString().slice(0, 19).replace("T", " ")}</td>
+                    <td>{e.kind}</td>
+                    <td>{e.loanId ?? "—"}</td>
+                    <td>{e.detail}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
 
 function LoansSection() {
   const [status, setStatus] = useState<LoanStatus | "">("");
@@ -259,6 +313,7 @@ export default function AdminPage() {
         <p role="alert">{errorMessage("FORBIDDEN")}</p>
       ) : (
         <>
+          <AutomationHealthSection />
           <LoansSection />
           <UsersSection />
           <ListingsSection />

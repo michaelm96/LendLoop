@@ -2,21 +2,23 @@
 // wrapper's `run`, so it only writes and never throws AppError. Every closed loan goes through transition() (version
 // bump + outbox) and gets its own audit row, like loans.auto_decline (ASVS 16.2.1, 16.3.3). Loans in progress are
 // never touched. A suspended lender's in-progress loans stay open until they are unsuspended or an operator closeLoan
-// runs; anonymizeUser refuses a user who still lends one (internal/admin.ts).
+// runs; anonymizeUser refuses a user who still lends one (internal/admin.ts). Retention anonymizes only users with no
+// open loan, so its cascade closes no loan; it does soft-remove a suspended owner's hidden listings (convex/retention.ts).
 import type { DatabaseWriter } from "../_generated/server";
 import type { Doc, Id } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
 import { transition, type Notify } from "./notify";
 
-// Who triggered the cascade: an admin's users row, or the operator (no row). Same shape as users.suspendedBy.
-export type Actor = Id<"users"> | "operator";
+// Who triggered the cascade: an admin's users row, the operator (no row), or the retention job (system).
+export type Actor = Id<"users"> | "operator" | "system";
+const noRow = (a: Actor): a is "operator" | "system" => a === "operator" || a === "system";
 type Ctx = { now: number; today: string; requestId: string; actor: Actor };
 
 // The same rule loans.cancel applies: an approved loan can be cancelled only while today < startDate.
 const isFuture = (l: Doc<"loans">, today: string) => l.status === "approved" && today < l.startDate;
 
 async function audit(db: DatabaseWriter, c: Ctx, action: string, targetType: "loans" | "tools", targetId: string, reason: string) {
-  const who = c.actor === "operator" ? { actor: "operator" as const } : { actor: "user" as const, actorId: c.actor };
+  const who = noRow(c.actor) ? { actor: c.actor } : { actor: "user" as const, actorId: c.actor };
   await writeAudit(db, { requestId: c.requestId, ...who, action, targetType, targetId, decision: "allow", reason });
 }
 
@@ -86,8 +88,8 @@ export async function closeOpenActivity(
     .filter((q) => q.eq(q.field("removedAt"), undefined))
     .collect();
   for (const t of live) {
-    // removedBy names a users row, so it stays unset when the operator acts.
-    await db.patch(t._id, { removedAt: o.now, removalReason: "account_anonymized", ...(o.actor === "operator" ? {} : { removedBy: o.actor }) });
+    // removedBy names a users row, so it stays unset when the operator or the system acts.
+    await db.patch(t._id, { removedAt: o.now, removalReason: "account_anonymized", ...(noRow(o.actor) ? {} : { removedBy: o.actor }) });
     await audit(db, o, "tools.cascade_anonymize", "tools", t._id, reason);
   }
   return { declined, cancelled, removedTools: live.length };
@@ -99,9 +101,20 @@ export async function unsuspendAccount(db: DatabaseWriter, userId: Id<"users">) 
   await db.patch(userId, { suspendedAt: undefined, suspendedBy: undefined, suspensionReason: undefined });
 }
 
+// Spec §6.8, for the operator's anonymizeUser and retention's inactive users: close open activity, soft-remove
+// listings, then wipe the personal fields. Loans and audit rows keep only the id, so the user shows as "deleted user".
+// Privileges drop too (least privilege, ASVS 8.2): signing in again reactivates the row through users.ensure as a plain,
+// untrusted user.
+export async function anonymizeAccount(db: DatabaseWriter, userId: Id<"users">, c: Ctx) {
+  const out = await closeOpenActivity(db, userId, { ...c, mode: "anonymize" });
+  // suspendedAt and suspendedBy stay, so a reactivated row is still suspended; the reason is free text and goes.
+  await db.patch(userId, { email: undefined, displayName: undefined, suspensionReason: undefined, anonymizedAt: c.now, role: "user", trustedLender: false });
+  return out;
+}
+
 // Both suspend paths (admin and operator). The caller's check has already refused admins (admin path only),
-// self-targets and a second suspension.
-export async function suspendAccount(db: DatabaseWriter, u: Doc<"users">, reason: string, c: Ctx) {
+// self-targets and a second suspension. suspendedBy has no "system" (the job never suspends).
+export async function suspendAccount(db: DatabaseWriter, u: Doc<"users">, reason: string, c: Ctx & { actor: Exclude<Actor, "system"> }) {
   await db.patch(u._id, { suspendedAt: c.now, suspendedBy: c.actor, suspensionReason: reason });
   return closeOpenActivity(db, u._id, { ...c, mode: "suspend" });
 }

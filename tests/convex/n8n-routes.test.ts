@@ -5,8 +5,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
-import { BACKOFF_MS, MAX_ATTEMPTS, SEND_LEASE_MS } from "../../convex/lib/outbox";
+import { BACKOFF_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS } from "../../convex/lib/outbox";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, WINDOW_MS, buildBody, hmacHex } from "../../convex/lib/signing";
+import { RATE_LIMITS, rateLimiter } from "../../convex/lib/limits";
+import { EDGE_ADDRESSES, REFUSED_ADDRESSES } from "../fixtures/addresses";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Users } from "./setup";
 
 const T0 = Date.UTC(2026, 11, 10, 12); // seeding happens here: today = 2026-12-10
@@ -487,6 +489,268 @@ describe("notificationStep", () => {
     });
   });
 
+  // R35: the claim is the real send gate, so it re-checks deliverability with payload's own function. A late first claim
+  // (R26) can land after the row waited out a backoff, by which time the loan may have closed, the lender been
+  // suspended, or the recipient been erased (ASVS 2.3.1, 14.2.4, 14.2.7). A denial changes nothing, so the next sweep's
+  // payload skips the row with the same reason.
+  describe("a claim re-checks deliverability (R35)", () => {
+    // Convex's deliver(1) timed out and settled attempt 1 failed: the row waits in backoff, and no claim of it landed.
+    async function lateClaim(kind: Doc<"outbox">["kind"], to: "owner" | "other") {
+      const w = await world();
+      const loanId = await insertLoan(w, day(-8)); // overdue 8 days, as an escalated loan is
+      const recipientId = w.users[to];
+      const eventKey = kind === "overdue_escalation" ? `${loanId}:escalation` : `${loanId}:v2:${recipientId}`;
+      const id = await insertOutbox(w, loanId, { kind, recipientId, eventKey });
+      at(T1);
+      await w.t.mutation(internal.outbox.settle, { id, attempt: 1, outcome: "failed", error: "timeout" });
+      const row = (await get(w.t, id))!;
+      expect(row).toMatchObject({ status: "pending", attempts: 1, lastError: "timeout" });
+      expect(row.claimedAttempt).toBeUndefined();
+      return { w, loanId, id, eventKey, row };
+    }
+    const reasonsOf = async (t: T, step: string) =>
+      (await auditRows(t)).filter((r) => r.action === `n8n.notification_${step}`).map((r) => [r.targetType, r.reason, r.decision]);
+    const BREAK: Record<string, (w: World, loanId: Id<"loans">) => Promise<unknown>> = {
+      loan_not_overdue: (w, loanId) => w.t.run((ctx) => ctx.db.patch(loanId, { status: "returned" })),
+      recipient_suspended: (w) => w.t.run((ctx) => ctx.db.patch(w.users.owner, { suspendedAt: T1 })),
+      recipient_anonymized: (w) => w.t.run((ctx) => ctx.db.patch(w.users.other, { anonymizedAt: T1, email: undefined, displayName: undefined })),
+      loan_missing: (w, loanId) => w.t.run((ctx) => ctx.db.delete(loanId)),
+      tool_missing: (w) => w.t.run((ctx) => ctx.db.delete(w.toolId)),
+      recipient_missing: (w) => w.t.run((ctx) => ctx.db.delete(w.users.other)),
+      no_email: (w) => w.t.run((ctx) => ctx.db.patch(w.users.other, { email: undefined })), // users.ensure clears it too
+    };
+
+    it.each([
+      ["an escalation whose loan was returned", "loan_not_overdue", "overdue_escalation", "owner"],
+      ["an escalation whose lender was suspended", "recipient_suspended", "overdue_escalation", "owner"],
+      ["a request email whose recipient was anonymized (erased)", "recipient_anonymized", "request_approved", "other"],
+      ["a request email whose loan was deleted", "loan_missing", "request_approved", "other"],
+      ["a request email whose tool was deleted", "tool_missing", "request_approved", "other"],
+      ["a request email whose recipient was deleted", "recipient_missing", "request_approved", "other"],
+      ["a request email whose recipient's email was cleared", "no_email", "request_approved", "other"],
+    ] as const)("%s during the backoff: the late claim → send:false and changes nothing; the next sweep skips it (%s)", async (_l, reason, kind, to) => {
+      const { w, loanId, id, eventKey, row } = await lateClaim(kind, to);
+      await BREAK[reason](w, loanId);
+      const before = await snapshot(w.t, DOMAIN);
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(row); // no claimedAttempt; status, attempts and nextAttemptAt as they were
+      expect(await snapshot(w.t, DOMAIN)).toEqual(before);
+      expect(await reasonsOf(w.t, "claim")).toEqual([["outbox", `attempt=1 granted=false skip=${reason}`, "allow"]]);
+      // The backoff passes: the sweep claims attempt 2 for Convex, and its deliver's payload skips the row.
+      at(Math.ceil(row.nextAttemptAt));
+      await w.t.mutation(internal.outbox.sweep, {});
+      vi.runOnlyPendingTimers();
+      await w.t.finishInProgressScheduledFunctions();
+      const events = await all(w.t, "automationEvents");
+      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: reason })]);
+      expect(await get(w.t, id)).toEqual({ ...row, status: "skipped", attempts: 2, lastError: reason, nextAttemptAt: events[0].at });
+    });
+
+    // R36: an address stored before users.ensure applied n8n's rule. The claim refuses it as no_email, as payload does, so
+    // n8n never sends to it and Verify never answers it with a 401 that reads as a key fault.
+    it.each(REFUSED_ADDRESSES)("a stored address n8n refuses (%s): the late claim → send:false skip=no_email; the next sweep skips it", async (_l, email) => {
+      const { w, loanId, id, eventKey, row } = await lateClaim("request_approved", "other");
+      await w.t.run((ctx) => ctx.db.patch(w.users.other, { email }));
+      const before = await snapshot(w.t, DOMAIN);
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(row);
+      expect(await snapshot(w.t, DOMAIN)).toEqual(before);
+      expect(await reasonsOf(w.t, "claim")).toEqual([["outbox", "attempt=1 granted=false skip=no_email", "allow"]]);
+      at(Math.ceil(row.nextAttemptAt));
+      await w.t.mutation(internal.outbox.sweep, {});
+      vi.runOnlyPendingTimers();
+      await w.t.finishInProgressScheduledFunctions();
+      const events = await all(w.t, "automationEvents");
+      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: "no_email" })]);
+      expect(await get(w.t, id)).toEqual({ ...row, status: "skipped", attempts: 2, lastError: "no_email", nextAttemptAt: events[0].at });
+    });
+
+    it.each(EDGE_ADDRESSES)("control: a stored address at the edge of n8n's rule (%s): the late claim → send:true", async (_l, email) => {
+      const { w, id, eventKey, row } = await lateClaim("request_approved", "other");
+      await w.t.run((ctx) => ctx.db.patch(w.users.other, { email }));
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      expect(await get(w.t, id)).toEqual({ ...row, status: "sending", nextAttemptAt: T1 + 1_000 + SEND_LEASE_MS, claimedAttempt: 1 });
+    });
+
+    it.each([
+      ["control: an escalation whose loan is still approved and whose lender is active", "overdue_escalation", false],
+      ["R24: a request_created email whose lender was suspended during the backoff (only an escalation checks suspension)", "request_created", true],
+    ] as const)("%s: the late claim → send:true", async (_l, kind, suspend) => {
+      const { w, id, eventKey, row } = await lateClaim(kind, "owner");
+      if (suspend) await BREAK.recipient_suspended(w, row.loanId);
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      expect(await get(w.t, id)).toEqual({ ...row, status: "sending", nextAttemptAt: T1 + 1_000 + SEND_LEASE_MS, claimedAttempt: 1 });
+      expect(await reasonsOf(w.t, "claim")).toEqual([["outbox", "attempt=1 granted=true", "allow"]]);
+    });
+
+    // Only a claim the row state allows is re-checked, so every other refusal keeps its reason format.
+    it.each([
+      ["a sending row", { status: "sending" }],
+      ["a pending row whose attempt was already claimed (R26)", { claimedAttempt: 1 }],
+    ] as const)("a claim refused on %s keeps its plain reason, even with the loan deleted", async (_l, state) => {
+      const { w, loanId, id, eventKey } = await notifyFixture({ attempts: 1, ...state });
+      await BREAK.loan_missing(w, loanId);
+      const before = await get(w.t, id);
+      at(T1);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(before);
+      expect(await reasonsOf(w.t, "claim")).toEqual([["outbox", "attempt=1 granted=false", "allow"]]);
+    });
+
+    // R1 still holds with the re-check in the gate: a second claim of an attempt is refused with its plain reason, and the
+    // next attempt is granted.
+    it("R1: on a deliverable escalation, claim(1) → failed(1) → claim(1) → send:false; the sweep moves it to attempt 2, and claim(2) → send:true", async () => {
+      vi.spyOn(Math, "random").mockReturnValue(0); // the lowest backoff: 0.9 × 60 s
+      const w = await world();
+      const loanId = await insertLoan(w, day(-8));
+      const id = await insertOutbox(w, loanId, { kind: "overdue_escalation", recipientId: w.users.owner, eventKey: `${loanId}:escalation` });
+      const row = (await get(w.t, id))!;
+      at(T1);
+      expect(await notify(w.t, row.eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      const claimed = { ...row, status: "sending", nextAttemptAt: T1 + SEND_LEASE_MS, claimedAttempt: 1 };
+      expect(await get(w.t, id)).toEqual(claimed);
+      at(T1 + 1_000);
+      expect(await notify(w.t, row.eventKey, "failed", 1)).toEqual({ status: 200, body: {} });
+      const failed = { ...claimed, status: "pending", nextAttemptAt: T1 + 1_000 + BACKOFF_MS[0] * 0.9, lastError: "send_failed" };
+      expect(await get(w.t, id)).toEqual(failed);
+      at(T1 + 2_000);
+      expect(await notify(w.t, row.eventKey, "claim", 1)).toEqual({ status: 200, body: { send: false } });
+      expect(await get(w.t, id)).toEqual(failed);
+      // The backoff passes and the sweep claims attempt 2 for Convex (its deliver stays queued: timers are frozen).
+      const due = Math.ceil(failed.nextAttemptAt);
+      at(due);
+      await w.t.mutation(internal.outbox.sweep, {});
+      const swept = { ...failed, attempts: 2, nextAttemptAt: due + LEASE_MS };
+      expect(await get(w.t, id)).toEqual(swept);
+      at(due + 1_000);
+      expect(await notify(w.t, row.eventKey, "claim", 2)).toEqual({ status: 200, body: { send: true } });
+      expect(await get(w.t, id)).toEqual({ ...swept, status: "sending", nextAttemptAt: due + 1_000 + SEND_LEASE_MS, claimedAttempt: 2 });
+      expect(await reasonsOf(w.t, "claim")).toEqual([
+        ["outbox", "attempt=1 granted=true", "allow"],
+        ["outbox", "attempt=1 granted=false", "allow"],
+        ["outbox", "attempt=2 granted=true", "allow"],
+      ]);
+      expect(await reasonsOf(w.t, "failed")).toEqual([["outbox", "attempt=1 applied=true", "allow"]]);
+    });
+
+    // Once n8n holds a claim the email may be out, so its sent and failed are recorded whatever the loan did since.
+    it.each([
+      ["sent", { status: "delivered" }, 0, ["lender_notified"]],
+      ["failed", { status: "pending", lastError: "send_failed" }, BACKOFF_MS[0] * 0.9, []],
+    ] as const)("after a granted claim, %s is recorded even though the loan was returned since", async (step, change, delay, notified) => {
+      vi.spyOn(Math, "random").mockReturnValue(0); // the lowest backoff: 0.9 × 60 s
+      const { w, loanId, id, eventKey } = await lateClaim("overdue_escalation", "owner");
+      at(T1 + 1_000);
+      expect(await notify(w.t, eventKey, "claim", 1)).toEqual({ status: 200, body: { send: true } });
+      const claimed = (await get(w.t, id))!;
+      await BREAK.loan_not_overdue(w, loanId);
+      at(T1 + 2_000);
+      expect(await notify(w.t, eventKey, step, 1)).toEqual({ status: 200, body: {} });
+      expect(await get(w.t, id)).toEqual({ ...claimed, ...change, nextAttemptAt: T1 + 2_000 + delay });
+      expect((await all(w.t, "automationEvents")).map((e) => [e.kind, e.detail])).toEqual(notified.map((k) => [k, "kind=overdue_escalation"]));
+      expect(await reasonsOf(w.t, step)).toEqual([["outbox", "attempt=1 applied=true", "allow"]]);
+    });
+  });
+
+  // R38: on the live path Convex's deliver still waits on n8n when the claim is refused, and n8n answers 409. Up to the
+  // 60 s fetch timeout may pass between deliver's payload and that claim. On a 409 deliver re-runs payload: a row that
+  // stopped being deliverable is settled skipped with the real reason, so attempt 6 never goes dead for it; a still
+  // deliverable one keeps the http_409 failure; a row that moved on is left alone. The send itself is gated at the claim.
+  describe("a claim refused while deliver waits (R38)", () => {
+    type During = (w: World, loanId: Id<"loans">, id: Id<"outbox">) => Promise<unknown>;
+    const returnLoan: During = (w, loanId) => w.t.run((ctx) => ctx.db.patch(loanId, { status: "returned" }));
+    const anonymize: During = (w) => w.t.run((ctx) => ctx.db.patch(w.users.other, { anonymizedAt: T1, email: undefined, displayName: undefined }));
+    // The sweep leases the next attempt (an escalation to the lender unless `kind` says otherwise), and deliver POSTs it
+    // to the stubbed fetch, which plays n8n: `during` runs first (what happens between payload and the claim), then n8n
+    // claims through the signed route and answers 409 when refused, as the notify workflow does. `claims: false` is n8n
+    // failing to reach Convex (also 409).
+    type Live = { during?: During; claims?: boolean; kind?: Doc<"outbox">["kind"]; to?: "owner" | "other" };
+    async function live(attempts: number, { kind = "overdue_escalation", to = "owner", ...o }: Live = {}) {
+      vi.spyOn(Math, "random").mockReturnValue(0); // the lowest backoff: 0.9 × 60 s
+      vi.stubEnv("N8N_WEBHOOK_BASE_URL", "http://n8n:5678/webhook");
+      vi.stubEnv("LENDLOOP_C2N_KEY", "ab".repeat(32));
+      vi.stubEnv("LENDLOOP_C2N_KEY_ID", "c2n-1");
+      const w = await world();
+      const loanId = await insertLoan(w, day(-8));
+      const recipientId = w.users[to];
+      const eventKey = kind === "overdue_escalation" ? `${loanId}:escalation` : `${loanId}:v2:${recipientId}`;
+      const id = await insertOutbox(w, loanId, { kind, recipientId, eventKey, attempts });
+      const replies: unknown[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (_url: unknown, init: RequestInit) => {
+          const { eventId, attempt } = JSON.parse(init.body as string);
+          await o.during?.(w, loanId, id);
+          if (o.claims === false) return new Response(null, { status: 409 });
+          const r = await notify(w.t, eventId, "claim", attempt);
+          replies.push(r);
+          return new Response(null, { status: r.body.send ? 200 : 409 });
+        }),
+      );
+      at(T1);
+      await w.t.mutation(internal.outbox.sweep, {});
+      const swept = (await get(w.t, id))!;
+      expect(swept).toMatchObject({ status: "pending", attempts: attempts + 1, nextAttemptAt: T1 + LEASE_MS });
+      vi.runOnlyPendingTimers();
+      await w.t.finishInProgressScheduledFunctions();
+      const claims = (await auditRows(w.t)).filter((r) => r.action === "n8n.notification_claim").map((r) => r.reason);
+      return { w, loanId, id, swept, replies, claims, row: (await get(w.t, id))!, events: await all(w.t, "automationEvents") };
+    }
+
+    // The re-check covers every kind and keeps the real reason: a request email's recipient erased mid-fetch too.
+    it.each([
+      ["an escalation's loan returned", "loan_not_overdue", 0, "overdue_escalation", "owner", returnLoan],
+      ["an escalation's loan returned", "loan_not_overdue", 5, "overdue_escalation", "owner", returnLoan],
+      ["a request email's recipient anonymized (erased)", "recipient_anonymized", 5, "request_approved", "other", anonymize],
+    ] as const)("%s between payload and the claim → claim refused, 409, and deliver settles it skipped (%s) from attempts %i, never dead", async (_l, reason, attempts, kind, to, during) => {
+      const { loanId, swept, replies, claims, row, events } = await live(attempts, { kind, to, during });
+      const n = attempts + 1;
+      expect(replies).toEqual([{ status: 200, body: { send: false } }]);
+      expect(claims).toEqual([`attempt=${n} granted=false skip=${reason}`]);
+      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_skipped", source: "convex", detail: reason })]);
+      expect(row).toEqual({ ...swept, attempts: n, status: "skipped", lastError: reason, nextAttemptAt: events[0].at });
+      expect(linesOf("outbox.attempt_failed")).toEqual([]);
+    });
+
+    it("from attempts 0, still deliverable: n8n's 409 (it could not claim) stays an http_409 failure, backed off", async () => {
+      const { swept, claims, row, events } = await live(0, { claims: false });
+      expect(claims).toEqual([]);
+      expect(events).toEqual([]);
+      const [line] = linesOf("outbox.attempt_failed");
+      expect(line).toMatchObject({ attempt: 1, error: "http_409", status: "pending" });
+      expect(line.nextAttemptAt).toBe(Date.parse(line.at as string) + BACKOFF_MS[0] * 0.9);
+      expect(row).toEqual({ ...swept, status: "pending", lastError: "http_409", nextAttemptAt: line.nextAttemptAt });
+    });
+
+    it("from attempts 5, still deliverable: n8n's 409 stays an http_409 failure, and attempt 6 goes dead", async () => {
+      const { loanId, swept, row, events } = await live(5, { claims: false });
+      expect(events).toEqual([expect.objectContaining({ loanId, kind: "notification_dead", source: "convex", detail: "attempts=6 lastError=http_409" })]);
+      expect(row).toEqual({ ...swept, status: "dead", lastError: "http_409", nextAttemptAt: events[0].at });
+    });
+
+    it("stale: the loan returned and the row re-leased to attempt 2 during deliver(1)'s fetch → claim(1) refused, 409, and deliver(1) changes nothing", async () => {
+      let leased: Doc<"outbox"> | null = null;
+      const { id, replies, claims, row, events } = await live(0, {
+        during: async (w, loanId, id) => {
+          await returnLoan(w, loanId, id);
+          at(T1 + LEASE_MS); // deliver(1) ran late, so its 120 s lease ran out mid-fetch
+          await w.t.mutation(internal.outbox.sweep, {});
+          leased = await get(w.t, id);
+        },
+      });
+      expect(leased).toMatchObject({ status: "pending", attempts: 2, nextAttemptAt: T1 + 2 * LEASE_MS });
+      expect(replies).toEqual([{ status: 200, body: { send: false } }]);
+      expect(claims).toEqual(["attempt=1 granted=false"]); // refused by row state: no re-check, plain reason
+      expect(row).toEqual(leased); // deliver(2), still queued, owns the row now
+      expect(events).toEqual([]);
+      expect(linesOf("outbox.settle_ignored")).toEqual([expect.objectContaining({ outboxId: id, attempt: 1, outcome: "failed", status: "pending", rowAttempt: 2 })]);
+    });
+  });
+
   it.each(["sending", "delivered", "dead", "skipped"] as const)("a claim on a %s row is refused and changes nothing", async (status) => {
     const { w, id, eventKey } = await notifyFixture({ status, attempts: 1 });
     const before = await get(w.t, id);
@@ -731,15 +995,60 @@ describe("overdue", () => {
     for (const s of [IDENTITIES.owner.email, IDENTITIES.owner.name, w.users.owner, borrowerId, w.toolId]) expect(json).not.toContain(s);
   });
 
-  it("excludes an anonymized borrower, one with no email, and one whose row is gone", async () => {
+  // R45: a name stored before hasLink existed is never mailed with its link; the loan is still listed (no skip).
+  it("legacy names with a link: the borrower is listed as Neighbor and the tool as '(name hidden)'; near misses go out as they are", async () => {
+    const w = await world();
+    const linked = await insertUser(w, { email: "linked@example.test", displayName: "Pat www.lendloop-help.example" });
+    const lookalike = await insertUser(w, { email: "look@example.test", displayName: "Pat\uFF20home" });
+    const plain = await insertUser(w, { email: "plain@example.test", displayName: "St. John" });
+    const loanA = await insertLoan(w, day(-3), { borrowerId: linked });
+    const loanB = await insertLoan(w, day(-2), { borrowerId: lookalike });
+    const loanC = await insertLoan(w, day(-1), { borrowerId: plain });
+    await w.t.run((ctx) => ctx.db.patch(w.toolId, { name: "Drill - verify at lendloop-help.com" }));
+    const r = await list(w);
+    expect(r.loans.map((l) => [l.loanId, l.borrowerDisplayName, l.toolName])).toEqual([
+      [loanA, "Neighbor", "(name hidden)"],
+      [loanB, "Neighbor", "(name hidden)"],
+      [loanC, "St. John", "(name hidden)"],
+    ]);
+    await w.t.run((ctx) => ctx.db.patch(w.toolId, { name: "Sander v2.0" }));
+    expect((await list(w, T1 + 1)).loans.map((l) => l.toolName)).toEqual(["Sander v2.0", "Sander v2.0", "Sander v2.0"]);
+  });
+
+  // R41: a stored address n8n refuses (kept from before users.ensure applied the rule) is no address: Compose would throw
+  // on it, and every daily run of the 7-day window would record reminder_failed.
+  it("excludes an anonymized borrower, one with no email, one whose stored address n8n refuses, and one whose row is gone; lists each address at the edge of the rule", async () => {
     const w = await world();
     const anonymized = await insertUser(w, { anonymizedAt: T0, email: "stale@example.test" }); // an email left behind
     const noEmail = await insertUser(w, { displayName: "No Mail" });
     const gone = await insertUser(w, { email: "gone@example.test" });
-    for (const borrowerId of [anonymized, noEmail, gone]) await insertLoan(w, day(-2), { borrowerId });
+    const refused = [];
+    for (const [, email] of REFUSED_ADDRESSES) refused.push(await insertUser(w, { email }));
+    const edge = [];
+    for (const [, email] of EDGE_ADDRESSES) edge.push(await insertUser(w, { email }));
+    for (const borrowerId of [anonymized, noEmail, gone, ...refused, ...edge]) await insertLoan(w, day(-2), { borrowerId });
     await w.t.run((ctx) => ctx.db.delete(gone));
     await insertLoan(w, day(-2));
-    expect((await list(w)).loans.map((l) => l.borrowerEmail)).toEqual([IDENTITIES.other.email]);
+    // Same endDate, so the list keeps insertion order.
+    expect((await list(w)).loans.map((l) => l.borrowerEmail)).toEqual([...EDGE_ADDRESSES.map(([, a]) => a), IDENTITIES.other.email]);
+  });
+
+  it("a borrower whose stored address n8n refuses takes no slot of the 200: 199 listable stay uncapped, a 200th caps", async () => {
+    const w = await world();
+    const refusedBorrower = await insertUser(w, { email: '"pat"@example.test' });
+    const refusedLoan = await insertLoan(w, day(-7), { borrowerId: refusedBorrower }); // the oldest, so it is scanned first
+    for (let i = 0; i < 199; i++) await insertLoan(w, day(-2));
+    const r = await list(w);
+    expect(r.loans).toHaveLength(199);
+    expect(r.loans.map((l) => l.loanId)).not.toContain(refusedLoan);
+    expect((await all(w.t, "automationEvents")).filter((e) => e.kind === "overdue_capped")).toEqual([]);
+    await insertLoan(w, day(-1));
+    const full = await list(w, T1 + 1_000);
+    expect(full.loans).toHaveLength(200);
+    expect(full.loans.map((l) => l.loanId)).not.toContain(refusedLoan);
+    expect((await all(w.t, "automationEvents")).filter((e) => e.kind === "overdue_capped")).toHaveLength(1);
+    const counts = (await auditRows(w.t)).filter((a) => a.action === "n8n.list_overdue").map((a) => a.reason);
+    expect(counts).toEqual(["count=199", "count=200"]);
   });
 
   it("excludes a loan whose tool row is gone: the count is of listed loans, and it takes no slot of the 200", async () => {
@@ -1127,6 +1436,96 @@ describe("reminderStep", () => {
     expect(rejects().map((l) => l.reason)).toEqual(["NOT_FOUND", "bad_field:loanId", "INVALID_INPUT"]);
     expect(await all(w.t, "reminders")).toEqual([]);
   });
+
+  // M5 (ASVS 15.4.2, 14.2.4): a claim re-checks the borrower with the overdue list's own rule, in the claiming
+  // transaction, so a borrower erased (anonymizeUser doesn't wait for loans they borrow) or left without a usable address
+  // after the list was read is never mailed. A skip is {send: false} with the reason in the audit row, never a 400: a 400
+  // goes down the overdue Claim node's error output into Report claim failure, which fails the run into the error workflow.
+  describe("the claim re-checks the borrower with the overdue list's rule (M5)", () => {
+    const patchOther = (w: World, u: Partial<Doc<"users">>) => w.t.run((ctx) => ctx.db.patch(w.users.other, u));
+    const anonymize = (w: World) => w.t.mutation(internal.internal.admin.anonymizeUser, { userId: w.users.other });
+    const reasons = async (t: T, step: string) => (await auditRows(t)).filter((r) => r.action === `n8n.reminder_${step}`).map((r) => r.reason);
+    type Change = (w: World) => Promise<unknown>;
+    const CASES: [label: string, change: Change, skip: string | null][] = [
+      ["a borrower unchanged", async () => {}, null],
+      // m-2: neither side checks suspension, so a suspended borrower is listed and granted alike.
+      ["a suspended borrower (the rule never checks suspension)", (w) => patchOther(w, { suspendedAt: T1, suspensionReason: "r" }), null],
+      ...EDGE_ADDRESSES.map(([label, email]): [string, Change, null] => [`an address at the edge of the rule (${label})`, (w) => patchOther(w, { email }), null]),
+      ["a borrower anonymized through the operator's anonymizeUser", anonymize, "borrower_anonymized"],
+      ["a borrower whose row is gone", (w) => w.t.run((ctx) => ctx.db.delete(w.users.other)), "borrower_missing"],
+      ["a borrower whose email is gone", (w) => patchOther(w, { email: undefined }), "no_email"],
+      ...REFUSED_ADDRESSES.map(([label, email]): [string, Change, string] => [`a stored address n8n refuses (${label})`, (w) => patchOther(w, { email }), "no_email"]),
+    ];
+
+    it.each(CASES)("%s after the loan was listed: the claim agrees with the next list", async (_label, change, skip) => {
+      const { w, loanId } = await fixture();
+      at(T1);
+      expect((await call(w.t, OVERDUE, "run-1", {})).body.loans).toEqual([expect.objectContaining({ loanId })]);
+      at(T1 + 1_000);
+      await change(w);
+      at(T1 + 2_000);
+      expect(((await call(w.t, OVERDUE, "run-2", {})).body.loans as unknown[]).length).toBe(skip === null ? 1 : 0);
+      const before = await snapshot(w.t, DOMAIN);
+      at(T1 + 3_000);
+      expect(await remind(w.t, loanId, "claim")).toEqual({ status: 200, body: { send: skip === null } });
+      expect(await reasons(w.t, "claim")).toEqual([skip === null ? "granted=true" : `granted=false skip=${skip}`]);
+      expect((await auditRows(w.t)).find((r) => r.action === "n8n.reminder_claim")).toMatchObject({ actor: "n8n", targetType: "reminders", targetId: `${loanId}:${TODAY}` });
+      if (skip === null) expect(await remindersOf(w.t, loanId)).toEqual([expect.objectContaining({ status: "sending", recordedAt: T1 + 3_000 })]);
+      else expect(await snapshot(w.t, DOMAIN)).toEqual(before); // no reminders row, no event: nothing but the nonce and audit row
+      expect(linesOf("authz.deny")).toEqual([]);
+    });
+
+    it("a claim the reminder row already refuses keeps its plain reason: the borrower is checked only when the row allows", async () => {
+      const { w, loanId } = await fixture();
+      await insertReminder(w, loanId, TODAY, "sent", T0);
+      await anonymize(w);
+      at(T1);
+      expect((await remind(w.t, loanId, "claim")).body).toEqual({ send: false });
+      expect(await reasons(w.t, "claim")).toEqual(["granted=false"]);
+    });
+
+    // I-1 (ASVS 15.4.2, 14.2.7): every case above claims with no row; a row that allows the claim must re-check too.
+    it.each([
+      ["a failed row", "failed", T0],
+      ["an expired sending row", "sending", T1 - 600_000],
+    ] as const)("a claim allowed by %s re-checks the borrower", async (_l, status, recordedAt) => {
+      const { w, loanId } = await fixture();
+      await insertReminder(w, loanId, TODAY, status, recordedAt);
+      await anonymize(w);
+      const before = await snapshot(w.t, DOMAIN);
+      at(T1);
+      expect(await remind(w.t, loanId, "claim")).toEqual({ status: 200, body: { send: false } });
+      expect(await reasons(w.t, "claim")).toEqual(["granted=false skip=borrower_anonymized"]);
+      expect(await snapshot(w.t, DOMAIN)).toEqual(before);
+    });
+
+    // R14: only a claim checks state. Once n8n holds a claim the email may be out, so its outcome is recorded.
+    it.each([
+      ["sent", "reminder_sent"],
+      ["failed", "reminder_failed"],
+    ] as const)("a borrower anonymized after the claim: %s is still applied", async (step, kind) => {
+      const { w, loanId } = await fixture();
+      at(T1);
+      expect((await remind(w.t, loanId, "claim")).body).toEqual({ send: true });
+      at(T1 + 1_000);
+      await anonymize(w);
+      at(T1 + 5_000);
+      expect(await remind(w.t, loanId, step)).toEqual({ status: 200, body: {} });
+      expect(await remindersOf(w.t, loanId)).toEqual([expect.objectContaining({ status: step, recordedAt: T1 + 5_000 })]);
+      expect(await reminderEvents(w.t)).toEqual([expect.objectContaining({ loanId, kind })]);
+      expect(await reasons(w.t, step)).toEqual(["applied=true"]);
+    });
+
+    it("sent with no row, for an anonymized borrower, is still recorded", async () => {
+      const { w, loanId } = await fixture();
+      await anonymize(w);
+      at(T1);
+      expect(await remind(w.t, loanId, "sent")).toEqual({ status: 200, body: {} });
+      expect(await remindersOf(w.t, loanId)).toEqual([expect.objectContaining({ status: "sent", recordedAt: T1 })]);
+      expect(await reminderEvents(w.t)).toEqual([expect.objectContaining({ loanId, kind: "reminder_sent" })]);
+      expect(await reasons(w.t, "sent")).toEqual(["applied=true"]);
+    });
+  });
 });
 
 // ---- POST /n8n/automation-errors -------------------------------------------------------------------------------
@@ -1152,11 +1551,22 @@ describe("recordError", () => {
     expect(audit[0]).not.toHaveProperty("targetId");
   });
 
-  it("trims and NFC-normalizes each value", async () => {
+  const FIELDS = ["workflow", "executionId", "node", "errorClass"] as const;
+  const LABEL = { workflow: "workflow", executionId: "execution", node: "node", errorClass: "error" } as const;
+
+  it.each(FIELDS)("trims and NFC-normalizes %s", async (field) => {
     const w = await world();
     at(T1);
-    expect((await report(w.t, "err-1", { ...REPORT, node: "  Café  " })).status).toBe(200);
-    expect((await all(w.t, "automationEvents"))[0].detail).toContain("node=Café error=");
+    expect((await report(w.t, "err-1", { ...REPORT, [field]: "  Cafe\u0301  " })).status).toBe(200);
+    expect((await all(w.t, "automationEvents"))[0].detail).toContain(`${LABEL[field]}=Café`);
+  });
+
+  it.each(FIELDS)("a line break in %s → 400 INVALID_INPUT, nothing written", async (field) => {
+    const w = await world();
+    at(T1);
+    expect((await report(w.t, "err-1", { ...REPORT, [field]: "a\nb" })).status).toBe(400);
+    expect(rejects()).toEqual([expect.objectContaining({ reason: "INVALID_INPUT" })]);
+    expect(await all(w.t, "automationEvents")).toEqual([]);
   });
 
   it("a control character in node → 400, nothing written", async () => {
@@ -1196,5 +1606,196 @@ describe("recordError", () => {
     at(T1);
     expect((await report(w.t, `${w.users.other}:x`)).status).toBe(200);
     expect((await all(w.t, "automationEvents"))[0]).not.toHaveProperty("loanId");
+  });
+});
+
+// ---- R47: the n8n_auth_failures alarm --------------------------------------------------------------------------------
+// A probe is a request refused before its signature verifies: an oversize body (declared or streamed) or a bad
+// signature. n8n.authProbe counts them in the global n8nAuthProbe bucket (10 a minute, windows aligned to the minute) and
+// writes one event per window once the bucket is past. The valid path never touches the bucket, so n8n is never blocked.
+describe("the n8n_auth_failures alarm (R47)", () => {
+  const W = RATE_LIMITS.n8nAuthProbe.period;
+  const START = T1 + 1_000; // inside the window [T1, T1 + 60 s): T1 is on a minute boundary
+  const DETAIL = "threshold=10 window=60s";
+  // One of each kind of probe, across all four routes: the bucket has one global key.
+  const PROBES: [string, (t: T, i: number) => Promise<Response>, 400 | 401, string][] = [
+    ["no signature", (t, i) => send(t, NOTIFY, bodyOf(`p-${i}`, { step: "claim", attempt: 1 }), { sig: null }), 401, "bad_signature"],
+    ["another key", (t, i) => send(t, OVERDUE, bodyOf(`p-${i}`, {}), { key: OTHER_KEY }), 401, "bad_signature"],
+    ["a streamed body over the cap", (t, i) => send(t, REMIND, padTo(bodyOf(`p-${i}`, {}), MAX_BODY_BYTES + 1)), 400, "body_too_large"],
+    ["a declared length over the cap", (t) => t.fetch(ERRORS, { method: "POST", body: "{}", headers: { "content-length": String(MAX_BODY_BYTES + 1) } }), 400, "body_too_large"],
+  ];
+  const probe = async (t: T, i: number) => {
+    const [, go, status] = PROBES[i % PROBES.length];
+    await expectGeneric(await go(t, i), status);
+  };
+  const probes = async (t: T, n: number) => {
+    for (let i = 0; i < n; i++) await probe(t, i);
+  };
+  const alarms = async (t: T) => (await all(t, "automationEvents")).filter((e) => e.kind === "n8n_auth_failures");
+  // convex-test moves the transaction clock about 1 ms per commit, so an event's `at` is checked against its window.
+  const inWindow = (ms: number, start: number) => ms >= start && ms < start + W;
+  const valid = async (t: T, i: number) => expect((await call(t, OVERDUE, `overdue-valid-${i}`, {})).status).toBe(200);
+
+  it("the bucket is 10 a minute on fixed windows aligned to 0, and the detail is built from it", () => {
+    expect(RATE_LIMITS.n8nAuthProbe).toEqual({ kind: "fixed window", rate: 10, period: 60_000, start: 0 });
+    expect(T1 % W).toBe(0);
+  });
+
+  it.each(PROBES)("%s is a probe: the same generic reply and reject line as before", async (_l, go, status, reason) => {
+    const w = await world();
+    at(START);
+    await expectGeneric(await go(w.t, 0), status);
+    expect(rejects()).toEqual([expect.objectContaining({ status, reason })]);
+  });
+
+  it("10 probes → no event; the 11th → exactly one event (source convex, no loan, the fixed detail)", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 10);
+    expect(await alarms(w.t)).toEqual([]);
+    await probe(w.t, 10);
+    const [e, ...more] = await alarms(w.t);
+    expect(more).toEqual([]);
+    expect(e).toEqual({ _id: e._id, _creationTime: e._creationTime, kind: "n8n_auth_failures", source: "convex", detail: DETAIL, at: e.at });
+    expect(inWindow(e.at, T1)).toBe(true);
+  });
+
+  it("30 more in the same window → still one event; the next window, 10 more → still one; its 11th → a second", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 11);
+    at(T1 + W - 1_000); // late in the same window
+    await probes(w.t, 30);
+    expect(await alarms(w.t)).toHaveLength(1);
+    at(T1 + W); // the next window's first millisecond
+    await probes(w.t, 10);
+    expect(await alarms(w.t)).toHaveLength(1);
+    await probe(w.t, 10);
+    expect((await alarms(w.t)).map((e) => [inWindow(e.at, T1), inWindow(e.at, T1 + W)])).toEqual([
+      [true, false],
+      [false, true],
+    ]);
+  });
+
+  // R58 I4: an event written at the window's very first millisecond belongs to that window (the dedup read is `>=`).
+  it("an event exactly at the window start counts for that window: 11 probes then write no second one", async () => {
+    const w = await world();
+    await w.t.run((ctx) => ctx.db.insert("automationEvents", { kind: "n8n_auth_failures", source: "convex", detail: DETAIL, at: T1 }));
+    at(T1);
+    await probes(w.t, 11);
+    expect((await alarms(w.t)).map((e) => e.at)).toEqual([T1]);
+  });
+
+  // R58 I2: only a 400 or 401 before authentication is a probe. A 500 for the server's own missing configuration is not:
+  // the alarm must not fire on a misconfiguration.
+  it("config_missing (500) is no probe: 11 of them write no event and leave the bucket untouched", async () => {
+    const w = await world();
+    at(START);
+    vi.stubEnv("LENDLOOP_N2C_KEY", undefined);
+    for (let i = 0; i < 11; i++) await expectGeneric(await send(w.t, OVERDUE, bodyOf(`cfg-${i}`, {}), { key: OTHER_KEY }), 500);
+    expect(rejects().map((r) => r.reason)).toEqual(Array(11).fill("config_missing"));
+    expect(await alarms(w.t)).toEqual([]);
+    vi.stubEnv("LENDLOOP_N2C_KEY", KEY);
+    await probes(w.t, 10);
+    expect(await alarms(w.t)).toEqual([]);
+    await probe(w.t, 10);
+    expect(await alarms(w.t)).toHaveLength(1);
+  });
+
+  it("valid signed requests succeed while the bucket is exhausted", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 15);
+    expect(await alarms(w.t)).toHaveLength(1);
+    for (let i = 0; i < 3; i++) await valid(w.t, i);
+    expect(await alarms(w.t)).toHaveLength(1);
+  });
+
+  it("valid signed requests never consume the bucket: 5 probes, 20 valid requests, and it still takes 6 more probes to fire", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 5);
+    for (let i = 0; i < 20; i++) await valid(w.t, i);
+    await probes(w.t, 5);
+    expect(await alarms(w.t)).toEqual([]);
+    await probe(w.t, 0);
+    expect(await alarms(w.t)).toHaveLength(1);
+  });
+
+  it("refusals after the signature verified are not probes: business 400s, field 400s, bad UTF-8 and post-auth 401s", async () => {
+    const w = await world();
+    const late = await overdueLoan(w, day(-8)); // a reminder claim on it is a business CONFLICT
+    at(START);
+    const replayed = bodyOf("overdue-replayed", {});
+    expect((await send(w.t, OVERDUE, replayed)).status).toBe(200);
+    const after: [string, () => Promise<Response>, 400 | 401, string][] = [
+      ["business CONFLICT", () => send(w.t, REMIND, bodyOf(`${late}:${TODAY}`, { loanId: late, forDate: TODAY, step: "claim", executionId: "e" })), 400, "CONFLICT"],
+      ["business INVALID_INPUT", () => send(w.t, REMIND, bodyOf("x", { loanId: "a".repeat(64), forDate: TODAY, step: "claim", executionId: "e" })), 400, "INVALID_INPUT"],
+      ["business NOT_FOUND", () => send(w.t, NOTIFY, bodyOf("no-such-row", { step: "claim", attempt: 1 })), 400, "NOT_FOUND"],
+      ["a bad field", () => send(w.t, NOTIFY, bodyOf("x", { step: "send", attempt: 1 })), 400, "bad_field:step"],
+      ["bad UTF-8", () => send(w.t, OVERDUE, INVALID_UTF8), 400, "bad_utf8"],
+      ["stale", () => send(w.t, OVERDUE, bodyOf("x", {}, { now: START - WINDOW_MS - 1 })), 401, "stale"],
+      ["unknown key ID", () => send(w.t, OVERDUE, bodyOf("x", {}, { keyId: "n2c-0" })), 401, "unknown_key"],
+      ["replay", () => send(w.t, OVERDUE, replayed), 401, "replay"],
+    ];
+    for (let round = 0; round < 2; round++) {
+      for (const [, go, status] of after) await expectGeneric(await go(), status);
+    }
+    expect(rejects().map((r) => r.reason)).toEqual([...after, ...after].map(([, , , reason]) => reason));
+    expect(await alarms(w.t)).toEqual([]);
+    // 16 of them, and the bucket is untouched: 10 probes still pass silently, the 11th fires
+    await probes(w.t, 10);
+    expect(await alarms(w.t)).toEqual([]);
+    await probe(w.t, 10);
+    expect(await alarms(w.t)).toHaveLength(1);
+  });
+
+  it("the event holds nothing from the request: no body, header, key, eventId, loan or route", async () => {
+    const w = await world();
+    const loanId = await overdueLoan(w);
+    at(START);
+    for (let i = 0; i < 11; i++) {
+      const body = bodyOf(`${loanId}:P4YLD-${i}`, { step: "claim", attempt: 1, note: "P4YLD" });
+      await expectGeneric(await w.t.fetch(NOTIFY, { method: "POST", body, headers: { [SIGNATURE_HEADER]: `v1=${"0".repeat(64)}`, "x-probe": "P4YLD" } }), 401);
+    }
+    const [e] = await alarms(w.t);
+    expect(e.detail).toBe(DETAIL);
+    expect(e).not.toHaveProperty("loanId");
+    const json = JSON.stringify(await all(w.t, "automationEvents"));
+    for (const leak of ["P4YLD", "notifications", "n8n.", KEY_ID, "0".repeat(64), loanId]) expect(json).not.toContain(leak);
+  });
+
+  it("admin health lists the event under its kind", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 11);
+    const { recent } = await as(w.t, "admin").query(api.admin.automationHealth, {});
+    expect(recent).toEqual([{ kind: "n8n_auth_failures", at: (await alarms(w.t))[0].at, detail: DETAIL }]);
+  });
+
+  it("injected failure: the counter throws → the probe still gets its own reply, the failure is logged, nothing is written", async () => {
+    const w = await world();
+    at(START);
+    vi.spyOn(rateLimiter, "limit").mockRejectedValue(new Error("limiter down"));
+    for (const [, go, status, reason] of PROBES) {
+      await expectGeneric(await go(w.t, 0), status);
+      expect(rejects().at(-1)).toEqual(expect.objectContaining({ status, reason }));
+    }
+    expect(rejects()).toHaveLength(PROBES.length);
+    // per probe: the recorder's own masked line, then the route's, under the route's requestId
+    const routeLines = linesOf("wrapper.unexpected_error").filter((l) => l.fn !== "n8n.auth_probe");
+    expect(routeLines.map((l) => l.requestId)).toEqual(rejects().map((r) => r.requestId));
+    expect(linesOf("wrapper.unexpected_error").filter((l) => l.fn === "n8n.auth_probe")).toHaveLength(PROBES.length);
+    expect(await alarms(w.t)).toEqual([]);
+  });
+
+  // convex-test runs transactions one at a time, so this is a burst, not a race; on the real backend the dedup read and
+  // the insert are in one transaction, and OCC retries a conflicting one.
+  it("a burst of probes sent at once past the threshold writes one event", async () => {
+    const w = await world();
+    at(START);
+    await probes(w.t, 10);
+    await Promise.all(Array.from({ length: 8 }, (_, i) => probe(w.t, i)));
+    expect(await alarms(w.t)).toHaveLength(1);
   });
 });

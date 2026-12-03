@@ -17,13 +17,15 @@ export const daily = systemMutation({
     let escalated = 0;
     let skipped = 0;
     // Reminders cover days 1-7, so escalation starts at day 8. Newest first: a loan that just became eligible is visited
-    // before the old escalated backlog. Only newly handled loans count toward CAP, or 200 already-escalated (still
-    // unreturned) loans would starve newer ones; the rest wait for the next run.
-    // shortcut: escalated loans stay `approved` until the lender or operator closes them, so the backlog only grows and is
-    // re-read each run. Past the Convex per-transaction read limit this mutation would throw every run and roll back
-    // expiry and the run row with it (ASVS 16.5.2), hence the ESCALATION_SCAN_LIMIT ceiling (logged). Upgrade: an
-    // escalation marker on the loan, so escalated loans drop out of the scan; do it when the warning first appears.
-    const overdue = db.query("loans").withIndex("by_status_end", (q) => q.eq("status", "approved").lte("endDate", addDays(today, -8))).order("desc");
+    // first. Every loan handled is stamped escalatedAt (R64) and leaves this range, so the scan reads only loans not yet
+    // escalated: the newly eligible ones, and once each, loans escalated before the marker existed (enqueueEscalation
+    // backfills them, "exists"). Those don't count toward CAP, so they can't starve newer ones; ESCALATION_SCAN_LIMIT
+    // stays as the ceiling (logged) on that one-time backfill, so it can't pass the Convex per-transaction read limits
+    // and roll back expiry and the run row with it (ASVS 16.5.2).
+    const overdue = db
+      .query("loans")
+      .withIndex("by_status_escalated_end", (q) => q.eq("status", "approved").eq("escalatedAt", undefined).lte("endDate", addDays(today, -8)))
+      .order("desc");
     let scanned = 0;
     for await (const loan of overdue) {
       if (escalated + skipped >= CAP) break;

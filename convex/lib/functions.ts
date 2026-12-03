@@ -21,12 +21,15 @@ import {
   type ActionCtx,
   type DatabaseReader,
   type DatabaseWriter,
+  type MutationCtx,
 } from "../_generated/server";
+import { internal } from "../_generated/api";
 import type { Doc } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
-import { PendingSessionError, SuspendedCallerError, assertAdmin, getCaller, isActiveSession } from "./authz";
+import { PendingSessionError, SuspendedCallerError, assertAdmin, assertNotSuspended, getCaller, isActiveSession, resolveCaller } from "./authz";
 import { todayUtc } from "./dates";
 import { AppError, type ErrorCode, type Result } from "./errors";
+import { rateLimiter, type LimitName } from "./limits";
 import { log } from "./log";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, WINDOW_MS, parseSigned, verifySignature, type FieldCheck } from "./signing";
 
@@ -42,6 +45,8 @@ export type Plan = { audit: { targetType: string; targetId?: string; reason?: st
 type MutationDef<A extends PropertyValidators, P extends Plan, O> = {
   action: string;
   args: A;
+  // The function's own bucket (lib/limits.ts). humanTiming and, for admins, adminAction always apply on top.
+  limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure" | "n8nAuthProbe">;
   check: (ctx: CheckCtx, args: ObjectType<A>) => Promise<P>; // read-only; throw AppError to deny
   run: (ctx: RunCtx, args: ObjectType<A>, plan: P) => Promise<O>; // writes only; must not throw AppError
   // For creates: the new id only exists after run. Any throw here rolls the whole mutation back.
@@ -139,9 +144,19 @@ export function adminQuery<A extends PropertyValidators, R>(def: QueryDef<A, R> 
   return decidedQuery("adminQuery", "admin", def.action, def.args, (ctx, user, a) => def.handler({ ...ctx, user: user! }, a));
 }
 
+// Takes one token from a bucket (ASVS 2.4.1, 2.4.2). Over the limit it denies with RATE_LIMITED; the reason holds
+// only the bucket name and the retry delay in ms.
+async function limit(ctx: MutationCtx, name: LimitName, key: string): Promise<void> {
+  const { ok, retryAfter } = await rateLimiter.limit(ctx, name, { key });
+  if (!ok) throw new AppError("RATE_LIMITED", `${name} retryAfter=${Math.ceil(retryAfter)}`);
+}
+
 // check (reader-only) decides; run (writer) acts. A deny commits only its audit row, because check
 // had nothing it could write with. Non-AppError throws propagate (foreign ConvexErrors masked):
-// rollback, generic client error.
+// rollback, generic client error. humanTiming is taken as soon as the caller's users row is resolved, before the
+// suspension and admin checks, so every deny that writes an audit row is bounded too (R50). The other limits follow
+// the admin check. All limits run before check, so a limited call reads no target; a call any later step denies has
+// still spent its tokens, and a call that rolls back gets them back.
 function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
   kind: string,
   admin: boolean,
@@ -156,18 +171,22 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
       const db = readOnly(ctx.db);
       let user: Doc<"users"> | undefined;
       let plan: P;
-      // Only getCaller, assertAdmin and check may deny. An AppError from run is a bug and must roll back.
+      // Only the caller checks, the limits and check may deny. An AppError from run is a bug and must roll back.
       try {
-        user = await getCaller({ auth: ctx.auth, db });
+        user = await resolveCaller({ auth: ctx.auth, db });
+        await limit(ctx, "humanTiming", user._id);
+        assertNotSuspended(user);
         if (admin) assertAdmin(user);
+        if (admin) await limit(ctx, "adminAction", user._id);
+        if (def.limit) await limit(ctx, def.limit, user._id);
         plan = await def.check({ db, user, now, today }, args);
       } catch (e) {
         if (!(e instanceof AppError)) throw masked(e, requestId, def.action);
         const actorId = actorOf(e, user);
         log("warn", "authz.deny", { requestId, fn: def.action, actorId, subject: subjectOf(e), decision: "deny", code: e.code, reason: e.reason });
-        // Audit rows only for callers with a users row. UNAUTHENTICATED and NOT_PROVISIONED are log-only,
-        // which bounds audit-table growth until rate limits exist (spec §6.3).
-        if (actorId !== undefined) {
+        // Audit rows only for callers with a users row. UNAUTHENTICATED and NOT_PROVISIONED are log-only (spec §6.3),
+        // and so is RATE_LIMITED: an audit row per refused call would let a flood grow the audit table.
+        if (actorId !== undefined && e.code !== "RATE_LIMITED") {
           await writeAudit(ctx.db, {
             requestId,
             actorId,
@@ -212,7 +231,8 @@ export function adminMutation<A extends PropertyValidators, P extends Plan, O>(d
   return auditedMutation("adminMutation", true, def);
 }
 
-// Only users.ensure uses this: identity required, users row not required.
+// Only users.ensure uses this: identity required, users row not required. Limited by `ensure`, keyed by
+// identity.subject (there may be no users row yet); no humanTiming. A limited call is log-only.
 export function identityMutation<A extends PropertyValidators, R>(def: {
   action: string;
   args: A;
@@ -236,6 +256,12 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
       }
       let data: R;
       try {
+        const { ok, retryAfter } = await rateLimiter.limit(ctx, "ensure", { key: identity.subject });
+        if (!ok) {
+          const reason = `ensure retryAfter=${Math.ceil(retryAfter)}`;
+          log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "RATE_LIMITED", reason });
+          return { ok: false, code: "RATE_LIMITED" };
+        }
         data = await def.handler({ db: ctx.db, identity, now: Date.now(), requestId }, args);
       } catch (e) {
         throw masked(e, requestId, def.action);
@@ -286,12 +312,14 @@ export function operatorMutation<A extends PropertyValidators, P extends Plan, O
 
 // Layer 2 functions with no caller: crons and the outbox. Internal, so only the scheduler or another function reaches
 // them. They make no access decision and write no audit row by themselves: the function that uses one decides and
-// audits what it changes. Every throw is masked and rethrown, so a mutation rolls back.
+// audits what it changes. Every throw is masked and rethrown, so a mutation rolls back. `limit` takes one token from the
+// global n8nAuthProbe bucket (no key) in this mutation's transaction, for n8n.authProbe. It names that bucket only: a
+// per-user bucket called here would become one global row (R58 M6).
 export function systemMutation<A extends PropertyValidators, R>(def: {
   action: string;
   args: A;
   handler: (
-    ctx: { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string },
+    ctx: { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string; limit: (name: "n8nAuthProbe") => Promise<{ ok: boolean }> },
     args: ObjectType<A>,
   ) => Promise<R>;
 }): RegisteredMutation<"internal", ObjectType<A>, Promise<R>> {
@@ -300,8 +328,9 @@ export function systemMutation<A extends PropertyValidators, R>(def: {
     handler: async (ctx, args: ObjectType<A>): Promise<R> => {
       const requestId = crypto.randomUUID();
       const now = Date.now();
+      const limit = (name: "n8nAuthProbe") => rateLimiter.limit(ctx, name);
       try {
-        return await def.handler({ db: ctx.db, scheduler: ctx.scheduler, now, today: todayUtc(now), requestId }, args);
+        return await def.handler({ db: ctx.db, scheduler: ctx.scheduler, now, today: todayUtc(now), requestId, limit }, args);
       } catch (e) {
         throw masked(e, requestId, def.action);
       }
@@ -415,11 +444,34 @@ const GENERIC = { 400: "bad_request", 401: "unauthorized", 500: "server_error" }
 const respond = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
+// The body, never read past MAX_BODY_BYTES (R46; ASVS 2.4.1), or null when it is larger. A declared content-length over
+// the cap, or one that is not a plain non-negative integer, is refused unread. Then the stream is read only until it
+// passes the cap and is cancelled there, so a missing or lying content-length can't make the route buffer the rest.
+async function readCapped(request: Request): Promise<Uint8Array<ArrayBuffer> | null> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && !(/^\d+$/.test(declared) && Number(declared) <= MAX_BODY_BYTES)) return null;
+  const buf = new Uint8Array(MAX_BODY_BYTES);
+  let size = 0;
+  const reader = request.body?.getReader();
+  if (reader) {
+    for (let r = await reader.read(); !r.done; r = await reader.read()) {
+      if (size + r.value.byteLength > MAX_BODY_BYTES) {
+        await reader.cancel();
+        return null;
+      }
+      buf.set(r.value, size);
+      size += r.value.byteLength;
+    }
+  }
+  return buf.slice(0, size);
+}
+
 // n8n -> Convex. convex/http.ts registers each one inline, POST only (ASVS 4.1.4); it is never exported. The steps
 // run in order, and nothing touches the payload before the HMAC over the raw bytes is verified (ASVS 13.2.1): size,
 // config, signature, UTF-8, envelope (key ID, +/-WINDOW_MS, nonce, eventId), the route's field allow-list (ASVS 2.2.1),
 // then the service mutation. Callers only ever get a generic body (ASVS 16.5.1); every rejection logs a categorical
-// reason, never a body, payload, key, signature or nonce (ASVS 16.3.2, 16.3.3).
+// reason, never a body, payload, key, signature or nonce (ASVS 16.3.2, 16.3.3). A rejection at the size or signature
+// step is also a probe for the n8n_auth_failures alarm, detection on top of that log line; nothing is limited.
 // P comes from `mutation` alone (NoInfer), so the compiler holds `fields` to exactly the mutation's payload keys and
 // `optional` to its optional ones: whatever the allow-list passes, the args validator accepts (a 400, never a 500).
 // An empty payload takes Record<string, never>: the mapped type would be `{}`, which skips excess-property checks.
@@ -435,17 +487,29 @@ export function n8nRoute<P, O>(def: {
       log(status === 500 ? "error" : "warn", "n8n.reject", { requestId, route: def.action, status, reason });
       return respond(status, { error: GENERIC[status] });
     };
+    // Refused before the signature verified (an oversize body or a bad signature): a probe, counted by n8n.authProbe for
+    // the n8n_auth_failures alarm (R47). Nothing from the request is passed. The alarm never changes the reply: a failed
+    // count is logged under this requestId and the request is refused as it would have been.
+    const probe = async (status: 400 | 401, reason: string) => {
+      const res = reject(status, reason);
+      try {
+        await ctx.runMutation(internal.n8n.authProbe, {});
+      } catch (e) {
+        masked(e, requestId, def.action);
+      }
+      return res;
+    };
     // One catch for every step, so no throw reaches Convex's default error response.
     try {
-      const body = new Uint8Array(await request.arrayBuffer());
-      if (body.byteLength > MAX_BODY_BYTES) return reject(400, "body_too_large");
+      const body = await readCapped(request);
+      if (body === null) return await probe(400, "body_too_large");
       const key = process.env.LENDLOOP_N2C_KEY;
       const keyId = process.env.LENDLOOP_N2C_KEY_ID;
       if (!key || !keyId) {
         log("error", "n8n.config_missing", { requestId, route: def.action });
         return reject(500, "config_missing");
       }
-      if (!(await verifySignature(key, body, request.headers.get(SIGNATURE_HEADER)))) return reject(401, "bad_signature");
+      if (!(await verifySignature(key, body, request.headers.get(SIGNATURE_HEADER)))) return await probe(401, "bad_signature");
       let text: string;
       try {
         text = new TextDecoder("utf-8", { fatal: true }).decode(body);

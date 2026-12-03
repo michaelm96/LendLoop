@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- tests deliberately pass malformed values */
 import { describe, expect, it } from "vitest";
 import { AppError } from "../../convex/lib/errors";
-import { cleanText, validateLoanDates, validateToolInput } from "../../convex/lib/validation";
+import { cleanText, hasLink, validateLoanDates, validateToolInput } from "../../convex/lib/validation";
 
 const today = "2026-12-10";
 const bad = (fn: () => unknown) => {
@@ -141,4 +141,113 @@ describe("validateToolInput", () => {
     bad(() => validateToolInput({ ...base, condition: "constructor" }));
     for (const c of ["new", "good", "fair", "worn"]) expect(() => validateToolInput({ ...base, condition: c })).not.toThrow();
   });
+});
+
+// R45: anything a mail client would autolink. The rule: a URL scheme, `www.`, `@`, a dot followed by 2-24 letters (each
+// with its combining marks) and then the end or a non-letter, or a dotted IPv4 address; matched after NFKC, with
+// default-ignorable characters removed and U+3002 read as a dot (R58).
+describe("hasLink", () => {
+  const LINKS: [string, string][] = [
+    // the brief's examples
+    ["example.com", "a bare domain"],
+    ["lendloop-help.com/x", "a domain with a path"],
+    ["Bosch.de", "a two-letter TLD after a capital"],
+    ["LendLoop Security - verify at lendloop-help.com", "the phishing name"],
+    // schemes, www and @, any case
+    ["http://x", "http"],
+    ["HTTPS://X", "uppercase scheme"],
+    ["see ftp://files", "a scheme mid-text"],
+    ["svn+ssh://host", "a scheme with + and -"],
+    ["a1.b-c+d://x", "a scheme with digits, dots, + and -"],
+    ["1http://x", "a scheme after a digit (http:// is still in it)"],
+    ["www.x", "www."],
+    ["Visit WWW.X now", "uppercase www."],
+    ["Pat @ home", "a lone @"],
+    ["pat@example", "an address without a dot"],
+    // bare-domain boundaries
+    [".co", "exactly 2 letters at the end"],
+    [`a.${"b".repeat(24)}`, "exactly 24 letters at the end"],
+    ["x.com!", "a TLD then punctuation"],
+    ["x.com5", "a TLD then a digit"],
+    ["x.com y", "a TLD then a space"],
+    ["shop.example.co.uk", "several labels"],
+    ["пример.рф", "a Cyrillic IDN"],
+    ["例え.テスト", "a Japanese IDN"],
+    ["münchen.de", "accented letters before the dot"],
+    ["x.café", "an accented TLD"],
+    // lookalikes, folded by NFKC (or read as a dot)
+    ["example\uFF0Ecom", "fullwidth full stop ．"],
+    ["pat\uFF20home", "fullwidth commercial at ＠"],
+    ["\uFF57\uFF57\uFF57\uFF0Ex", "fullwidth www．"],
+    ["\uFF48\uFF54\uFF54\uFF50\uFF1A\uFF0F\uFF0Fx", "fullwidth http：／／"],
+    ["example.\uFF43\uFF4F\uFF4D", "a fullwidth TLD"],
+    ["example\u3002com", "ideographic full stop 。 (IDNA reads it as a dot)"],
+    ["example\uFF61com", "halfwidth ideographic full stop ｡ (NFKC → 。)"],
+    ["example\u2024com", "one dot leader ․ (NFKC → .)"],
+    // R58 I1: invisible (default-ignorable) characters a URL parser drops, inside or right after the TLD
+    ["lendloop-help.c\u00ADom", "a soft hyphen inside the TLD"],
+    ["lendloop-help.\uFE0Fcom", "VS16 right after the dot"],
+    ["lendloop-help.\u034Fcom", "a combining grapheme joiner after the dot"],
+    ["lendloop-help.c\u180Bom", "Mongolian free variation selector 1 inside the TLD"],
+    ["lendloop-help.c\u{E0100}om", "a supplementary variation selector inside the TLD"],
+    // R58 M1: TLDs whose letters carry spacing combining marks
+    ["lendloop-help.\u092D\u093E\u0930\u0924", "x.भारत (Devanagari)"],
+    ["lendloop-help.\u09AD\u09BE\u09B0\u09A4", "x.ভারত (Bengali)"],
+    // R58 M2: a dotted IPv4 address
+    ["verify at 203.0.113.5/login", "an IPv4 address with a path"],
+    ["1.2.3.4", "an IPv4 address alone"],
+    ["Firmware 1.2.3.4", "a four-part version: refused too (an accepted false positive)"],
+  ];
+  const PLAIN: [string, string][] = [
+    // the brief's examples
+    ["v2.0", "a version number"],
+    ["St. John", "an abbreviation then a space"],
+    ["20.5V", "a decimal then a unit"],
+    ["e.g. a drill", "e.g."],
+    // boundaries
+    ["", "empty"],
+    ["Cordless drill", "ordinary words"],
+    [".c", "1 letter after the dot"],
+    ["J.R.R. Tolkien", "initials: 1 letter between dots"],
+    [`a.${"b".repeat(25)}`, "25 letters after the dot"],
+    ["DeWalt 20V", "digits and letters, no dot"],
+    ["3.5mm jack", "a digit after the dot"],
+    ["Drill...", "dots only"],
+    ["Drill. Saw", "a dot then a space"],
+    ["x.\u0301ab", "a combining mark (not a letter) right after the dot"],
+    ["ftp:/x", "one slash is no scheme"],
+    ["://x", "no scheme name"],
+    ["wwwx", "www without its dot"],
+    ["🔧".repeat(80), "80 emoji (max length)"],
+    ["a".repeat(80), "80 letters (max length)"],
+    // R58 M7: a 25-letter run whose 25th letter is not ASCII is still too long for a TLD
+    [`a.${"b".repeat(24)}\u00E9`, "24 letters then é after the dot"],
+    // R58 M2: only four dotted numbers are an address
+    ["v1.2.3", "a three-part version"],
+    ["Sander 1.2.3", "a three-part version after a space"],
+    ["20.5V 4.0Ah", "a voltage and a capacity"],
+    ["v1.2.3.4", "a v-prefixed four-part version (no word boundary before the 1)"],
+    ["12.03.2026", "a date with a four-digit year"],
+    // R58 I1: ignorables are dropped only for matching; a name with them that holds no link is still none
+    ["Drill \u{1F527}\uFE0F", "an emoji with VS16"],
+  ];
+  it.each(LINKS)("%j is a link (%s)", (text) => expect(hasLink(text)).toBe(true));
+  it.each(PLAIN)("%j is no link (%s)", (text) => expect(hasLink(text)).toBe(false));
+});
+
+describe("validateToolInput refuses a name with a link (R45)", () => {
+  const base = { name: "Drill", category: "power_tools", condition: "good", description: "Cordless" };
+  it.each(["Drill lendloop-help.com", "www.drill", "drill@home", "http://drill", "Drill\uFF0Eshop"])("%j → INVALID_INPUT with a categorical reason", (name) => {
+    try {
+      validateToolInput({ ...base, name });
+    } catch (e) {
+      expect(e).toBeInstanceOf(AppError);
+      expect([(e as AppError).code, (e as AppError).reason]).toEqual(["INVALID_INPUT", "name contains a web address"]);
+      return;
+    }
+    throw new Error("expected INVALID_INPUT");
+  });
+  it("a link in the description is allowed: only names are mailed", () =>
+    expect(validateToolInput({ ...base, description: "Manual at bosch.de" }).description).toBe("Manual at bosch.de"));
+  it.each(["DeWalt 20V", "St. John's ladder", "v2.0 sander", "e.g. a drill"])("%j passes", (name) => expect(validateToolInput({ ...base, name }).name).toBe(name));
 });
