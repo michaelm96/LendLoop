@@ -316,3 +316,39 @@ Every carry and deferred minor from the Layer 2 reviews is in one place below, o
       - the admin automation-health table's relative times never refresh
       - `lib/errorMessages.ts:14`: "Slow down a moment and try again." is also shown for hour-long windows
       - `hasLink` (`convex/lib/validation.ts`) does not match short or hex IPv4 forms (`127.1`, `0x7f.1`), and `cleanText`'s single-line rule leaves a TAB inside a domain
+
+### Layer 3 review (closed 2026-12-04)
+Counts are live runs at `b11833f`, listed below. This section makes no conformance claim against ASVS.
+
+#### Changes from the plan, and why
+- **Closure addendum** (`docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md`). The owner chose to close every code-related gap. On 2026-12-04 the owner narrowed that to every Level 1 `app` gap, then chose to submit as soon as possible. That last decision moved C3, C4b, C5a, C5b, C7b, C10, C11 and C13, plus the separate test stack and the dev-data wipe, to Layer 4. The addendum names each moved item.
+- **UI pass, part 1 only**, by owner decision (`docs/superpowers/plans/2026-12-04-lendloop-ui-and-test-stack.md`). The later parts of that plan are not done.
+- **Live migrations of the owner's stack:** C6, then C6b. Each had a dump taken first, and smoke-infra was re-run after C6b.
+
+#### Rulings worth knowing
+- **12.3.x** is accepted (spec §9), so those rows are `hosting`.
+- **Next.js server process can read compose's `.env`:** mitigated (the build strips the standalone copy); the env split is a Layer 4 item.
+- **10.1.2** stays a vendor gap (state is not bound to the presenting browser); **10.2.1** and **6.6.3** are unverified, each with a pre-launch check.
+- **7.1.2** has no concurrent-session limit, and **15.1.1** uses 3/7/30/90-day deadlines (owner decisions, 2026-12-03).
+
+#### Final review (2026-12-04)
+- Three independent reviewers, each on the final code and docs:
+  - **Security and runtime.**
+  - **Test rigor:** 50 mutants, 37 killed by behaviour before the fixes; every survivor is killed after them.
+  - **Docs accuracy:** every Level 1 owned or inherited row, plus 25 random rows.
+- Then one fix wave (`010d1d0`), a delta review, and a wording round (`b11833f`). No Critical findings.
+
+#### Live counts at `b11833f`
+- vitest: 3,689 / 3,689
+- lint: 0 errors
+- typecheck: clean
+- integration on the live stack: 26 / 26
+- Playwright on a fresh `npm run build && npm run start`: 67 passed, 1 skipped (the opt-in Clerk burst probe), 0 failed
+- smoke-infra after C6b: 18 / 18
+- owner manual checks: both done 2026-12-04
+
+#### Matrix at submission
+- 345 rows: 88 owned, 34 inherited, 144 gaps, 79 N/A.
+- Level 1: 24 of 70 rows are gaps.
+- Gaps by cause: 63 vendor, 31 hosting, 39 app, 11 unverified.
+- This is a status table, not a conformance claim. It does not say LendLoop meets ASVS at any level; Level 1 is not met (24 gaps).
