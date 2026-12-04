@@ -441,8 +441,26 @@ export function serviceMutation<A extends PropertyValidators, P extends Plan, O>
 type OptionalKey<P> = { [K in keyof P]-?: object extends Pick<P, K> ? K : never }[keyof P] & string;
 
 const GENERIC = { 400: "bad_request", 401: "unauthorized", 500: "server_error" } as const;
-const respond = (status: number, body: unknown) =>
-  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+// Every reply the HTTP actions build, whatever its status (ASVS 3.2.1, 3.4.1, 3.4.4, 3.4.6): JSON that no browser may sniff, render
+// as a document, frame, cache or read cross-origin. HSTS is a no-op over compose's plain http.
+const SERVICE_HEADERS = {
+  "content-type": "application/json",
+  "x-content-type-options": "nosniff",
+  "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
+  "cross-origin-resource-policy": "same-origin",
+  "cache-control": "no-store",
+};
+const respond = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: SERVICE_HEADERS });
+
+// The HTTP-actions catch-all (convex/http.ts): any other method or path gets this static 404 with the routes' headers,
+// instead of Convex's bare one. It reads nothing from the request and is not a probe.
+export function httpNotFound(): PublicHttpAction {
+  return tag(
+    httpAction(async () => respond(404, { error: "not_found" })),
+    "httpNotFound",
+  );
+}
 
 // The body, never read past MAX_BODY_BYTES (R46; ASVS 2.4.1), or null when it is larger. A declared content-length over
 // the cap, or one that is not a plain non-negative integer, is refused unread. Then the stream is read only until it

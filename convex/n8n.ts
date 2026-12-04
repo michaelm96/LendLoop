@@ -13,6 +13,7 @@ import { isRecipientAddress } from "./lib/email";
 import { AppError } from "./lib/errors";
 import { serviceMutation, systemMutation } from "./lib/functions";
 import { RATE_LIMITS } from "./lib/limits";
+import { log } from "./lib/log";
 import { SEND_LEASE_MS, deliverability, mailedName, mailedToolName, markDelivered, markFailed } from "./lib/outbox";
 import { cleanText } from "./lib/validation";
 
@@ -21,6 +22,9 @@ const OVERDUE_DAYS = 7; // overdue = approved with endDate in [today−7, today�
 // Per list (spec §6.6). A full list repeats the same oldest 200 every day, so newer overdue loans get no reminder until
 // older ones leave the window: a full list writes an overdue_capped event, once per forDate (ASVS 16.5.2).
 const OVERDUE_MAX = 200;
+// Loans read per list, skipped ones included (carry 28): about 3 reads each, so 1,000 stays under Convex's 4,096
+// index ranges per transaction (inferred, R61) and the list never fails for its size, as jobs.ts ESCALATION_SCAN_LIMIT.
+export const OVERDUE_SCAN_LIMIT = 1000;
 // A reminder claim holds for the same 600 s as an outbox send lease; after that it may be re-claimed (Decision 2).
 const REMINDER_LEASE_MS = SEND_LEASE_MS;
 
@@ -84,11 +88,18 @@ export const overdue = serviceMutation({
   args: {},
   check: async ({ db, now, today }) => {
     const loans = [];
-    // shortcut: the scan is unbounded (about 3 reads per scanned loan), so at roughly 1,350 simultaneously overdue loans it fails loudly with a 500 and then the error workflow; bound it like convex/jobs.ts ESCALATION_SCAN_LIMIT if loan volume grows.
     const window = db
       .query("loans")
       .withIndex("by_status_end", (q) => q.eq("status", "approved").gte("endDate", addDays(today, -OVERDUE_DAYS)).lte("endDate", addDays(today, -1)));
+    // shortcut: the scan stops at 1,000 loans scanned per list, so loans behind that many skipped ones get no reminder from this list (logged as n8n.overdue_scan_capped); keep reminded loans out of the scan's index range if that line appears.
+    let scanned = 0;
+    let scanCapped = false;
     for await (const loan of window) {
+      if (scanned >= OVERDUE_SCAN_LIMIT) {
+        scanCapped = true;
+        break;
+      }
+      scanned++;
       const to = await mailTo(db, loan);
       if (typeof to === "string") continue;
       const reminder = await db.query("reminders").withIndex("by_loan_date", (q) => q.eq("loanId", loan._id).eq("forDate", today)).first();
@@ -103,9 +114,10 @@ export const overdue = serviceMutation({
     const capped =
       loans.length === OVERDUE_MAX &&
       (await db.query("automationEvents").withIndex("by_kind_at", (q) => q.eq("kind", "overdue_capped").gte("at", Date.parse(today))).first()) === null;
-    return { loans, capped, audit: { targetType: "loans", reason: `count=${loans.length}` } };
+    return { loans, capped, scanCapped, audit: { targetType: "loans", reason: `count=${loans.length}` } };
   },
-  run: async ({ db, now, today }, _args, { loans, capped }) => {
+  run: async ({ db, now, today, requestId }, _args, { loans, capped, scanCapped }) => {
+    if (scanCapped) log("warn", "n8n.overdue_scan_capped", { requestId, scanned: OVERDUE_SCAN_LIMIT, limit: OVERDUE_SCAN_LIMIT });
     if (capped) await db.insert("automationEvents", { kind: "overdue_capped", source: "convex", detail: `count=${OVERDUE_MAX} forDate=${today}`, at: now });
     return { forDate: today, loans };
   },
@@ -114,7 +126,10 @@ export const overdue = serviceMutation({
 // POST /n8n/reminders. Claim before sending, then sent or failed, all on the (loanId, forDate) row. forDate may be
 // yesterday: a run that started before UTC midnight writes back after it. Only a claim checks the loan's state (R14)
 // and the borrower (M5): once n8n holds a claim the email may have gone out, so sent and failed are recorded even if the
-// loan closed or the borrower was erased since.
+// loan closed or the borrower was erased since. A claim outside the 1-7 day window, or on a loan that is requested,
+// declined or cancelled, is a CONFLICT: forDate comes from the list, and an approved, overdue loan can only become
+// returned or notReturned, so no race leads there. A loan returned or closed between the list and the claim is that
+// race, so it is a skip (loan_state), like the borrower's.
 export const reminderStep = serviceMutation({
   action: ({ step }) => `n8n.reminder_${step}`,
   args: { loanId: v.string(), forDate: v.string(), step: vStep, executionId: v.string() },
@@ -126,7 +141,8 @@ export const reminderStep = serviceMutation({
     if (loan === null) throw new AppError("NOT_FOUND", "loan_missing");
     if (step === "claim") {
       const late = daysBetween(loan.endDate, forDate);
-      if (loan.status !== "approved" || late < 1 || late > OVERDUE_DAYS) throw new AppError("CONFLICT", "loan_not_overdue_1_to_7_days");
+      const raced = loan.status === "returned" || loan.status === "notReturned";
+      if ((loan.status !== "approved" && !raced) || late < 1 || late > OVERDUE_DAYS) throw new AppError("CONFLICT", "loan_not_overdue_1_to_7_days");
     }
     const row = await db.query("reminders").withIndex("by_loan_date", (q) => q.eq("loanId", id).eq("forDate", forDate)).first();
     const allowed =
@@ -137,9 +153,9 @@ export const reminderStep = serviceMutation({
           : // only the execution holding the claim: a late failed from one whose claim expired and was re-claimed would
             // free the live claim, and the loan would be listed and sent again
             row?.status === "sending" && row.executionId === executionId;
-    // Only a claim the row allows re-checks the borrower, so every other reason keeps its format. A skip is {send: false},
-    // never an AppError: a 400 would send n8n down its claim-failure path and report an n8n_error.
-    const to = step === "claim" && allowed ? await mailTo(db, loan) : null;
+    // Only a claim the row allows re-checks the loan's state, then the borrower, so every other reason keeps its format.
+    // A skip is {send: false}, never an AppError: a 400 would send n8n down its claim-failure path and report an n8n_error.
+    const to = step === "claim" && allowed ? (loan.status === "approved" ? await mailTo(db, loan) : "loan_state") : null;
     const skip = typeof to === "string" ? ` skip=${to}` : "";
     const apply = allowed && !skip;
     const reason = `${step === "claim" ? "granted" : "applied"}=${apply}${skip}`;

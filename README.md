@@ -1,26 +1,106 @@
 # LendLoop
 
-A neighbourhood tool-lending app (Next.js 16, Clerk, Convex self-hosted, n8n). Built to an OWASP ASVS 5.0 Level 3 bar.
+A neighbourhood tool-lending app: neighbours list tools, request loans, approve or decline them, and get emailed about each step; admins can suspend users and remove listings. The security-relevant design decisions are written down and tested, with an OWASP ASVS 5.0 Level 3 bar as the target. Level 1 is not yet met: the matrix summary lists the open gaps at every level. This README claims no conformance: the [matrix](docs/security/asvs-matrix.md) records, requirement by requirement, what is owned, inherited, a gap or not applicable.
 
-This README is the **setup section only**. Architecture, security decisions and the production note arrive with Layer 3.
+**Stack:** Next.js 16 (App Router) and React, Clerk (sign-in, MFA, sessions), self-hosted Convex (data and backend functions), n8n behind a Caddy proxy (notification and overdue-reminder workflows), Postgres (n8n's database), Mailpit (dev mail catcher), Docker Compose, Vitest and Playwright. The UI has a top bar, a card grid on home and browse, and light and dark themes.
+
+**Fastest way to a running app:** Prerequisites, then sections 1 to 6. Section 3 (n8n and email) is needed for notifications and the full E2E suite, not to browse the app.
+
+## Demo
+
+Demo video: link to be added.
+
+## Documentation map
+
+| Document | What it holds |
+|---|---|
+| [docs/security/asvs-matrix.md](docs/security/asvs-matrix.md) | Every ASVS 5.0 requirement, with its status and evidence (generated) |
+| [docs/security/authorization.md](docs/security/authorization.md) | Who may call each function and route, and what each denial looks like |
+| [docs/security/sessions.md](docs/security/sessions.md) | Sessions, MFA, suspension, sign-out, and the Clerk probes |
+| [docs/security/data-classification.md](docs/security/data-classification.md) | Every stored field, its level, retention, and what erasure leaves |
+| [docs/security/logging-inventory.md](docs/security/logging-inventory.md) | What is logged, where, and the single log encoder |
+| [docs/security/connections.md](docs/security/connections.md) | Every connection, with its limits, timeouts and retries |
+| [docs/security/secrets-and-rotation.md](docs/security/secrets-and-rotation.md) | Secrets, key IDs, rotation and revocation |
+| [docs/security/crypto-inventory.md](docs/security/crypto-inventory.md) | Cryptography in use, and what was observed on the running stack |
+| [docs/security/risky-components.md](docs/security/risky-components.md) | Third-party components, update time frames, dangerous functionality |
+| [docs/security/browser-features.md](docs/security/browser-features.md) | Browser security features and the CSP support check |
+| [docs/automation.md](docs/automation.md) | Notification delivery, failure modes and what is guaranteed |
+| [docs/production-note.md](docs/production-note.md) | What a production deployment must change |
+
+The design spec is `docs/superpowers/specs/2026-12-01-lendloop-design.md`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  B[Browser] -->|"Clerk-hosted UI, session cookie"| C[Clerk, cloud]
+  B -->|"pages, nonce CSP"| N[Next.js :3000]
+  B -->|"WebSocket, Clerk JWT"| V[Convex backend :3210]
+  N -->|"fetchQuery, user JWT"| V
+  V -->|"outbox delivery, HMAC key C2N"| W[n8n via Caddy proxy]
+  W -->|"signed POST, HMAC key N2C"| H[Convex HTTP actions :3211]
+  W -->|SMTP| M[Mailpit :8025]
+  W -->|"error workflow, signed POST"| H
+```
+
+Trust boundaries and the control at each:
+
+- **Browser to Next.js:** Clerk's middleware (`proxy.ts`) with a per-response nonce CSP; the public page has a per-IP limit.
+- **Browser and Next.js to Convex:** a Clerk JWT, checked on every call, with the role and suspension flag read from the database; every argument is validated and every user and admin mutation is rate-limited.
+- **Convex to n8n, and n8n to Convex:** an HMAC envelope over the body, one key per direction, with a key ID, a nonce per request (Convex stores n8n's and refuses a reuse) and a 300-second freshness window; a body over 16,384 bytes is refused before the signature is checked.
+- **n8n to SMTP:** n8n holds the mail credential; the mail is plain text with references and display names only.
+- **Everything to Clerk:** Clerk owns passwords, MFA and sessions; the app trusts only what the verified token says.
 
 ## Prerequisites
 
 - Docker (Docker Desktop, OrbStack or Colima)
 - Node 22
+- openssl (`scripts/gen-secrets.sh` and `scripts/gen-automation-keys.sh`), curl and python3 (`scripts/smoke-infra.sh`)
 - A Clerk **development** app (dashboard.clerk.com)
 
 ## 1. Install and start the stack
 
 ```bash
 npm ci
-bash scripts/gen-secrets.sh        # writes .env with generated secrets; refuses to overwrite an existing .env
+bash scripts/gen-secrets.sh        # writes .env with generated secrets, and .env.local from its example, both mode 600, and secrets/ (mode 700) with the files compose hands n8n and Postgres; refuses to overwrite either
 bash scripts/gen-automation-keys.sh  # appends the Convex <-> n8n signing keys to .env (step 3)
 docker compose up -d --wait
-bash scripts/smoke-infra.sh        # checks every service is up
+bash scripts/smoke-infra.sh        # checks every service is up, and the C6 and C6b hardening below
 ```
 
-All ports bind to 127.0.0.1 only.
+All ports bind to 127.0.0.1 only. `scripts/gen-secrets.sh` needs Docker running: it hashes Mailpit's password with the Caddy image the compose file pins.
+
+The compose layout, from closure task C6:
+- n8n logs in to Postgres as its own role, which is not a superuser and owns only its database (`infra/postgres/init.sql`). Its password verifier takes 100,000 SCRAM iterations, the most n8n's database client accepts; the superuser's takes 600,000.
+- Postgres, the n8n task runners and Mailpit sit on internal networks, with no route out of the host.
+- n8n's API keys and Swagger UI are off.
+- Mailpit asks for a login, and a Caddy proxy in front of it marks every answer `Cache-Control: no-store`.
+
+And from closure task C6b:
+- n8n publishes no port and sits on internal networks only, so it has no route out of the host. A Caddy proxy serves it on 127.0.0.1:5678, as before: it answers 404 for n8n's public API (`/api`, whose OpenAPI file n8n serves without sign-in) and marks n8n's `/rest` answers `Cache-Control: no-store`.
+- n8n, its task runners and Postgres read their secrets from files in `secrets/` (gitignored), which `scripts/gen-secrets.sh` copies byte for byte from `.env`; each container gets only its own. Back up `secrets/` with `.env`.
+- The files are mode 644 inside `secrets/` at 700: Postgres's first-start `init.sql` reads its file as uid 999 and n8n and its runners as uid 1000, so no single owner with mode 600 serves both, while the directory keeps other host users out. Native Linux is untested: this was checked on Docker Desktop only, which maps file owners for every container user.
+
+**A stack already on the C6 layout** moves to C6b with no data migration. Until then `docker compose up` refuses with "run scripts/gen-secrets.sh --add-missing":
+
+Do it in one go, with nothing else running compose commands on the stack (no test run). In particular, no partial `up` (such as `docker compose up -d --wait n8n`) between these steps: it would recreate n8n without its proxy, and before Convex joins n8n's network.
+
+```bash
+bash scripts/gen-secrets.sh --add-missing   # writes secrets/ from .env's values and one marker line; changes no value
+bash scripts/check-secret-files.sh          # each file against what the still-running containers hold; prints no value
+docker compose up -d --wait                 # only if every line above said "same"
+bash scripts/smoke-infra.sh
+```
+
+`scripts/gen-secrets.sh --add-missing` refuses, changing nothing, if a value in `.env` is not the plain hex it writes, if one of the stack's own keys is set more than once or not on one plain `KEY=value` line (`export`, an indent, spaces), or if a file in `secrets/` differs from `.env`. `scripts/check-secret-files.sh` then catches what `.env` can't show, such as a value compose took from the shell. If it says DIFFERS, don't run `up`: n8n's encryption key must stay exactly as it was, or n8n can't read its stored credentials (it refuses to start on a key that doesn't match its own copy). The way back changes no data either: check out the previous commit, then `docker compose up -d --wait --force-recreate --remove-orphans`, which also removes `n8n-proxy`, so n8n can publish port 5678 again.
+
+**A stack set up before C6** needs a one-time migration, which recreates n8n's database. It was rehearsed with C6's own compose file (commit `cf6a4cb`), not with C6b's, so run it from that commit, then move to C6b as above:
+- Run `bash scripts/migrate-c6.sh --yes` from the repo, with the stack still up as it was. Until it finishes, compose refuses the new file on that stack (`LENDLOOP_C6_LAYOUT` is not in `.env`), so nothing starts n8n on a new, empty database first.
+- It backs up n8n's database to `backups/` first, and leaves the old volume in place.
+- If a check fails, it stops n8n and prints the way back, which removes containers and never volumes, and how to try again. Its comment lists every step.
+- After the way back, and until a retry finishes, every compose command on that stack needs `-f backups/docker-compose.pre-c6.yml --project-directory .`, since the current file refuses to run there.
+- It runs only from the checkout the stack was started from, in a git checkout: the way back needs the compose file from before C6, which it saves from the history.
+- Once `npm run test:integration` passes on the moved stack, delete the backup and the old volume, as it says. Never run `docker compose down -v` on it: that removes the new volume, n8n's data from then on.
 
 ## 2. Configure Convex
 
@@ -28,7 +108,7 @@ All ports bind to 127.0.0.1 only.
 docker compose exec convex-backend ./generate_admin_key.sh
 ```
 
-Copy `.env.local.example` to `.env.local` and set these (the admin key is the output of the command above):
+`scripts/gen-secrets.sh` made `.env.local` from `.env.local.example` at mode 600, readable by your user only; keep it that way (if you made it yourself with `cp`, run `chmod 600 .env.local`: it will hold the Clerk secret key and the Convex admin key). Set these in it (the admin key is the output of the command above):
 
 ```
 CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210
@@ -52,7 +132,7 @@ Convex hands each notification to n8n, which claims it from Convex, emails it an
 The order, from a fresh checkout:
 
 1. `bash scripts/gen-secrets.sh` (step 1).
-2. `bash scripts/gen-automation-keys.sh` appends four values to `.env`. It refuses if any `LENDLOOP_*` value is already there, and never prints a key.
+2. `bash scripts/gen-automation-keys.sh` appends four values to `.env`. It refuses if a `LENDLOOP_C2N_*` or `LENDLOOP_N2C_*` value is already there, and never prints a key.
 
    | Name | Value |
    |---|---|
@@ -63,7 +143,7 @@ The order, from a fresh checkout:
 
 3. `docker compose up -d --wait` (step 1).
 4. `npx convex dev --once`, after `.env.local` is set up (step 2).
-5. Open http://127.0.0.1:5678 and create the n8n owner account yourself, with a password generated by your password manager. Until an owner exists, n8n shows its setup screen to whoever opens it first, and that visitor becomes its admin, able to use the LendLoop keys and the mail account. `setup-automation.sh` checks this first and refuses to change anything without an owner.
+5. Open http://127.0.0.1:5678 and create the n8n owner account yourself, with a password generated by your password manager. Until an owner exists, n8n shows its setup screen to whoever opens it first, and that visitor becomes its admin, able to use the LendLoop keys and the mail account. `scripts/setup-automation.sh` checks this first and refuses to change anything without an owner.
 6. `bash scripts/setup-automation.sh`. It:
    - sets the Convex env: `N8N_WEBHOOK_BASE_URL=http://n8n:5678/webhook` and the four values above, each piped on stdin
    - imports the n8n credentials `lendloop-c2n`, `lendloop-n2c` and `lendloop-smtp` (Mailpit)
@@ -74,9 +154,9 @@ The order, from a fresh checkout:
 
 Check it by hand: `curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:5678/webhook/lendloop-notify` prints `401`.
 
-**Mail.** Every email goes to Mailpit: read it at http://127.0.0.1:8025. If n8n fails to report one of its own failed executions to Convex, it emails `ops@lendloop.test` instead, which also lands in Mailpit.
+**Mail.** Every email goes to Mailpit: read it at http://127.0.0.1:8025, signed in as `lendloop` with the `MAILPIT_UI_PASSWORD` from `.env`. If n8n fails to report one of its own failed executions to Convex, it emails `ops@lendloop.test` instead, which also lands in Mailpit.
 
-The keys live only in `.env` (gitignored), the Convex env and n8n's encrypted credentials. Never commit `.env`.
+The keys live only in `.env` (gitignored), the Convex env and n8n's encrypted credentials, and, because Next.js loads `.env` too, in the local Next.js server's environment (see Security decisions). Never commit `.env`.
 
 ## 4. Clerk dashboard settings
 
@@ -86,9 +166,9 @@ The keys live only in `.env` (gitignored), the Convex env and n8n's encrypted cr
    The `aud` claim is managed by the integration.
 3. **Multi-factor**: enable **Authenticator application** and **Backup codes**, and turn **ON "Require multi-factor authentication"**. This is free on development instances and paid in production.
 4. **User & authentication → Email**: under **Sign-in with email**, turn **OFF** "Email verification code" and "Email verification link". Keep password sign-in on.
-5. **User & authentication → Password**: minimum length **15** characters and **Reject compromised passwords** on. This policy is the evidence for ASVS V6.2.
-6. **Attack protection → Bot protection**: on.
-7. Google sign-in stays enabled (owner decision). Automated tests cannot cover it, so check by hand that MFA is enforced for Google users:
+5. **User & authentication → Password**: minimum length **15** characters and **Reject compromised passwords** on, with no composition rules (no required digit, case or symbol). This policy is the evidence for ASVS V6.2.
+6. **Attack protection → Bot protection**: on. Also read there on 2026-12-03, and left as they are: **account lockout** after **10** failed attempts for **1 hour**, and **user enumeration protection** at **Bulk** (owner decision; Strict would constrain sign-in flows).
+7. Google sign-in stays enabled (owner decision). Automated tests cannot cover it, so check by hand that MFA is enforced for Google users (the same steps are under Manual checks, below):
    1. Sign in with Google on the hosted sign-in page.
    2. You must land on "Two-step verification setup".
    3. Cancel.
@@ -106,7 +186,7 @@ npx convex run internal/admin:setRole '{"email":"<your exact stored email>","rol
 
 `REDACT_LOGS_TO_CLIENT=true` is set, so a failed `npx convex run` prints only "Server Error". Read the real error code with `npx convex logs`.
 
-`setRole` and the other email-addressed operator commands match the email exactly as Clerk stored it, case included: copy it from the Clerk dashboard. If it doesn't match, the command prints only "Server Error".
+`setRole` and the other email-addressed operator commands match the email exactly as Clerk stored it, case included: copy it from the Clerk dashboard. If it doesn't match, the command prints only "Server Error". It also can't find a user whose stored email fails the address rule (section 8): for such a user, take the `userId` from the Convex dashboard and use the commands that take one.
 
 Other operator commands (internal; only the deployment admin key can run them), used as `npx convex run internal/admin:<name> '<args>'`:
 
@@ -122,7 +202,7 @@ After an operator suspension, also **ban the user in the Clerk dashboard** (use 
 
 **Erasure request** (spec §6.8), in this order:
 
-1. Delete the user in the Clerk dashboard first, so they can't sign in and recreate their data mid-way.
+1. Delete the user in the Clerk dashboard first, so they can't sign in and recreate their data mid-way. Then wait more than 60 seconds, the lifetime of a Clerk token, before step 4: `users.ensure` reactivates an anonymized row, so a token up to 60 seconds old could restore a profile you just erased (inferred, not reproduced; Layer 4 plans to make `ensure` refuse an operator-anonymized row).
 2. Find their `userId` in the Convex dashboard (http://127.0.0.1:6791, `users` table).
 3. For each loan they **lend** that is in progress or overdue (`loans` table: `lenderId` = their id, `status` approved, `startDate` on or before today), run `closeLoan`. `anonymizeUser` refuses until none is left, and `npx convex logs` lists the loan ids.
 4. Run `anonymizeUser`.
@@ -132,20 +212,37 @@ Audit rows are append-only and keep their text: a suspension's `reason` stays in
 ## 6. Run the app
 
 ```bash
-npm run dev                          # http://localhost:3000
-npm run build && npm run start       # production build
+npm run build && npm run start       # http://localhost:3000, the production build: run and review LendLoop this way
+npm run dev                          # development only
 ```
 
-The production build **requires the Convex backend to be running**, because `/` is statically generated.
+`npm run dev` is for development only: its error overlay shows stack traces and source, and its CSP allows `'unsafe-eval'`.
+
+The production build **requires the Convex backend to be running**: `/` renders on every request (so its CSP nonce is per response, decision D1) and each render calls `tools.listPublic`.
+
+### Optional: run the app from an image of build output
+
+`npm run build && npm run start` runs Next.js from the git checkout. The optional `app` service runs the same app from an image that holds only Next's build output: no `.git`, no sources and no secret (ASVS 13.4.1). A plain `docker compose up` never starts it.
+
+```bash
+# Stop npm run start first: both use port 3000.
+docker compose --env-file .env --env-file .env.local --profile app up -d --build app
+docker compose --profile app stop app   # when done
+```
+
+- The two `NEXT_PUBLIC_*` values in `.env.local` become build arguments and are baked into the bundles; both are public. Rebuild (`--build`) after changing either.
+- `CLERK_SECRET_KEY` reaches the container at run time only. Nothing else from `.env.local`, such as the Convex admin key, is passed in.
+- Locally, Playwright reuses whatever answers on port 3000, so with the container up, `npm run test:e2e` tests the container, not a fresh build.
+- Known limit: server-side Convex calls inside the container go to `NEXT_PUBLIC_CONVEX_URL` (`http://127.0.0.1:3210`), which inside the container is the container itself, so `/` answers 500 there. Use `npm run start` to run the app.
 
 ## 7. Tests
 
 - `npm test`: unit tests and the Convex function tests (Vitest, convex-test).
-- `npm run test:e2e`: Playwright. Needs the stack running, automation set up (section 3) and `CLERK_SECRET_KEY` in `.env.local`. It creates and deletes `+clerk_test` users in your Clerk dev instance. `tests/e2e/automation.spec.ts` follows each notification from the UI to its email in Mailpit, stopping n8n for one case, so the run takes about 8 minutes.
-- `npm run test:integration`: the live compose stack (`tests/integration`): both signed directions between Convex and n8n, the outbox and reminder paths, and Mailpit, n8n or Convex down. Needs the same setup as the E2E tests, but not the app. It stops and starts services, clears Mailpit, seeds rows with `npx convex import` and removes them with `closeLoan` and `anonymizeUser`, and takes about 10 minutes. Run it on its own, never alongside Playwright. It is not part of `check`.
+- `npm run test:e2e`: Playwright. Needs the stack running, automation set up (section 3) and `CLERK_SECRET_KEY` in `.env.local`. It creates and deletes `+clerk_test` users in your Clerk dev instance. `tests/e2e/automation.spec.ts` follows each notification from the UI to its email in Mailpit, stopping n8n for one case, so the run takes about 8 minutes. Each run leaves one `n8n_error` automation event labelled `E2E seed` in the dev deployment, which shows under Automation health as noise; retention removes it after 90 days.
+- `npm run test:integration`: the live compose stack (`tests/integration`): both signed directions between Convex and n8n, the outbox and reminder paths, Mailpit, n8n or Convex down, and the auth probes (`tests/integration/auth-probes.int.test.ts`: forged tokens, Clerk token types and user deletion). Needs the same setup as the E2E tests, but not the app. It stops and starts services, clears Mailpit, seeds rows with `npx convex import` and removes them with `closeLoan` and `anonymizeUser`, and takes about 10 minutes. Run it on its own, never alongside Playwright. It is not part of `check`.
 - `npm run check`: lint, typecheck, unit tests and E2E in one command.
 - CI (`.github/workflows/ci.yml`) runs on every pull request to `master`, every push to `master`, and by hand and weekly. It runs three jobs: lint, typecheck and `npx vitest run`; `npm audit --audit-level=high` plus `npm audit signatures`; and a gitleaks scan of the whole history with values redacted. `.gitleaksignore` lists the reviewed findings that are not secrets, one per commit, file and line; anything new still fails. CI holds no secrets and starts no services, so Playwright and the integration suite are not in it: run both against the live stack before merging.
-- CI results are not enforced: branch protection needs a paid plan on a private repository, so check the pull request's checks before merging. Any change to `.github/` or `.gitleaksignore` gets an explicit review before merge. CI also runs once a week (Monday, 03:17 UTC), which catches new advisories against unchanged dependencies. The weekly run uses `master`'s workflow file and code, so it starts only once this workflow is on `master`. A failed weekly run shows in the repository's Actions tab, and GitHub emails only the person who last edited the schedule line (if their notification settings allow it), so check the tab each week. "Explicit review" for `.github/` and `.gitleaksignore` is a process rule: no CODEOWNERS file enforces it.
+- CI results are not enforced: branch protection needs a paid plan on a private repository, so check the pull request's checks before merging. Any change to `.github/` or `.gitleaksignore` gets an explicit review before merge. CI also runs once a week (Monday, 03:17 UTC), which catches new advisories against unchanged dependencies. The weekly run uses `master`'s workflow file and code, so it starts only once this workflow is on `master`. A failed weekly run shows in the repository's Actions tab, and GitHub emails only the person who last edited the schedule line (if their notification settings allow it), so check the tab each week. If a scheduled workflow is disabled and later re-enabled, GitHub notifies whoever re-enabled it. "Explicit review" for `.github/` and `.gitleaksignore` is a process rule: no CODEOWNERS file enforces it.
 - `package.json` overrides `ws` to 8.23.0 because `convex` pins an older `ws` affected by GHSA-37g9-w4hg-h9qr. Remove the override once `convex` depends on `ws` 8.23.0 or later.
 
 Running the overdue workflow by hand, as the integration tests do (its Manual Trigger exists for this; n8n's own task broker port and runner are taken by the server, hence the overrides):
@@ -161,7 +258,7 @@ If a run started this way fails, the CLI exits before its error workflow finishe
 
 What an operator needs to know about the Layer 2 controls. Numbers come from `convex/lib/limits.ts`, `convex/lib/retention.ts`, `convex/crons.ts`, `lib/publicLimit.ts` and `docker-compose.yml`.
 
-**Rate limits** (ASVS 2.4.1, 2.4.2):
+**Rate limits** (ASVS 2.4.1, 2.4.2): the controls below are partial, and the matrix marks both rows a gap. Queries have no limit (second bullet below), and the per-user bucket allows a burst of 10 with no minimum interval between actions.
 
 | What | Limit | Per |
 |---|---|---|
@@ -174,8 +271,9 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 | Admin mutations | 120 an hour | admin |
 | `users.ensure` (first sign-in sync) | 60 an hour | Clerk subject |
 
-- Over the `/` limit the app answers `429 Too Many Requests` with `Retry-After: <seconds>` and `Cache-Control: no-store`. The `/` limit is in memory per Next process and keys on the first `x-forwarded-for` hop, which a client can spoof unless a proxy you control overwrites it. With no `x-forwarded-for` header at all, every client shares one bucket (key `local`) and the 60 a minute is for all of them together. Production needs an edge or WAF limit.
-- Over a function limit Convex refuses the call with `RATE_LIMITED` and the UI says "Slow down a moment and try again." The refusal is logged but writes no audit row. Windows are fixed with a random start per key, so up to twice the rate can pass across a boundary. `users.ensure` over its limit is not fatal.
+- Over the `/` limit the app answers `429 Too Many Requests` with `Retry-After: <seconds>` and `Cache-Control: no-store`. The `/` limit is in memory per Next process, so each process counts on its own and a restart resets it. It keys on the first `x-forwarded-for` hop, which a client can spoof unless a proxy you control overwrites it. Under `next start` Next fills that header from the socket when a request has none, so such a request is keyed by its connecting address. Production needs an edge or WAF limit.
+- The `/` limit does not cover `tools.listPublic`: that query is callable directly on Convex, with no per-IP limit. It returns only tool names and categories. Gating it behind a server-only key was declined (owner decision D15), so an edge per-source limit is the fix (matrix 2.4.1).
+- Over a function limit Convex refuses the call with `RATE_LIMITED` and the UI says "Slow down a moment and try again." The refusal is logged but writes no audit row. Windows are fixed with a random start per key, so up to twice the rate can pass across a boundary (the `/` limit's one-minute window too). `users.ensure` over its limit is not fatal.
 - Not limited: operator commands, crons and the signed `/n8n/*` routes (see the alarm below).
 
 **Retention** (ASVS 14.2.7). A cron runs daily at 03:00 UTC as a chain of steps, one table each, in this order:
@@ -191,7 +289,7 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 | Removed tools | 30 days, and only once no loan references the tool | `removedAt` |
 | Users | anonymized after 365 days inactive, never deleted | `lastSeenAt` |
 
-- Each table step deletes at most 500 rows per transaction. A step that deletes a full 500 runs again in the same run, up to 200 passes (100,000 rows per table per night). If pass 200 is still full, the run logs `retention.backlog` (warn) and the rest waits for the next night; a repeated `retention.backlog` means the table is growing faster than it is cleaned. Removed tools stop for the night at the first page that holds a tool a loan still references.
+- Each table step deletes at most 500 rows per transaction. A step that deletes a full 500 runs again in the same run, up to 200 passes (100,000 rows per table per night). If pass 200 is still full, the run logs `retention.backlog` (warn) and the rest waits for the next night; a repeated `retention.backlog` means the table is growing faster than it is cleaned. A page of removed tools that holds a tool a loan still references is still handled, and only the passes after it stop for the night.
 - Users: at most 100 anonymizations per run (and about 100 listings removed by them), single pass. Anything over waits for the next run.
 - A user is anonymized only with no live listing and no requested or approved loan on either side. A suspended user's hidden listings do not block it.
 - Used request nonces are purged hourly at minute 30, at most 1,000 a run. Other crons: the outbox sweep every minute, and the loan jobs (escalation and request expiry) daily at 00:15 UTC.
@@ -206,12 +304,13 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 |---|---|---|
 | `EXECUTIONS_DATA_SAVE_ON_SUCCESS` | `none` | successful runs are not saved |
 | `EXECUTIONS_DATA_SAVE_ON_ERROR` | `all` | failed runs are kept for debugging |
-| `EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS` | `false` | editor runs are not saved |
-| `EXECUTIONS_DATA_PRUNE`, `EXECUTIONS_DATA_MAX_AGE` | `true`, 168 hours | failed runs are deleted after 7 days |
-| `EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL` | 1 minute | a pruned run's data is hard-deleted within about a minute (n8n's default is 15) |
+| `EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS` | `false` | editor runs are not kept as saved runs |
+| `EXECUTIONS_DATA_PRUNE`, `EXECUTIONS_DATA_MAX_AGE` | `true`, 168 hours | failed runs are pruned after 7 days |
+| `EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL` | 1 minute | how often n8n hard-deletes pruned runs (n8n's default is 15). A successful or editor run's data is gone within about a minute |
+| `EXECUTIONS_DATA_HARD_DELETE_BUFFER` | 0 hours | how long a pruned run's data waits before the hard delete (n8n's default is 1 hour); owner decision D14 |
 | `N8N_PAYLOAD_SIZE_MAX` | 0.0625 MiB (65,536 bytes) | bounds what an unauthenticated webhook body can make n8n store; it is global, so editor saves over 64 KiB fail with a 413 |
 
-`anonymizeUser` does not reach n8n: erasure reaches it only through that maximum age, so a failed run that named the user can survive 7 days. Runs you annotate or vote on are never pruned. No execution timeout is set, because n8n cannot cancel a send in flight and a timeout would add unconfirmed sends.
+`anonymizeUser` does not reach n8n: erasure reaches it only through that maximum age, so a failed run that named the user can survive about 169 hours: 168 hours, up to an hour until n8n's next prune pass, then up to a minute to the next hard-delete tick (accepted, R16). Runs you annotate or vote on are never pruned. No execution timeout is set, because n8n cannot cancel a send in flight and a timeout would add unconfirmed sends.
 
 **Mailpit** (dev only: it is the mail catcher, so nothing reaches a real inbox) keeps at most 500 messages (`MP_MAX_MESSAGES`) and nothing older than 7 days (`MP_MAX_AGE`). A real deployment needs a real SMTP provider with its own retention.
 
@@ -219,5 +318,74 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 - A notification goes out within about a minute of the action. A failed send retries after about 1 minute, 5 minutes, 30 minutes, 2 hours and 6 hours (give or take 10%), then the row is `dead` and counted under Automation health.
 - Overdue reminders run daily at 08:00 UTC for loans 1 to 7 days overdue, at most 200 a run. A longer list writes an `overdue_capped` event. A loan more than 7 days overdue gets one escalation email to its lender. If the lender is suspended or anonymized it is skipped and shown as `escalation_skipped`, so close the loan with `closeLoan` (section 5).
 - Suspended users still get notifications and reminders.
-- `n8n` must have an owner account before `setup-automation.sh` runs (section 3), and `npm run check` stops n8n for one E2E case (section 7).
-- A stored email that fails the shared address rule is treated as no email: no mail is sent to it, and `setRole` cannot find that user by it.
+- `n8n` must have an owner account before `scripts/setup-automation.sh` runs (section 3), and `npm run check` stops n8n for one E2E case (section 7).
+- A stored email that fails the shared address rule is treated as no email: no mail is sent to it, and `setRole` cannot find that user by it. The rule (`convex/lib/email.ts`) accepts exactly one plain mailbox: 3 to 254 characters, a single `@` with text on both sides, and no spaces, control or invisible formatting characters, or any of `<>()[]\,;:"`, so no address list or display name gets through.
+
+## Environment variables
+
+Names only; values never go in this file. "Set in": `.env` is read by compose, and Next.js loads it too (gitignored, mode 600; see Security decisions); `.env.local` by Next.js and the Convex CLI (gitignored, mode 600); "Convex env" is the deployment's environment (`npx convex env set`, or `scripts/setup-automation.sh`); `secrets/` holds the files compose mounts into n8n and Postgres.
+
+| Name | Set in | Secret | Purpose | Generated by |
+|---|---|---|---|---|
+| `INSTANCE_NAME` | `.env` | no | Convex backend's instance name | `scripts/gen-secrets.sh` |
+| `INSTANCE_SECRET` | `.env` | yes | Convex backend's instance secret | `scripts/gen-secrets.sh` |
+| `N8N_ENCRYPTION_KEY` | `.env`, `secrets/` | yes | Encrypts n8n's stored credentials | `scripts/gen-secrets.sh` |
+| `N8N_RUNNERS_AUTH_TOKEN` | `.env`, `secrets/` | yes | n8n's task runners authenticate to it | `scripts/gen-secrets.sh` |
+| `POSTGRES_PASSWORD` | `.env`, `secrets/` | yes | n8n's database role | `scripts/gen-secrets.sh` |
+| `POSTGRES_SUPERUSER_PASSWORD` | `.env`, `secrets/` | yes | Postgres superuser, which n8n never gets | `scripts/gen-secrets.sh` |
+| `MAILPIT_UI_PASSWORD` | `.env` | yes | Login for the Mailpit UI (user `lendloop`) | `scripts/gen-secrets.sh` |
+| `MAILPIT_UI_AUTH` | `.env` | yes | Bcrypt hash of that password, which the proxy checks | `scripts/gen-secrets.sh` |
+| `LENDLOOP_C6_LAYOUT` | `.env` | no | Marks a stack set up on the C6 layout; compose refuses to run without it | `scripts/gen-secrets.sh`, or `scripts/migrate-c6.sh` |
+| `LENDLOOP_SECRET_FILES` | `.env` | no | Marks that `secrets/` holds the compose secret files (C6b) | `scripts/gen-secrets.sh` |
+| `LENDLOOP_C2N_KEY` | `.env`, Convex env, n8n credential | yes | HMAC key: Convex signs, n8n verifies | `scripts/gen-automation-keys.sh` |
+| `LENDLOOP_N2C_KEY` | `.env`, Convex env, n8n credential | yes | HMAC key: n8n signs, Convex verifies | `scripts/gen-automation-keys.sh` |
+| `LENDLOOP_C2N_KEY_ID` | `.env`, Convex env | no | Key ID sent with Convex's requests (`c2n-1`) | `scripts/gen-automation-keys.sh` |
+| `LENDLOOP_N2C_KEY_ID` | `.env`, Convex env | no | Key ID sent with n8n's requests (`n2c-1`) | `scripts/gen-automation-keys.sh` |
+| `N8N_WEBHOOK_BASE_URL` | Convex env | no | Where Convex posts notifications (`http://n8n:5678/webhook`) | `scripts/setup-automation.sh` |
+| `CLERK_JWT_ISSUER_DOMAIN` | Convex env | no | The Clerk instance whose tokens Convex accepts | You (section 2) |
+| `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `.env.local` | no | Clerk publishable key; public by design, baked into the bundles | You (Clerk dashboard) |
+| `CLERK_SECRET_KEY` | `.env.local` | yes | Clerk Backend API key; server only. E2E tests use it to make `+clerk_test` users | You (Clerk dashboard) |
+| `NEXT_PUBLIC_CONVEX_URL` | `.env.local` | no | Convex address used by the browser and by Next on the server | You (section 2) |
+| `CONVEX_SELF_HOSTED_URL` | `.env.local` | no | Convex address used by the Convex CLI | You (section 2) |
+| `CONVEX_SELF_HOSTED_ADMIN_KEY` | `.env.local` | yes | Deployment admin key for the Convex CLI | `docker compose exec convex-backend ./generate_admin_key.sh` |
+
+`docs/security/secrets-and-rotation.md` owns rotation and revocation.
+
+## Security and data-minimization decisions
+
+One line each; the linked document owns the detail and the evidence.
+
+- **The public page shows `{name, category}` only.** `tools.listPublic` returns nothing else, to anyone ([authorization](docs/security/authorization.md)).
+- **Email is in no DTO.** No query returns an address; the only copy that leaves Convex is the recipient's own, in the notification payload and the overdue-reminder list ([data classification](docs/security/data-classification.md)).
+- **The outbox stores references only.** Rows hold ids and a kind; the payload is built at delivery, from current data, and n8n gets a minimal payload ([automation](docs/automation.md)).
+- **Email is plain text.** The n8n send nodes use `emailFormat: text`, and a display name that looks like a link is sent as "Neighbor" ([automation](docs/automation.md)).
+- **Roles are read from the database on every call,** never from the token, so a demotion or suspension applies on the next call ([authorization](docs/security/authorization.md)).
+- **Suspension has two layers.** A Convex flag refuses the user's next call, and a Clerk ban ends sessions and blocks sign-in; the flag closes the 60-second token window ([sessions](docs/security/sessions.md)). Suspended users still get reminders and notifications (D4; [automation](docs/automation.md)).
+- **Convex refuses pending sessions.** Convex refuses any session Clerk still marks pending (`sts` not `active`); with Require MFA on (section 4), that is every session that hasn't set up MFA. Convex can't see which factor a session used ([sessions](docs/security/sessions.md)).
+- **Retention and anonymization.** A daily job deletes each table past its age and anonymizes users inactive for 365 days; the table is in section 8, and erasure requests follow section 5 ([data classification](docs/security/data-classification.md)).
+- **Nonce CSP, per response.** `/` renders per request so each response carries a fresh nonce (D1), and Clerk's own CSP option builds the policy, which adds sources the app doesn't use (D2) ([browser features](docs/security/browser-features.md)).
+- **Sign-out sends `Clear-Site-Data: "cache", "storage"`, not `"cookies"`** (D5): cookies are not port-scoped, so `"cookies"` would also sign the reviewer out of n8n and the Convex dashboard on localhost ([sessions](docs/security/sessions.md)).
+- **Odd Unicode stays allowed in names** (D3): U+00AD, tag characters and variation selectors are part of ordinary emoji, and `hasLink` strips default-ignorable characters before it matches, so they can't hide a link. Two names can look identical ([authorization](docs/security/authorization.md)).
+- **`hasLink` has a known false positive** (R59, carry 32): a name with four dotted numbers after a space is refused as an IPv4 address. A rare tool name; accepted ([authorization](docs/security/authorization.md)).
+- **Rate limits** per user and action, and per IP on `/` (section 8; [connections](docs/security/connections.md)), with the gaps named there.
+- **Locally, the Next.js server holds every secret in `.env`.** Next.js loads the root `.env`, the same file compose reads, so under `npm run dev` or `npm run start` its process environment holds every secret in it, including `INSTANCE_SECRET` (enough to make a Convex admin key), both HMAC keys, `N8N_ENCRYPTION_KEY` and the Postgres passwords, though it needs none of them. `npm run build` deletes the copy of `.env` that Next writes into its standalone output, and the Docker image carries none, since `.dockerignore` drops `.env*` from the build context (inferred from that file). Moving compose's values to a file Next.js never loads is a Layer 4 item, and the production note moves them to a vault (matrix 13.3.2; [production note](docs/production-note.md)).
+- **No conformance claim.** The [matrix](docs/security/asvs-matrix.md) lists what is owned, inherited, a gap or not applicable, with evidence for each.
+
+## Manual checks
+
+Two checks that no automated test covers. Update the date when you redo one.
+
+**Google sign-in two-factor.** Not automated because Google blocks automated sign-ins. Last done: 2026-12-04, by the owner (hosted sign-in page, Clerk's shared development OAuth credentials): the first Google sign-in stopped at authenticator setup, and the account page refused entry.
+
+1. Sign in with Google on the hosted sign-in page, with a Google account that has no LendLoop account yet.
+2. You must land on "Two-step verification setup / Add authenticator application", not in the app.
+3. Cancel that step.
+4. Open `/user`. It must not let you in.
+5. Enroll an authenticator app with a **fresh** QR code. Never share or screenshot it.
+
+**Sign-in page console.** With bot protection on (section 4), and again through the Google path, the browser console must show no `Content-Security-Policy` errors from LendLoop's policy. Last done: 2026-12-04, by the owner: none. The only violations in the console quoted `script-src 'unsafe-inline' 'unsafe-eval'` in report-only mode. That is Clerk's own policy on its hosted sign-in pages, not LendLoop's, which is an enforcing nonce policy.
+
+1. Run the production build (section 6) and open http://localhost:3000 in a private window with browser extensions disabled (an extension's injected scripts can trip a policy) and the developer console open.
+2. Click **Sign in**, wait for Clerk's page to load fully, and read the console.
+3. Repeat, starting from "Sign in with Google".
+4. Any line that says a resource was refused by a directive of LendLoop's policy is a failure: note the blocked source and compare it with the policy in `proxy.ts`. A report-only line from Clerk's hosted page, such as the one above, is Clerk's policy, not a failure.

@@ -7,10 +7,12 @@ import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
 import { MAX_BODY_BYTES, buildBody } from "../../convex/lib/signing";
 import { clerkApi } from "../e2e/harness";
+import { SERVICE_HEADERS, serviceHeadersOf } from "../fixtures/service-headers";
 import {
   ALL_SERVICES,
   C2N_ID,
   N2C_ID,
+  N8N,
   NOREPLY,
   NOTIFY_URL,
   NOTIFY_WORKFLOW,
@@ -133,7 +135,7 @@ describe("the stack", () => {
   });
   // 8.4.2: with no owner, n8n's setup screen makes its first visitor the instance admin.
   it("n8n has an owner account: the setup screen is closed", async () => {
-    const settings = (await (await fetch("http://127.0.0.1:5678/rest/settings")).json()) as { data: { userManagement: { showSetupOnFirstLoad: unknown } } };
+    const settings = (await (await fetch(`${N8N}/rest/settings`)).json()) as { data: { userManagement: { showSetupOnFirstLoad: unknown } } };
     expect(settings.data.userManagement.showSetupOnFirstLoad).toBe(false);
   });
 });
@@ -202,12 +204,15 @@ describe("Convex → n8n webhook (C2N)", () => {
 
 describe("n8n → Convex routes (N2C)", () => {
   it("a signed overdue list is answered 200 with only {forDate, loans}; its replay is refused 401", async () => {
+    const s = seedOverdueLoan(`shape-${runId}`, today); // so the per-loan check below has a loan to check
+    seeded.push(s);
     const r = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-replay` });
     expect(r.status).toBe(200);
     expect(r.cache).toBe("no-store");
     const b = JSON.parse(r.text) as { forDate: string; loans: Record<string, unknown>[] };
     expect(Object.keys(b).sort()).toEqual(["forDate", "loans"]);
     expect(b.forDate).toBe(today);
+    expect(b.loans.map((l) => l.loanId)).toContain(s.loanId);
     for (const l of b.loans) expect(Object.keys(l).sort()).toEqual(["borrowerDisplayName", "borrowerEmail", "endDate", "loanId", "toolName"]);
     expect(reply(await post(route("overdue"), r.body, r.signature))).toEqual(UNAUTHORIZED);
   });
@@ -296,6 +301,51 @@ describe("n8n → Convex routes (N2C)", () => {
     expect([extra.cache, badStep.cache]).toEqual(["no-store", "no-store"]);
   });
 
+  // The deployed backend routes a request before any JS runs, so only it shows that the catch-all is reached for every
+  // path of the HTTP-actions origin. PROPFIND stands in for the methods Convex's router can't take (fetch refuses TRACE
+  // and CONNECT): the backend's own 405, bare.
+  it("every HTTP-action reply carries the service headers: 200, 400, 401 and the catch-all's 404; the backend's own 405 carries none", async () => {
+    const bare = (method: string, path: string) => fetch(`${SITE}${path}`, { method, redirect: "manual" });
+    const ok = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-headers` });
+    const extra = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-headers-400`, extra: 1 });
+    const unsigned = await post(route("reminders"), buildBody(N2C_ID, `overdue-${runId}-headers-401`, {}, Date.now()));
+    expect([ok.status, extra.status, unsigned.status]).toEqual([200, 400, 401]);
+    for (const r of [ok, extra, unsigned]) expect(serviceHeadersOf(r.headers), String(r.status)).toEqual(SERVICE_HEADERS);
+    const other = [
+      ...["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH"].map((m) => [m, "/n8n/overdue"]),
+      ["POST", "/n8n/nope"],
+      ["GET", "/n8n/"],
+      ["POST", "/n8n"],
+      ["GET", "/n8n"],
+      ["POST", "/other"],
+      ["GET", "/"],
+    ];
+    for (const [method, path] of other) {
+      const res = await bare(method, path);
+      const body = await res.text();
+      expect([res.status, method === "HEAD" ? "" : body], `${method} ${path}`).toEqual([404, method === "HEAD" ? "" : '{"error":"not_found"}']);
+      expect(serviceHeadersOf(res.headers), `${method} ${path}`).toEqual(SERVICE_HEADERS);
+    }
+    const propfind = await bare("PROPFIND", "/n8n/overdue");
+    await propfind.arrayBuffer();
+    expect(propfind.status).toBe(405);
+    expect(propfind.headers.get("x-content-type-options")).toBeNull(); // the vendor residual, recorded by the matrix
+  });
+
+  // The harmless race: a loan returned between the list and its claim. Its claim is a skip, not a 400, so the per-loan
+  // Claim never fails into the error workflow and no n8n_error is written.
+  it("a loan returned between the overdue list and its claim: the claim is 200 {send:false}, and no reminder row", async () => {
+    const forDate = (JSON.parse((await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-race-date` })).text) as { forDate: string }).forDate;
+    const s = seedOverdueLoan(`race-${runId}`, forDate);
+    seeded.push(s);
+    const listed = JSON.parse((await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-race` })).text) as { loans: { loanId: string }[] };
+    expect(listed.loans.map((l) => l.loanId)).toContain(s.loanId);
+    convexRun("internal/admin:closeLoan", { loanId: s.loanId, outcome: "returned" });
+    const claim = { eventId: `${s.loanId}:reminder:${forDate}`, loanId: s.loanId, forDate, step: "claim", executionId: `race-${runId}` };
+    expect(reply(await signedPost(route("reminders"), "LENDLOOP_N2C_KEY", N2C_ID, claim))).toEqual({ status: 200, body: { send: false } });
+    expect(convexData<Reminder>("reminders").filter((r) => r.loanId === s.loanId)).toEqual([]);
+  });
+
   it("a lone surrogate in a signed field is a 400, never a 500, on the real backend", async () => {
     const report = (workflow: string) => ({ workflow, executionId: "task8", node: "task8", errorClass: "Task8Check" });
     const lone = await signedPost(route("automation-errors"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `err-task8-${runId}`, ...report("a\uD800") });
@@ -352,8 +402,9 @@ describe("end to end: request → outbox → n8n → Mailpit", () => {
     // lender's address. Each run is soft-deleted as it ends and its row, with whatever data it holds in any encoding
     // (execution_data goes with it, ON DELETE CASCADE), stays only until n8n's next hard-delete tick
     // (EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL: 1 min, R71). So wait for those rows by id, not by content. The bound:
-    // the next tick comes within 60 s and the soft-deleted rows are already due (deletedAt is back-dated by the 1 h
-    // buffer), plus one more 60 s tick in case one had already read its batch, plus 60 s for the poll and the batch = 180 s.
+    // the next tick comes within 60 s and the soft-deleted rows are already due (deletedAt is back-dated by the
+    // hard-delete buffer, 0 since D14), plus one more 60 s tick in case one had already read its batch, plus 60 s for
+    // the poll and the batch = 180 s.
     expect(executionsHolding(lender.email).filter((e) => e.kept)).toEqual([]);
     const unkept = softDeletedAfter(before);
     await until("n8n to hard-delete this test's unkept runs", 180_000, () => (softDeletedAfter(before).some((id) => unkept.includes(id)) ? undefined : true), 10_000);

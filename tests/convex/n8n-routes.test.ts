@@ -6,9 +6,11 @@ import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
 import { BACKOFF_MS, LEASE_MS, MAX_ATTEMPTS, SEND_LEASE_MS } from "../../convex/lib/outbox";
+import { OVERDUE_SCAN_LIMIT } from "../../convex/n8n";
 import { MAX_BODY_BYTES, SIGNATURE_HEADER, WINDOW_MS, buildBody, hmacHex } from "../../convex/lib/signing";
 import { RATE_LIMITS, rateLimiter } from "../../convex/lib/limits";
 import { EDGE_ADDRESSES, REFUSED_ADDRESSES } from "../fixtures/addresses";
+import { SERVICE_HEADERS, serviceHeadersOf } from "../fixtures/service-headers";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Users } from "./setup";
 
 const T0 = Date.UTC(2026, 11, 10, 12); // seeding happens here: today = 2026-12-10
@@ -142,7 +144,7 @@ async function call(t: T, path: string, eventId: string, payload: Payload) {
 async function expectGeneric(res: Response, status: 400 | 401 | 500) {
   expect(res.status).toBe(status);
   expect(res.headers.get("content-type")).toBe("application/json");
-  expect(res.headers.get("cache-control")).toBe("no-store");
+  expect(serviceHeadersOf(res.headers)).toEqual(SERVICE_HEADERS);
   expect(await res.text()).toBe(GENERIC[status]);
 }
 const rejects = () => linesOf("n8n.reject");
@@ -284,7 +286,8 @@ describe.each(SPECS)("POST $path", (spec) => {
     const body = bodyOf(p.eventId, p.payload);
     const first = await send(p.w.t, spec.path, body);
     expect(first.status).toBe(200);
-    expect(first.headers.get("cache-control")).toBe("no-store");
+    expect(first.headers.get("content-type")).toBe("application/json");
+    expect(serviceHeadersOf(first.headers)).toEqual(SERVICE_HEADERS);
     const after = await snapshot(p.w.t);
     expect((after.auditEvents as Doc<"auditEvents">[]).filter((r) => r.actor === "n8n")).toHaveLength(1);
     await expectGeneric(await send(p.w.t, spec.path, body), 401);
@@ -369,13 +372,18 @@ describe.each(SPECS)("POST $path", (spec) => {
     expect(await snapshot(p.w.t)).toEqual(before);
   });
 
-  it.each(["GET", "PUT"])("%s → not 200 (Convex's platform 404) and nothing written", async (method) => {
+  // Every other method the router takes gets the /n8n/ catch-all's static 404, with the same headers. HEAD is GET to
+  // Convex's router. A signed body changes nothing: the catch-all never reads it.
+  it.each(["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "PATCH"])("%s → 404 with the service headers, and nothing written", async (method) => {
     const p = await spec.prepare();
     at(T1);
     const before = await snapshot(p.w.t);
-    const res = method === "GET" ? await p.w.t.fetch(spec.path, { method }) : await send(p.w.t, spec.path, bodyOf(p.eventId, p.payload), { method });
+    const res = method === "GET" || method === "HEAD" ? await p.w.t.fetch(spec.path, { method }) : await send(p.w.t, spec.path, bodyOf(p.eventId, p.payload), { method });
     expect(res.status).toBe(404);
-    expect(await res.text()).not.toContain(p.eventId);
+    expect(res.headers.get("content-type")).toBe("application/json");
+    expect(serviceHeadersOf(res.headers)).toEqual(SERVICE_HEADERS);
+    if (method !== "HEAD") expect(await res.text()).toBe('{"error":"not_found"}');
+    expect(rejects()).toEqual([]);
     expect(await snapshot(p.w.t)).toEqual(before);
   });
 
@@ -391,6 +399,20 @@ describe.each(SPECS)("POST $path", (spec) => {
       expect(rejects()).toEqual([expect.objectContaining({ status: 400, reason: expect.stringMatching(/^(INVALID_INPUT|CONFLICT|NOT_FOUND)$/) })]);
     }
     expect(linesOf("wrapper.unexpected_error")).toEqual([]);
+  });
+});
+
+// Any path no route names, under /n8n/ or not (bare /n8n, /other, the root), gets the catch-all's 404 for every method,
+// signed or not; it isn't a probe.
+describe.each(["/n8n/nope", "/n8n", "/other", "/"])("unrouted %s", (path) => {
+  it.each(["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])("%s → 404 with the service headers, nothing written", async (method) => {
+    const w = await world();
+    at(T1);
+    const before = await snapshot(w.t);
+    const res = method === "GET" ? await w.t.fetch(path, { method }) : await send(w.t, path, bodyOf("overdue-nope", {}), { method });
+    expect([res.status, await res.text()]).toEqual([404, '{"error":"not_found"}']);
+    expect(serviceHeadersOf(res.headers)).toEqual(SERVICE_HEADERS);
+    expect(await snapshot(w.t)).toEqual(before);
   });
 });
 
@@ -1126,6 +1148,37 @@ describe("overdue", () => {
     expect((await list(w)).loans.map((l) => l.loanId)).toEqual([later]);
   });
 
+  // Carry 28: loans skipped (here, reminded today) don't count toward the 200, so the scan has its own ceiling. Past it the
+  // list stops early with one warn line, the run still succeeds, and the loans behind wait, as they do behind the cap.
+  describe("the scan stops at OVERDUE_SCAN_LIMIT loans read", () => {
+    const seedReminded = (w: World, n: number) =>
+      w.t.run(async (ctx) => {
+        for (let i = 0; i < n; i++) {
+          const loanId = await ctx.db.insert("loans", { toolId: w.toolId, lenderId: w.users.owner, borrowerId: w.users.other, startDate: day(-9), endDate: day(-7), status: "approved", version: 1 });
+          await ctx.db.insert("reminders", { loanId, forDate: TODAY, status: "sent", executionId: "seed", recordedAt: T0 });
+        }
+        return ctx.db.insert("loans", { toolId: w.toolId, lenderId: w.users.owner, borrowerId: w.users.other, startDate: day(-3), endDate: day(-1), status: "approved", version: 1 });
+      });
+    const capLines = () => linesOf("n8n.overdue_scan_capped");
+
+    it("exactly the limit read: the last loan is listed and nothing is logged", async () => {
+      const w = await world();
+      const later = await seedReminded(w, OVERDUE_SCAN_LIMIT - 1);
+      expect((await list(w)).loans.map((l) => l.loanId)).toEqual([later]);
+      expect(capLines()).toEqual([]);
+    });
+
+    it("one more: the list stops before it, 200 with what it has, one warn line under the call's requestId, no cap event", async () => {
+      const w = await world();
+      await seedReminded(w, OVERDUE_SCAN_LIMIT);
+      expect((await list(w)).loans).toEqual([]);
+      const [audit] = (await auditRows(w.t)).filter((a) => a.action === "n8n.list_overdue");
+      expect(audit).toMatchObject({ reason: "count=0", decision: "allow" });
+      expect(capLines()).toEqual([expect.objectContaining({ level: "warn", scanned: OVERDUE_SCAN_LIMIT, limit: OVERDUE_SCAN_LIMIT, requestId: audit.requestId })]);
+      expect((await all(w.t, "automationEvents")).filter((e) => e.kind === "overdue_capped")).toEqual([]);
+    });
+  });
+
   // R28: a full list repeats the same oldest 200 every day, so newer overdue loans get no reminder until older ones
   // leave the window. The list is unchanged; the cap is flagged once per forDate.
   describe("a capped list is never silent", () => {
@@ -1356,14 +1409,61 @@ describe("reminderStep", () => {
     if (status === 400) expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ code: "CONFLICT" })]);
   });
 
-  it.each(["requested", "declined", "cancelled", "returned", "notReturned"] as const)("a claim on a %s loan → 400 CONFLICT, nothing written", async (status) => {
+  // A loan returned or closed (notReturned) since the list is a skip, never an AppError: a 400 would send n8n down its
+  // claim-failure path and report an n8n_error for a harmless race. Those are the only states an approved, overdue loan
+  // can reach (cancel needs a loan not yet started, decline a requested one), so any other state stays a loud CONFLICT.
+  const claimReasons = async (t: T) => (await auditRows(t)).filter((r) => r.action === "n8n.reminder_claim").map((r) => r.reason);
+  it.each(["returned", "notReturned"] as const)("a claim on a %s loan → send:false, audited skip=loan_state, nothing else written", async (status) => {
+    const w = await world();
+    const loanId = await insertLoan(w, day(-3), { status });
+    const before = await snapshot(w.t, DOMAIN);
+    at(T1);
+    expect(await remind(w.t, loanId, "claim")).toEqual({ status: 200, body: { send: false } });
+    expect(await claimReasons(w.t)).toEqual(["granted=false skip=loan_state"]);
+    expect(linesOf("authz.deny")).toEqual([]);
+    expect(await snapshot(w.t, DOMAIN)).toEqual(before);
+  });
+
+  it.each(["requested", "declined", "cancelled"] as const)("a claim on a %s loan → 400 CONFLICT, nothing written: no race from an overdue loan leads there", async (status) => {
     const w = await world();
     const loanId = await insertLoan(w, day(-3), { status });
     at(T1);
     expect((await remind(w.t, loanId, "claim")).status).toBe(400);
-    expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ code: "CONFLICT" })]);
+    expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ code: "CONFLICT", reason: "loan_not_overdue_1_to_7_days" })]);
     expect(await all(w.t, "reminders")).toEqual([]);
     expect(await all(w.t, "automationEvents")).toEqual([]);
+  });
+
+  it("the race: a loan listed, then returned before its claim → send:false, not a 400; the next list leaves it out", async () => {
+    const { w, loanId } = await fixture();
+    at(T1);
+    expect((await call(w.t, OVERDUE, "run-1", {})).body.loans).toEqual([expect.objectContaining({ loanId })]);
+    expect(await as(w.t, "owner").mutation(api.loans.markReturned, { loanId })).toMatchObject({ ok: true });
+    at(T1 + 1_000);
+    expect(await remind(w.t, loanId, "claim")).toEqual({ status: 200, body: { send: false } });
+    expect(await claimReasons(w.t)).toEqual(["granted=false skip=loan_state"]);
+    expect(rejects()).toEqual([]);
+    expect(await remindersOf(w.t, loanId)).toEqual([]);
+    expect(await reminderEvents(w.t)).toEqual([]);
+    at(T1 + 2_000);
+    expect((await call(w.t, OVERDUE, "run-2", {})).body.loans).toEqual([]);
+  });
+
+  it("a claim the reminder row already refuses keeps its plain reason: the loan's state is checked only when the row allows", async () => {
+    const { w, loanId } = await fixture();
+    await insertReminder(w, loanId, TODAY, "sent", T0);
+    await w.t.run((ctx) => ctx.db.patch(loanId, { status: "returned" }));
+    at(T1);
+    expect((await remind(w.t, loanId, "claim")).body).toEqual({ send: false });
+    expect(await claimReasons(w.t)).toEqual(["granted=false"]);
+  });
+
+  it("a loan no longer approved and outside its window is still a 400 CONFLICT: the window is checked first", async () => {
+    const w = await world();
+    const loanId = await insertLoan(w, day(-9), { status: "returned" });
+    at(T1);
+    expect((await remind(w.t, loanId, "claim")).status).toBe(400);
+    expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ code: "CONFLICT", reason: "loan_not_overdue_1_to_7_days" })]);
   });
 
   // R14: the loan-state check gates the claim only. Once n8n holds a claim the email may have gone out, so its outcome
@@ -1380,10 +1480,10 @@ describe("reminderStep", () => {
     expect(await remind(w.t, loanId, step)).toEqual({ status: 200, body: {} });
     expect(await remindersOf(w.t, loanId)).toEqual([expect.objectContaining({ status: step, recordedAt: T1 + 5_000 })]);
     expect(await reminderEvents(w.t)).toEqual([expect.objectContaining({ loanId, kind })]);
-    // ...but a new claim on the closed loan is refused
+    // ...but a new claim on the closed loan is not granted
     at(T1 + 6_000);
-    expect((await remind(w.t, loanId, "claim", { forDate: day(-1) })).status).toBe(400);
-    expect(linesOf("authz.deny")).toEqual([expect.objectContaining({ fn: "n8n.reminder_claim", code: "CONFLICT" })]);
+    expect(await remind(w.t, loanId, "claim", { forDate: day(-1) })).toEqual({ status: 200, body: { send: false } });
+    expect((await auditRows(w.t)).filter((r) => r.action === "n8n.reminder_claim").map((r) => r.reason)).toEqual(["granted=true", "granted=false skip=loan_state"]);
   });
 
   it("sent for a loan past its 7-day window is still recorded; a claim for it is not granted", async () => {

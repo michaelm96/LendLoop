@@ -259,7 +259,7 @@ It gets its own unit tests, including a tampered-signature case, an expired case
 
 ### 6.7 Data minimization (ASVS 14.x)
 
-- The public query returns `{name, category}` for tools that are non-removed and **currently available**, which is how this design reads the posting's "available tools", server-rendered by Next.js with a short cache. The browser never subscribes to raw tool documents on the public page.
+- The public query returns `{name, category}` for tools that are non-removed and **currently available**, which is how this design reads the posting's "available tools", server-rendered by Next.js with a short cache. The browser never subscribes to raw tool documents on the public page. *(Amended 2026-12-03, Layer 3 D1: rendered per request, because the CSP nonce is per response; no short cache.)*
 - **Notification payload to n8n** carries only what's needed:
   - `eventId`
   - `kind`
@@ -295,6 +295,7 @@ The operator can also anonymize a user on request with `npx convex run internal/
 ### 6.9 Web tier (ASVS V3, V13.4)
 
 - Headers via Next.js middleware and config:
+  - *(Amended 2026-12-03, Layer 3 D2. The nonce-based CSP comes from Clerk's `clerkMiddleware` `contentSecurityPolicy` option in strict mode (a fresh nonce per response, `'strict-dynamic'`, no `http:`/`https:` in `script-src`), with the app's directives in `lib/csp.ts`. HSTS is `max-age=31536000; includeSubDomains`, and `Cross-Origin-Resource-Policy: same-origin` is added. `report-to` stays in Layer 4 (3.4.7).)*
   - HSTS (3.4.1; it's a no-op on localhost, documented)
   - a nonce-based CSP with Clerk's required sources and a `report-to`/`report-uri` pointing at `/api/csp-report` (3.4.3, 3.4.7)
   - `frame-ancestors 'none'` (3.4.6)

@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { httpActionGeneric, httpRouter, type HttpRouter } from "convex/server";
+import { ROUTABLE_HTTP_METHODS, httpActionGeneric, httpRouter, type HttpRouter } from "convex/server";
 import { ConvexError } from "convex/values";
 import { HTTP_ROUTES, MATRIX, OPERATOR_FUNCTIONS, SYSTEM_FUNCTIONS, type Role } from "../authz/matrix";
 import { renderAuthzDoc } from "../authz/render";
@@ -75,7 +75,11 @@ const kindOf = (x: unknown) => (typeof x === "function" ? (x as unknown as Recor
 const systemKinds = (fs: { id: string; kind: unknown }[]) =>
   fs.filter((f) => SYSTEM_KINDS.has(f.kind as string)).map((f) => `${f.id} ${String(f.kind)}`).sort();
 const routesOf = (r: HttpRouter) => r.getRoutes().map(([path, method]) => `${method} ${path}`).sort();
-const untaggedRoutes = (r: HttpRouter) => r.getRoutes().filter(([, , h]) => kindOf(h) !== "n8nRoute").map(([path, method]) => `${method} ${path}`);
+// An exact path must be an n8nRoute; a prefix ("/*") must be the httpNotFound catch-all.
+const untaggedRoutes = (r: HttpRouter) =>
+  r.getRoutes().filter(([path, , h]) => kindOf(h) !== (path.endsWith("*") ? "httpNotFound" : "n8nRoute")).map(([path, method]) => `${method} ${path}`);
+// HTTP_ROUTES' "*" is every method Convex's router takes.
+const expected = () => HTTP_ROUTES.flatMap((r) => (r.method === "*" ? ROUTABLE_HTTP_METHODS : [r.method]).map((m) => `${m} ${r.path}`)).sort();
 
 describe("matrix completeness", () => {
   it("scan is not vacuous", () => {
@@ -112,8 +116,9 @@ describe("matrix completeness", () => {
       "nonce-purge": { type: "hourly", minuteUTC: 30 },
     });
   });
-  it("the HTTP routes are exactly HTTP_ROUTES, and every route handler is built by n8nRoute", () => {
-    expect(routesOf(http)).toEqual(HTTP_ROUTES.map((r) => `${r.method} ${r.path}`).sort());
+  it("the HTTP routes are exactly HTTP_ROUTES, every exact route is built by n8nRoute and every prefix route is httpNotFound", () => {
+    expect(routesOf(http)).toEqual(expected());
+    expect(routesOf(http)).toContain("GET /*"); // not vacuous
     expect(untaggedRoutes(http)).toEqual([]);
   });
   it("controls: the system-kind scan finds each probe with its kind; the route check flags a raw handler and passes n8nRoute", () => {
@@ -123,7 +128,8 @@ describe("matrix completeness", () => {
     expect(untaggedRoutes(probeModule.probeHttp)).toEqual([]);
     const raw = httpRouter();
     raw.route({ path: "/raw", method: "POST", handler: httpActionGeneric(async () => new Response("ok")) });
-    expect(untaggedRoutes(raw)).toEqual(["POST /raw"]);
+    raw.route({ pathPrefix: "/raw/", method: "GET", handler: httpActionGeneric(async () => new Response("ok")) });
+    expect(untaggedRoutes(raw)).toEqual(["POST /raw", "GET /raw/*"]);
   });
   it("operator functions are absent from the generated client api type", () => {
     // `api` is anyApi at runtime, so any path resolves here; the registration flags above are the runtime check.

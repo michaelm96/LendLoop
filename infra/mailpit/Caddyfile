@@ -1,0 +1,14 @@
+# The only way into Mailpit's UI and API from the host (docker-compose.yml, mailpit-proxy). Mailpit asks for the login
+# itself; this proxy adds what Mailpit doesn't send: Cache-Control: no-store on every answer (ASVS 14.3.2), because its
+# API lists every email's recipients.
+{
+	admin off
+	auto_https off
+}
+
+:8025 {
+	reverse_proxy mailpit:8025 {
+		header_down Cache-Control "no-store"
+	}
+	header -Server
+}

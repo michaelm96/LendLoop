@@ -4,7 +4,7 @@ set -euo pipefail
 command -v openssl >/dev/null || { echo "openssl required" >&2; exit 1; }
 cd "$(dirname "$0")/.."
 [ -f .env ] || { echo ".env missing: run scripts/gen-secrets.sh first" >&2; exit 1; }
-! grep -q '^LENDLOOP_' .env || { echo "refusing: .env already has LENDLOOP_* values" >&2; exit 1; }
+! grep -qE '^LENDLOOP_(C2N|N2C)_' .env || { echo "refusing: .env already has LENDLOOP_* keys" >&2; exit 1; } # not the LENDLOOP_ markers gen-secrets.sh writes
 umask 077
 [ -z "$(tail -c 1 .env)" ] || echo >> .env # a last line without a newline would swallow the first key name
 # Generated before the heredoc: a failure inside a heredoc's $(...) would not stop the script and would write an empty value.

@@ -7,7 +7,7 @@ import { clerkSetup } from "@clerk/testing/playwright";
 import { chromium, type FullConfig } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import { deleteRunUsers } from "./global-teardown";
-import { AUTH_DIR, ROLES, clerkApi, convexAs, newPassword, newSecret, openApp, readRun, signIn, statePath, tokenOf, writeRun, type Run } from "./harness";
+import { AUTH_DIR, PROBE_PREFIX, ROLES, clerkApi, convexAs, newPassword, newSecret, openApp, readRun, signIn, statePath, tokenOf, writeRun, type Run } from "./harness";
 
 export default async function globalSetup(config: FullConfig): Promise<void> {
   await clerkSetup({ publishableKey: process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, secretKey: process.env.CLERK_SECRET_KEY, dotenv: false });
@@ -18,6 +18,7 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
   writeRun(run);
   try {
     const clerk = clerkApi();
+    await sweepProbeUsers().catch((e) => console.warn(`probe-user sweep skipped: ${(e as Error).name}`)); // housekeeping only
     for (const role of ROLES) {
       const email = `e2e-${role}-${runId}+clerk_test@example.com`;
       // The display name is the token's first_name; the admin table is matched by it, so it must be unique too.
@@ -71,4 +72,13 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
     await deleteRunUsers();
     throw e;
   }
+}
+
+// Probe users (tests/e2e/clerk-probes.spec.ts, account-page.spec.ts) that a killed run left behind: those over an hour
+// old, so no running probe owns them and a lockout probe's lock has lapsed. Housekeeping: a failure must not stop the run.
+async function sweepProbeUsers(): Promise<void> {
+  const clerk = clerkApi();
+  const { data } = await clerk.users.getUserList({ query: PROBE_PREFIX, limit: 100 });
+  const stale = data.filter((u) => u.emailAddresses.some((e) => e.emailAddress.startsWith(PROBE_PREFIX)) && u.createdAt < Date.now() - 3_600_000);
+  for (const u of stale) await clerk.users.deleteUser(u.id).catch(() => undefined);
 }

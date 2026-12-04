@@ -19,6 +19,7 @@ let proxy: (req: NextRequest) => Promise<Response | undefined>;
 beforeEach(async () => {
   vi.resetModules();
   protect.mockReset();
+  vi.stubEnv("NEXT_PUBLIC_CONVEX_URL", "http://127.0.0.1:3210"); // proxy.ts builds its CSP from it on import
   ({ allow, clientIp } = await import("../../lib/publicLimit"));
   proxy = (await import("../../proxy")).default as unknown as typeof proxy;
 });
@@ -81,10 +82,10 @@ describe("clientIp", () => {
 });
 
 describe("proxy.ts", () => {
-  const req = (path: string, init: { method?: string; ip?: string } = {}) =>
+  const req = (path: string, init: { method?: string; ip?: string; action?: boolean } = {}) =>
     new NextRequest(`http://localhost${path}`, {
       method: init.method ?? "GET",
-      headers: init.ip === undefined ? {} : { "x-forwarded-for": init.ip },
+      headers: { ...(init.ip === undefined ? {} : { "x-forwarded-for": init.ip }), ...(init.action ? { "Next-Action": "x" } : {}) },
     });
 
   it("GET / passes 60 a minute per IP, then answers 429 with Retry-After and no-store", async () => {
@@ -118,7 +119,7 @@ describe("proxy.ts", () => {
 
   it("only GET and HEAD / are limited: other methods and paths are not counted", async () => {
     for (let i = 0; i < 70; i++) {
-      expect(await proxy(req("/", { method: "POST", ip: "a" }))).toBeUndefined();
+      expect(await proxy(req("/", { method: "POST", ip: "a", action: true }))).toBeUndefined(); // a server action
       expect(await proxy(req("/about", { ip: "a" }))).toBeUndefined();
       expect(await proxy(req("/about", { method: "HEAD", ip: "a" }))).toBeUndefined();
     }

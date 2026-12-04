@@ -9,8 +9,21 @@
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+}
+
+/* The one accent colour (indigo). Swap the hue here; lib/ui.ts and the pages use only accent-*. */
+@theme {
+  --color-accent-50: var(--color-indigo-50);
+  --color-accent-100: var(--color-indigo-100);
+  --color-accent-200: var(--color-indigo-200);
+  --color-accent-300: var(--color-indigo-300);
+  --color-accent-400: var(--color-indigo-400);
+  --color-accent-500: var(--color-indigo-500);
+  --color-accent-600: var(--color-indigo-600);
+  --color-accent-700: var(--color-indigo-700);
+  --color-accent-800: var(--color-indigo-800);
+  --color-accent-900: var(--color-indigo-900);
+  --color-accent-950: var(--color-indigo-950);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -23,11 +36,16 @@
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
 }
 
-/* Visible keyboard focus on every control (WCAG 2.4.7). */
+/* Visible keyboard focus on every control, Clerk's included (WCAG 2.4.7), in the accent colour. */
 :focus-visible {
-  outline: 2px solid #2563eb;
+  outline: 2px solid var(--color-accent-600);
   outline-offset: 2px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :focus-visible {
+    outline-color: var(--color-accent-400);
+  }
 }

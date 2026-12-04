@@ -8,8 +8,12 @@ services:
       - "127.0.0.1:3211:3211"
     volumes:
       - convex-data:/convex/data
+    # default: its published ports and its route out, to Clerk's signing keys; automation: n8n, both ways
+    networks: [default, automation]
     environment:
       INSTANCE_NAME: ${INSTANCE_NAME:?run scripts/gen-secrets.sh}
+      # 13.3.2: an env var, not a file: the image has no file variant (its read_credentials.sh reads this, else a file on
+      # convex-data, else makes one), and run_backend.sh passes it on the backend's command line anyway
       INSTANCE_SECRET: ${INSTANCE_SECRET:?run scripts/gen-secrets.sh}
       CONVEX_CLOUD_ORIGIN: http://127.0.0.1:3210
       CONVEX_SITE_ORIGIN: http://127.0.0.1:3211
@@ -40,36 +44,59 @@ services:
 
   n8n-postgres:
     image: postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9 # 17
+    # 11.4.2: SCRAM verifiers this server makes take 100,000 PBKDF2 iterations (Postgres 17's default is 4,096). Not
+    # Appendix C's 600,000: n8n 3.4.1's pg client (pg 8.21.0, lib/crypto/sasl.js) refuses a count over 100,000, and n8n
+    # can't pass it scramMaxIterations, so at 600,000 n8n can't log in (seen on a throwaway stack, 2026-12-03)
+    command: ["postgres", "-c", "scram_iterations=100000"]
+    # Not a secret: gen-secrets.sh writes it, and migrate-c6.sh only once a stack set up before C6 is moved. Compose
+    # refuses every command without it, so an older stack never starts n8n on a new, empty database by accident.
+    labels: ["lendloop.layout=${LENDLOOP_C6_LAYOUT:?run scripts/migrate-c6.sh on a stack set up before C6}"]
     environment:
-      POSTGRES_DB: n8n
-      POSTGRES_USER: n8n
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/gen-secrets.sh}
+      # 13.2.2: the image makes POSTGRES_USER a superuser, so that is `postgres`, which only init.sql and the operator use;
+      # init.sql gives n8n a role of its own that is not one
+      POSTGRES_USER: postgres
+      # 13.3.2: the entrypoint reads it from the file (file_env); init.sql reads n8n's role password from its own file
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-superuser-password
+    secrets: [postgres-superuser-password, n8n-db-password]
     volumes:
-      - n8n-pg:/var/lib/postgresql/data
+      # n8n-db, not the n8n-pg of earlier versions: scripts/migrate-c6.sh restores into it and leaves n8n-pg as it was
+      - n8n-db:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks: [db]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U n8n -d n8n"]
+      # over TCP: during init.sql the image's temporary server listens on its socket only
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U n8n -d n8n"]
       interval: 5s
       timeout: 5s
       retries: 10
+      start_period: 30s # init.sql's first start
 
   n8n:
     image: docker.n8n.io/n8nio/n8n@sha256:95f4fabd308669b35761ccf5b0d0a63526da06135e7e44d19d14694dbfd340be # 3.4.1
-    ports:
-      - "127.0.0.1:5678:5678"
+    # no port: the host reaches the editor, /rest and /webhook through n8n-proxy, on 127.0.0.1:5678 as before
+    # Not a secret: gen-secrets.sh writes it once the files in secrets/ match .env. Without it, up and config refuse.
+    labels: ["lendloop.secrets=${LENDLOOP_SECRET_FILES:?run scripts/gen-secrets.sh --add-missing}"]
     volumes:
       - n8n-data:/home/node/.n8n
+    # 13.3.2: n8n reads each from its file (@n8n/config readEnv, which trims). Never set the plain names beside them: n8n
+    # reads a plain one first, even empty, and an empty key falls back to the copy on n8n-data.
+    secrets: [n8n-encryption-key, n8n-db-password, n8n-runners-auth-token]
     environment:
       DB_TYPE: postgresdb
       DB_POSTGRESDB_HOST: n8n-postgres
       DB_POSTGRESDB_PORT: "5432"
       DB_POSTGRESDB_DATABASE: n8n
       DB_POSTGRESDB_USER: n8n
-      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
-      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:?run scripts/gen-secrets.sh}
+      DB_POSTGRESDB_PASSWORD_FILE: /run/secrets/n8n-db-password
+      N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n-encryption-key
       N8N_RUNNERS_MODE: external
-      N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?run scripts/gen-secrets.sh}
+      N8N_RUNNERS_AUTH_TOKEN_FILE: /run/secrets/n8n-runners-auth-token
       N8N_RUNNERS_BROKER_LISTEN_ADDRESS: 0.0.0.0
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      # n8n's file nodes reach only ~/.n8n-files, so not /run/secrets, and never n8n's own files. Both are n8n's defaults
+      # (@n8n/config security.config.js), pinned: an empty N8N_RESTRICT_FILE_ACCESS_TO would lift the restriction.
+      N8N_RESTRICT_FILE_ACCESS_TO: "~/.n8n-files"
+      N8N_BLOCK_FILE_ACCESS_TO_N8N_FILES: "true"
       GENERIC_TIMEZONE: UTC
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
@@ -88,9 +115,18 @@ services:
       EXECUTIONS_DATA_SAVE_MANUAL_EXECUTIONS: "false" # R72: editor runs aren't covered by SAVE_ON_SUCCESS
       EXECUTIONS_DATA_PRUNE: "true"
       EXECUTIONS_DATA_MAX_AGE: "168" # hours (7 days): failed runs hold the same personal data
-      EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL: "1" # R71: minutes (default 15) a soft-deleted run's data can wait
+      EXECUTIONS_DATA_PRUNE_HARD_DELETE_INTERVAL: "1" # R71: minutes (default 15) between hard-delete ticks
+      EXECUTIONS_DATA_HARD_DELETE_BUFFER: "0" # D14: hours (default 1) a soft-deleted run waits; at 0 a pruned failed run, and an editor run, goes at the next tick
       # 3.4.1 has no inline mode (v3 removed "default"); notify's Verify gets the raw body inline because no workflow sets binaryMode "combined" (workflow-exports.test.ts)
       N8N_DEFAULT_BINARY_DATA_MODE: filesystem
+      # 15.2.3, 13.4.5: nothing uses n8n's public REST API. In 3.4.1 this turns off its API keys (no key can be made, and
+      # /api/v1 refuses anyone without the editor's session) and its Swagger UI; n8n still serves /api/v1/openapi.yml to
+      # anyone, so n8n-proxy answers 404 for all of /api
+      N8N_PUBLIC_API_DISABLED: "true"
+      N8N_PUBLIC_API_SWAGGERUI_DISABLED: "true"
+    # 13.2.4, 15.2.5: internal networks only, so n8n has no route out of the host. automation: its proxy and Convex (both
+    # ways, by service name); db, runners and mail: its own Postgres, task runners and Mailpit's SMTP
+    networks: [automation, db, runners, mail]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"]
       interval: 5s
@@ -105,9 +141,12 @@ services:
     image: n8nio/runners@sha256:af4968cc88a80f7d243afe2ac135b0caa02e84b8f5512f3bbc5e143247fbb544 # 3.4.1
     environment:
       N8N_RUNNERS_TASK_BROKER_URI: http://n8n:5679
-      N8N_RUNNERS_AUTH_TOKEN: ${N8N_RUNNERS_AUTH_TOKEN:?run scripts/gen-secrets.sh}
+      # 13.3.2: the launcher reads the _FILE first and trims its line end (internal/config/lookuper.go)
+      N8N_RUNNERS_AUTH_TOKEN_FILE: /run/secrets/n8n-runners-auth-token
+    secrets: [n8n-runners-auth-token]
     volumes:
       - ./infra/n8n/n8n-task-runners.json:/etc/n8n-task-runners.json:ro
+    networks: [runners]
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5680/healthz || exit 1"]
       interval: 5s
@@ -120,18 +159,90 @@ services:
 
   mailpit:
     image: axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d # v1.34.1
-    ports:
-      - "127.0.0.1:8025:8025"
     environment: # dev-only, but it keeps every delivered email: bound it by count and by age
       MP_MAX_MESSAGES: "500"
       MP_MAX_AGE: 7d
+      MP_UI_AUTH_FILE: /run/secrets/mailpit-ui-auth # 14.2.6: its UI and API ask for the login in .env (gen-secrets.sh)
+    secrets: [mailpit-ui-auth]
+    # no port: the host reaches the UI and API through mailpit-proxy, and n8n reaches SMTP on the mail network
+    networks: [mail]
     healthcheck:
       test: ["CMD", "/mailpit", "readyz"]
       interval: 5s
       timeout: 5s
       retries: 10
 
+  # 14.3.2: Mailpit sends no Cache-Control, and its API lists every email's recipients, so this proxy stamps no-store
+  # on every answer (infra/mailpit/Caddyfile)
+  mailpit-proxy:
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 # 2.11.9-alpine, the 2-alpine tag on 2026-12-03
+    ports: ["127.0.0.1:8025:8025"]
+    volumes:
+      - ./infra/mailpit/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [default, mail]
+    depends_on:
+      mailpit:
+        condition: service_healthy
+
+  # 13.4.5, 15.2.3, 14.3.2: the host's only way into n8n, on the port n8n published before closure task C6b. It answers
+  # 404 for n8n's public API (/api), which n8n 3.4.1 serves its OpenAPI file from without sign-in, and stamps no-store
+  # on n8n's /rest answers, which carry none (infra/n8n/Caddyfile)
+  n8n-proxy:
+    image: caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 # 2.11.9-alpine, as mailpit-proxy
+    ports: ["127.0.0.1:5678:5678"]
+    volumes:
+      - ./infra/n8n/Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [default, automation]
+    depends_on:
+      n8n:
+        condition: service_healthy
+
+  # Optional, only with --profile app: the app from an image of build output only, no .git and no sources (ASVS
+  # 13.4.1). Its base image is pinned by digest in the Dockerfile. The values come from .env.local, passed with
+  # --env-file .env --env-file .env.local: the two public ones as build arguments, the Clerk secret at run time only.
+  app:
+    profiles: ["app"]
+    build:
+      context: .
+      args:
+        - NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY
+        - NEXT_PUBLIC_CONVEX_URL
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      - CLERK_SECRET_KEY
+    depends_on:
+      convex-backend:
+        condition: service_healthy
+
 volumes:
   convex-data:
-  n8n-pg:
+  n8n-db:
   n8n-data:
+
+# 15.2.5, 13.2.4: internal networks have no route out of the host and publish nothing, so n8n, Postgres, the task
+# runners and Mailpit reach only the services that share one with them
+networks:
+  db:
+    internal: true
+  runners:
+    internal: true
+  mail:
+    internal: true
+  automation:
+    internal: true
+
+# 13.3.2: each container gets only the files it names, at /run/secrets/<name>. The four files are copies of .env's
+# values that scripts/gen-secrets.sh writes (no newline, mode 644, in secrets/ at 700, gitignored); Mailpit's is made
+# by compose from .env.
+secrets:
+  mailpit-ui-auth:
+    environment: MAILPIT_UI_AUTH
+  n8n-encryption-key:
+    file: ./secrets/n8n-encryption-key
+  n8n-db-password:
+    file: ./secrets/n8n-db-password
+  postgres-superuser-password:
+    file: ./secrets/postgres-superuser-password
+  n8n-runners-auth-token:
+    file: ./secrets/n8n-runners-auth-token

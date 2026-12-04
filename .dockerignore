@@ -1,0 +1,13 @@
+.git
+.env*
+**/.env*
+backups
+node_modules
+.next
+.superpowers
+.claude
+playwright
+playwright-report
+test-results
+tests
+secrets

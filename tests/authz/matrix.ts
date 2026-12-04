@@ -66,7 +66,7 @@ export const MATRIX: Row[] = [
     fn: "users.ensure",
     kind: "mutation",
     rule:
-      "Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName (\"Neighbor\" if unusable or holding a link, R45), email, lastSeenAt. Never sets role, trustedLender or suspension fields. Works while suspended. Returns null.",
+      "Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName (\"Neighbor\" if unusable or holding a link, R45), email, lastSeenAt. Creates every new row with role user (trustedLender false) and never changes an existing row's role, trustedLender or suspension fields. Works while suspended. Returns null.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "allow",
@@ -86,7 +86,7 @@ export const MATRIX: Row[] = [
   {
     fn: "tools.listPublic",
     kind: "query",
-    rule: "Anyone, including anonymous. Returns only name and category of non-removed, currently available tools whose owner is not suspended (newest first, max 100).",
+    rule: "Anyone, including anonymous. Returns only name and category of non-removed, currently available tools whose owner is not suspended (newest first, max 100), reading at most 2,000 non-removed tools and about 1,000 owner and availability reads (each owner once), so the list can come up short.",
     anonymous: "allow",
     owner: "allow",
     other: "allow",
@@ -300,7 +300,7 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.automationHealth",
     kind: "query",
-    rule: `${ADMIN_ONLY} No arguments. Counts outbox rows pending and dead, each reading at most 1001 rows (the UI shows 1000+), and lists the 20 newest automation events of the failure and ops kinds (notification_dead, notification_skipped, reminder_failed, escalation_skipped, n8n_error, overdue_capped): kind, time, loan id if any, and the event's non-PII detail. Outbox rows are counted, never listed, so no row's lastError is shown. Never email or a name.`,
+    rule: `${ADMIN_ONLY} No arguments. Counts outbox rows pending and dead, each reading at most 1001 rows (the UI shows 1000+), and lists the 20 newest automation events of the failure and ops kinds (notification_dead, notification_skipped, reminder_failed, escalation_skipped, n8n_error, overdue_capped, n8n_auth_failures): kind, time, loan id if any, and the event's non-PII detail. Outbox rows are counted, never listed, so no row's lastError is shown. Never email or a name.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
@@ -380,13 +380,13 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
     fn: "n8n.overdue",
     kind: "serviceMutation",
     trigger: "POST /n8n/overdue (n8n's daily overdue-reminder workflow).",
-    rule: "Approved loans with endDate in [today−7, today−1], oldest first, at most 200 listed. Leaves out a loan whose borrower is missing, anonymized or has no email, one whose tool row is missing (it can't be described; it takes no slot of the 200), and one with a reminder for today that is `sent` or `sending` for under 600 s. Returns forDate (today) and, per loan, exactly loanId, borrowerEmail, borrowerDisplayName (\"Neighbor\" if unset or holding a link, R45), toolName (\"(name hidden)\" if it holds a link, R56) and endDate: the borrower's own email is the only email, and no lender data (ASVS 14.2.6). Writes nothing else but the nonce and its audit row (n8n.list_overdue, reason `count=<n>`), except when the list is full: 200 listed means newer overdue loans wait behind the same oldest 200, so one overdue_capped automation event (source convex, detail `count=200 forDate=<today>`) is written, at most once per forDate (ASVS 16.5.2).",
+    rule: "Approved loans with endDate in [today−7, today−1], oldest first, at most 200 listed. Leaves out a loan whose borrower is missing, anonymized or has no email, one whose tool row is missing (it can't be described; it takes no slot of the 200), and one with a reminder for today that is `sent` or `sending` for under 600 s. Returns forDate (today) and, per loan, exactly loanId, borrowerEmail, borrowerDisplayName (\"Neighbor\" if unset or holding a link, R45), toolName (\"(name hidden)\" if it holds a link, R56) and endDate: the borrower's own email is the only email, and no lender data (ASVS 14.2.6). At most 1,000 loans are read per list, skipped ones included; past that the list stops with what it has and logs n8n.overdue_scan_capped (the call's requestId, scanned and limit). Writes nothing else but the nonce and its audit row (n8n.list_overdue, reason `count=<n>`), except when the list is full: 200 listed means newer overdue loans wait behind the same oldest 200, so one overdue_capped automation event (source convex, detail `count=200 forDate=<today>`) is written, at most once per forDate (ASVS 16.5.2).",
   },
   {
     fn: "n8n.reminderStep",
     kind: "serviceMutation",
     trigger: "POST /n8n/reminders (n8n's daily overdue-reminder workflow).",
-    rule: "loanId that is not a loans id INVALID_INPUT; forDate other than today or yesterday (a run that crossed UTC midnight) INVALID_INPUT; missing loan NOT_FOUND. A claim only: a loan that is not approved, or not 1-7 days past its endDate on forDate, CONFLICT (sent and failed are recorded even if the loan closed after the claim). On the (loanId, forDate) reminder: claim is granted ({send: true}; the row goes `sending` with recordedAt now and the caller's executionId) when there is no row, it `failed`, or its `sending` claim is 600 s old or more; otherwise {send: false}. A claim the row allows also re-checks the borrower with the overdue list's own rule, in the same transaction (M5): a borrower whose row is gone, who is anonymized, or whose address is missing or one n8n refuses gets {send: false} with nothing written and ` skip=borrower_missing`, ` skip=borrower_anonymized` or ` skip=no_email` on the audit reason; never a 400, which would fail the n8n run into its error workflow. The claim re-checks the borrower's current state, but n8n mails the address the overdue list gave it earlier, so an email re-synced at sign-in between the two can be mailed to the old address once (accepted). sent: any state but `sent` (no row included) → `sent` with a reminder_sent event. failed: only a `sending` row claimed by the same executionId → `failed` with a reminder_failed event, so a late failed from an execution whose claim expired can't free a live re-claim; anything else is a no-op. Audited as `n8n.reminder_<step>`, target `<loanId>:<forDate>`, reason `granted=<bool>` (claim, with any skip) or `applied=<bool>`.",
+    rule: "loanId that is not a loans id INVALID_INPUT; forDate other than today or yesterday (a run that crossed UTC midnight) INVALID_INPUT; missing loan NOT_FOUND. A claim only: a loan that is requested, declined or cancelled, or not 1-7 days past its endDate on forDate, CONFLICT (sent and failed are recorded even if the loan closed after the claim). On the (loanId, forDate) reminder: claim is granted ({send: true}; the row goes `sending` with recordedAt now and the caller's executionId) when there is no row, it `failed`, or its `sending` claim is 600 s old or more; otherwise {send: false}. A claim the row allows also re-checks the loan, then the borrower with the overdue list's own rule, in the same transaction (M5): a loan returned or closed (notReturned) since the list, a borrower whose row is gone, who is anonymized, or whose address is missing or one n8n refuses gets {send: false} with nothing written and ` skip=loan_state`, ` skip=borrower_missing`, ` skip=borrower_anonymized` or ` skip=no_email` on the audit reason; never a 400, which would fail the n8n run into its error workflow. The claim re-checks the borrower's current state, but n8n mails the address the overdue list gave it earlier, so an email re-synced at sign-in between the two can be mailed to the old address once (accepted). sent: any state but `sent` (no row included) → `sent` with a reminder_sent event. failed: only a `sending` row claimed by the same executionId → `failed` with a reminder_failed event, so a late failed from an execution whose claim expired can't free a live re-claim; anything else is a no-op. Audited as `n8n.reminder_<step>`, target `<loanId>:<forDate>`, reason `granted=<bool>` (claim, with any skip) or `applied=<bool>`.",
   },
   {
     fn: "n8n.authProbe",
@@ -420,8 +420,9 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
   },
 ];
 
-// n8n -> Convex routes in convex/http.ts. authz-matrix.test.ts pins this list to http.getRoutes(), each handler built by n8nRoute.
-export type HttpRoute = { method: "POST"; path: string; rule: string };
+// n8n -> Convex routes in convex/http.ts. authz-matrix.test.ts pins this list to http.getRoutes(): each exact route built
+// by n8nRoute, the "/*" prefix by httpNotFound. "*" is every method Convex's router takes.
+export type HttpRoute = { method: "POST" | "*"; path: string; rule: string };
 export const HTTP_ROUTES: HttpRoute[] = [
   {
     method: "POST",
@@ -436,11 +437,16 @@ export const HTTP_ROUTES: HttpRoute[] = [
   {
     method: "POST",
     path: "/n8n/reminders",
-    rule: "Payload exactly {loanId: 1-64 of [a-z0-9]; forDate: YYYY-MM-DD; step: claim, sent or failed; executionId: 1-100 of [A-Za-z0-9_-]}. Runs n8n.reminderStep: 200 with {send} for a claim, {} otherwise; a refused loan or date 400.",
+    rule: "Payload exactly {loanId: 1-64 of [a-z0-9]; forDate: YYYY-MM-DD; step: claim, sent or failed; executionId: 1-100 of [A-Za-z0-9_-]}. Runs n8n.reminderStep: 200 with {send} for a claim ({send: false} too for a loan returned or closed since the list), {} otherwise; a bad loan id or date, a missing loan, or a claim on a requested, declined or cancelled loan or outside the 1-7 day window 400.",
   },
   {
     method: "POST",
     path: "/n8n/automation-errors",
     rule: "Payload exactly {workflow, executionId, node, errorClass}, each 1-100 characters with none of the characters stored text may not hold and no lone surrogate (a tab passes). Runs n8n.recordError, which cleans each to one line: 200 with {}.",
+  },
+  {
+    method: "*",
+    path: "/*",
+    rule: "The catch-all, built by httpNotFound: any method the router takes (GET and HEAD, POST, PUT, DELETE, OPTIONS, PATCH) on any path of the HTTP-actions origin that no route above matches (bare /n8n, /n8n/<other>, /other, /), including a non-POST method on one of their paths. 404 with {\"error\":\"not_found\"} and the same headers as every route reply; reads nothing from the request, runs nothing and is not counted as a probe. Methods the router can't take (TRACE, PROPFIND and others) get the backend's own 405, with none of these headers.",
   },
 ];

@@ -15,7 +15,7 @@ const h = vi.hoisted(() => ({
 }));
 
 vi.mock("@clerk/nextjs/server", () => ({
-  auth: async () => ({ getToken: h.getToken }),
+  auth: async () => ({ getToken: h.getToken, userId: ADMIN }),
   clerkClient: async () => ({ users: { banUser: h.banUser, unbanUser: h.unbanUser } }),
 }));
 vi.mock("convex/nextjs", () => ({ fetchMutation: h.fetchMutation, fetchQuery: h.fetchQuery }));
@@ -26,6 +26,7 @@ const TOKEN = "session-token";
 const USER_ID = "k57abc123users";
 const REASON = "harassment of a lender";
 const CLERK_ID = "user_FROM_CONVEX";
+const ADMIN = "user_ACTING_ADMIN"; // the session's Clerk user id: the "subject" Convex's own lines carry
 const CLERK_ERR = "Clerk exploded with user_FROM_CONVEX in the message";
 
 const fnName = (mock: { mock: { calls: unknown[][] } }, i = 0) =>
@@ -83,7 +84,7 @@ describe("Clerk success log lines", () => {
     const lines = infoLines();
     expect(lines).toHaveLength(1);
     const line = JSON.parse(lines[0]);
-    expect(line).toEqual({ at: expect.any(String), level: "info", event, op, userId: USER_ID });
+    expect(line).toEqual({ at: expect.any(String), level: "info", event, op, userId: USER_ID, subject: ADMIN });
     expect(lines[0]).not.toContain(CLERK_ID);
     expect(lines[0]).not.toContain(REASON);
     expect(lines[0]).not.toContain(TOKEN);
@@ -96,6 +97,32 @@ describe("Clerk success log lines", () => {
     h.banUser.mockRejectedValueOnce(new Error(CLERK_ERR));
     await suspendUserAction(USER_ID, REASON);
     expect(infoLines()).toEqual([]);
+  });
+});
+
+// Final review A-M5: any signed-in user can call these actions with any string. One that isn't shaped like a Convex id is
+// refused before it reaches Convex or a log line. Convex here throws as its argument validator would, which unchecked
+// would log the string in admin.action.failed.
+describe("a userId not shaped like a Convex id", () => {
+  const JUNK = ["", "k57abc123USERS", "k57abc 123", "k57abc123users\n{\"level\":\"info\"}", "a".repeat(65)];
+  it.each([
+    ["suspendUserAction", (id: string) => suspendUserAction(id, REASON)],
+    ["unsuspendUserAction", (id: string) => unsuspendUserAction(id)],
+    ["retryClerkBanAction", (id: string) => retryClerkBanAction(id)],
+  ] as const)("%s: INVALID_INPUT, no Convex or Clerk call, no log line", async (_name, call) => {
+    h.fetchMutation.mockRejectedValue(new Error("ArgumentValidationError"));
+    h.fetchQuery.mockRejectedValue(new Error("ArgumentValidationError"));
+    for (const id of JUNK) await expect(call(id), JSON.stringify(id)).resolves.toEqual({ ok: false, code: "INVALID_INPUT", clerk: "skipped" });
+    expect(h.fetchMutation).not.toHaveBeenCalled();
+    expect(h.fetchQuery).not.toHaveBeenCalled();
+    expectNoClerk();
+    expect([...logLines(), ...infoLines()]).toEqual([]);
+  });
+
+  it("the longest id shape (64 lowercase letters and digits) still reaches Convex", async () => {
+    const id = "k57".padEnd(64, "a1");
+    await expect(unsuspendUserAction(id)).resolves.toEqual({ ok: true, clerk: "done" });
+    expect(h.fetchMutation.mock.calls[0][1]).toEqual({ userId: id });
   });
 });
 
@@ -127,7 +154,7 @@ describe("suspendUserAction", () => {
     const lines = logLines();
     expect(lines).toHaveLength(1);
     const line = JSON.parse(lines[0]);
-    expect(line).toMatchObject({ level: "error", event: "clerk.ban.failed", op: "ban", userId: USER_ID });
+    expect(line).toMatchObject({ level: "error", event: "clerk.ban.failed", op: "ban", userId: USER_ID, subject: ADMIN });
     expect(lines[0]).not.toContain(CLERK_ID);
     expect(lines[0]).not.toContain(REASON);
     expect(lines[0]).not.toContain("exploded");
@@ -148,6 +175,10 @@ describe("suspendUserAction", () => {
     expect(JSON.stringify(r)).not.toContain("secret");
     expectNoClerk();
     expect(logLines().join("\n")).not.toContain("secret detail");
+    // Who acted, though Convex never answered: the session's subject, the key Convex's own lines use.
+    expect(logLines().map((l: string) => JSON.parse(l))).toEqual([
+      { at: expect.any(String), level: "error", event: "admin.action.failed", op: "ban", userId: USER_ID, subject: ADMIN, error: "Error" },
+    ]);
   });
 
   it.each([

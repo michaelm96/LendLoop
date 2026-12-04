@@ -7,7 +7,7 @@ import { test as base, errors, expect, type Page } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
 import { NOREPLY, addressesIn, clearMail, compose, mailStays, mailTo, message, n8nReady, outboxFor, restore, until, waitForMail } from "../integration/helpers";
-import { convexAs, openApp, readRun, runUser, statePath, tokenOf, type Role } from "./harness";
+import { convexAs, cspViolations, openApp, readRun, runUser, statePath, tokenOf, type Role } from "./harness";
 
 // `as(role, path)` opens the app in that user's saved session; every context closes after the test (as in flows.spec.ts).
 const test = base.extend<{ as: (role: Role, path?: string) => Promise<Page> }>({
@@ -21,6 +21,7 @@ const test = base.extend<{ as: (role: Role, path?: string) => Promise<Page> }>({
       return page;
     });
     for (const c of opened) await c.close();
+    expect(opened.flatMap(cspViolations)).toEqual([]); // the CSP guard in openApp
   },
 });
 

@@ -1,6 +1,9 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // Also emits .next/standalone, for the optional build-output image (Dockerfile, ASVS 13.4.1). next start still
+  // serves the build, with a warning that standalone output wants server.js.
+  output: "standalone",
   poweredByHeader: false,
   async headers() {
     return [
@@ -11,9 +14,14 @@ const nextConfig: NextConfig = {
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
           { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
           { key: "X-Frame-Options", value: "DENY" },
-          // Full nonce-based CSP lands in Layer 4.
-          { key: "Content-Security-Policy", value: "frame-ancestors 'none'" },
+          // The fallback for responses proxy.ts never sees: static files (.js, .css, .ico) and the HTML 404 Next serves
+          // for skipped paths that don't exist (/missing.js). On every proxied response, Clerk's
+          // nonce CSP replaces this header (not added beside it), so script-src 'none' never reaches an app page (3.4.3).
+          { key: "Content-Security-Policy", value: "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; script-src 'none'" },
           { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=()" },
+          // ASVS 3.4.1; browsers ignore it over plain http, so it's a no-op on localhost.
+          { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
+          { key: "Cross-Origin-Resource-Policy", value: "same-origin" },
         ],
       },
       {

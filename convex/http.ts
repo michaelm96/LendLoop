@@ -1,11 +1,12 @@
-import { httpRouter, type FunctionArgs, type FunctionReference } from "convex/server";
+import { ROUTABLE_HTTP_METHODS, httpRouter, type FunctionArgs, type FunctionReference } from "convex/server";
 import { internal } from "./_generated/api";
-import { n8nRoute } from "./lib/functions";
+import { httpNotFound, n8nRoute } from "./lib/functions";
 import { ROUTE_FIELDS } from "./lib/routeFields";
 
 // n8n -> Convex routes: POST only, each built by n8nRoute and registered inline here (never exported). Any other method
-// or path gets Convex's platform 404 (ASVS 4.1.4).
-// tests/convex/authz-matrix.test.ts pins the routes to HTTP_ROUTES and every handler to the n8nRoute tag.
+// or path on the HTTP-actions origin gets httpNotFound's 404, with the same headers (ASVS 4.1.4, 3.4.4); methods
+// Convex's router can't take (TRACE and the like) get the backend's own 405.
+// tests/convex/authz-matrix.test.ts pins the routes to HTTP_ROUTES, every exact route to n8nRoute and the prefix to httpNotFound.
 const http = httpRouter();
 
 // The field checks live in lib/routeFields.ts (ASVS 2.2.1), shared with the workflow tests. n8nRoute's types require a
@@ -37,5 +38,9 @@ http.route({
     fields: exact(internal.n8n.recordError, ROUTE_FIELDS["automation-errors"]),
   }),
 });
+
+// Exact paths win over a prefix in Convex's router, so the routes above keep their POST; HEAD is routed as GET.
+const notFound = httpNotFound();
+for (const method of ROUTABLE_HTTP_METHODS) http.route({ pathPrefix: "/", method, handler: notFound });
 
 export default http;
