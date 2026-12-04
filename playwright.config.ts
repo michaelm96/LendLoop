@@ -1,7 +1,9 @@
 import { defineConfig } from "@playwright/test";
+import { loadTestStack } from "./tests/test-stack";
 
-// Playwright doesn't read .env.local; setup and the tests need the Clerk keys and the Convex URL from it.
-process.loadEnvFile(".env.local");
+// The test stack only (U1): .env.test.local's URLs over .env.local's Clerk keys, or a refusal naming
+// scripts/test-stack.sh up. Playwright doesn't read env files itself.
+loadTestStack();
 
 export default defineConfig({
   testDir: "tests/e2e",
@@ -14,7 +16,10 @@ export default defineConfig({
   webServer: {
     command: "npm run build && npm run start",
     url: "http://localhost:3000",
-    reuseExistingServer: !process.env.CI,
+    // Never a server already on port 3000: it may be built against the dev Convex. Port in use = the run fails.
+    reuseExistingServer: false,
     timeout: 240_000,
+    // Built into .next-e2e with the test stack's NEXT_PUBLIC_CONVEX_URL, so .next (the owner's build) is left alone.
+    env: { ...(process.env as Record<string, string>), NEXT_DIST_DIR: ".next-e2e" },
   },
 });

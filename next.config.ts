@@ -4,6 +4,9 @@ const nextConfig: NextConfig = {
   // Also emits .next/standalone, for the optional build-output image (Dockerfile, ASVS 13.4.1). next start still
   // serves the build, with a warning that standalone output wants server.js.
   output: "standalone",
+  // E2E builds into .next-e2e (playwright.config.ts), baked with the test stack's Convex URL, so the owner's next build
+  // in .next keeps pointing at the dev Convex.
+  distDir: process.env.NEXT_DIST_DIR || ".next",
   poweredByHeader: false,
   async headers() {
     return [

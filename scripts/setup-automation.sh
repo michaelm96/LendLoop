@@ -10,7 +10,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 n8n=${LENDLOOP_N8N_URL:-http://127.0.0.1:5678} # n8n's published port; another only for a second compose project
 
-val() { sed -n "s/^$1=//p" .env | tail -n 1; }
+# The keys from .env, or the test stack's .env.test (scripts/test-stack.sh sets LENDLOOP_ENV_FILE and the compose and
+# Convex targets in the environment, which docker compose and npx convex read first).
+val() { sed -n "s/^$1=//p" "${LENDLOOP_ENV_FILE:-.env}" | tail -n 1; }
 c2n_key=$(val LENDLOOP_C2N_KEY)
 n2c_key=$(val LENDLOOP_N2C_KEY)
 c2n_id=$(val LENDLOOP_C2N_KEY_ID)

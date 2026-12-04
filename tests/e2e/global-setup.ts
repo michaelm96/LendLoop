@@ -6,10 +6,12 @@ import { mkdirSync } from "node:fs";
 import { clerkSetup } from "@clerk/testing/playwright";
 import { chromium, type FullConfig } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
+import { assertTestStackUp } from "../test-stack";
 import { deleteRunUsers } from "./global-teardown";
 import { AUTH_DIR, PROBE_PREFIX, ROLES, clerkApi, convexAs, newPassword, newSecret, openApp, readRun, signIn, statePath, tokenOf, writeRun, type Run } from "./harness";
 
 export default async function globalSetup(config: FullConfig): Promise<void> {
+  await assertTestStackUp("e2e"); // playwright.config.ts already refused anything but the test stack
   await clerkSetup({ publishableKey: process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, secretKey: process.env.CLERK_SECRET_KEY, dotenv: false });
   mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
   // Unique per run, so leftover Convex rows and tools from earlier runs can't collide with this one.

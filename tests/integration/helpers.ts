@@ -42,10 +42,11 @@ export async function until<T>(what: string, timeoutMs: number, probe: () => T |
 // ---- .env keys and signed requests ----
 export type KeyName = "LENDLOOP_C2N_KEY" | "LENDLOOP_N2C_KEY";
 let keys: Map<string, string> | undefined;
-// The HMAC keys and Mailpit's password from .env, all hex. The last line wins, as in setup-automation.sh.
+// The HMAC keys and Mailpit's password from the stack's env file, all hex: .env.test on the test stack, which the guard
+// (tests/test-stack.ts) requires. The last line wins, as in setup-automation.sh.
 function fromEnvFile(name: KeyName | "MAILPIT_UI_PASSWORD"): string | undefined {
   keys ??= new Map(
-    readFileSync(".env", "utf8")
+    readFileSync(process.env.LENDLOOP_ENV_FILE ?? ".env", "utf8")
       .split("\n")
       .map((l) => /^(LENDLOOP_[A-Z0-9_]+_KEY|MAILPIT_UI_PASSWORD)=([0-9a-f]+)$/.exec(l.trim()))
       .filter((m) => m !== null)
@@ -55,7 +56,7 @@ function fromEnvFile(name: KeyName | "MAILPIT_UI_PASSWORD"): string | undefined 
 }
 function key(name: KeyName): string {
   const k = fromEnvFile(name);
-  if (k === undefined || !/^[0-9a-f]{64}$/.test(k)) throw new Error(`${name} is not set in .env: run scripts/gen-automation-keys.sh`);
+  if (k === undefined || !/^[0-9a-f]{64}$/.test(k)) throw new Error(`${name} is not set in ${process.env.LENDLOOP_ENV_FILE ?? ".env"}: run scripts/gen-automation-keys.sh`);
   return k;
 }
 

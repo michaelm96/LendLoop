@@ -43,7 +43,7 @@ check n8n-exec-wget-control docker compose exec -T n8n wget -q -T 5 -O /dev/null
   ! docker compose exec -T n8n wget -q -T 5 -O /dev/null http://1.1.1.1/ >/dev/null 2>&1 && pass n8n-no-route-out || fail n8n-no-route-out
 
 # Mailpit, through its proxy. The login is the one in .env, handed to curl on stdin so it never reaches a process's argv.
-mailpit_password=$(sed -n 's/^MAILPIT_UI_PASSWORD=//p' .env | tail -n 1)
+mailpit_password=$(sed -n 's/^MAILPIT_UI_PASSWORD=//p' "${LENDLOOP_ENV_FILE:-.env}" | tail -n 1) # .env.test on the test stack
 signed_in() { printf 'user = "lendloop:%s"\n' "$mailpit_password" | curl -K - "$@"; }
 check mailpit-api signed_in -fsS "$mailpit/api/v1/info"
 [ "$(status "$mailpit/api/v1/messages")" = 401 ] && pass mailpit-needs-login || fail mailpit-needs-login

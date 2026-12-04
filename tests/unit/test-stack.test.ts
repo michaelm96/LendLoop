@@ -1,0 +1,158 @@
+// @vitest-environment node
+// U1: E2E and integration runs go to their own compose project, lendloop-test (docker-compose.test.yml,
+// scripts/test-stack.sh), never to the dev stack: its own ports, volumes and secret files, and a guard that refuses a run
+// aimed at the dev Convex or a missing test stack, naming the fix.
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { TEST_STACK, testStackProblem } from "../test-stack";
+
+const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
+const BASE = read("docker-compose.yml");
+const TEST = read("docker-compose.test.yml");
+
+// A service's block in a compose file: from `  <service>:` to the next top-level service or section.
+const block = (text: string, service: string) => new RegExp(`^ {2}${service}:\\n([\\s\\S]*?)(?=^ {2}\\S|^\\S)`, "m").exec(`${text}\n_end:\n`)?.[1] ?? "";
+// Every "host_ip:host_port:container_port" a block publishes, list or flow style.
+const ports = (text: string) => [...text.matchAll(/"(127\.0\.0\.1:\d+:\d+|\d+:\d+|[\d.]+:\d+:\d+)"/g)].map((m) => m[1]);
+const services = (text: string) => {
+  const section = /^services:\n([\s\S]*?)(?=^\S)/m.exec(`${text}\n_end:\n`)?.[1] ?? "";
+  return [...section.matchAll(/^ {2}([a-z0-9-]+):$/gm)].map((m) => m[1]);
+};
+
+describe("the test stack's compose file (docker-compose.test.yml)", () => {
+  it("names its own project, lendloop-test, so every volume and network is lendloop-test_*", () => {
+    expect(TEST).toMatch(/^name: lendloop-test$/m);
+    expect(TEST_STACK.project).toBe("lendloop-test");
+  });
+
+  it("every service that publishes a port in the dev file gets its own, on 127.0.0.1, none the dev stack's", () => {
+    const devPorts = services(BASE).flatMap((s) => ports(block(BASE, s)).map((p) => p.split(":").at(-2)));
+    const publishing = services(BASE).filter((s) => ports(block(BASE, s)).length > 0);
+    expect(publishing.sort()).toEqual(["app", "convex-backend", "convex-dashboard", "mailpit-proxy", "n8n-proxy"]);
+    for (const s of publishing) {
+      const own = ports(block(TEST, s));
+      expect(block(TEST, s), s).toMatch(/^ {4}ports: !override/m); // replaces the dev list, never adds to it
+      expect(own.length, s).toBe(ports(block(BASE, s)).length);
+      for (const p of own) {
+        expect(p, s).toMatch(/^127\.0\.0\.1:\d+:\d+$/);
+        expect(devPorts, `${s} ${p}`).not.toContain(p.split(":")[1]);
+      }
+    }
+    expect(ports(block(TEST, "convex-backend"))).toEqual(["127.0.0.1:13210:3210", "127.0.0.1:13211:3211"]);
+    expect(ports(block(TEST, "n8n-proxy"))).toEqual(["127.0.0.1:15678:5678"]);
+    expect(ports(block(TEST, "mailpit-proxy"))).toEqual(["127.0.0.1:18025:8025"]);
+    expect(ports(block(TEST, "convex-dashboard"))).toEqual(["127.0.0.1:16791:6791"]);
+  });
+
+  it("reuses no dev volume: no volume names, no external volumes, no service volume lists of its own", () => {
+    expect(TEST).not.toMatch(/^volumes:/m);
+    expect(TEST).not.toMatch(/external:|^\s+name:/m);
+    for (const s of services(TEST)) expect(block(TEST, s), s).not.toMatch(/^ {4}volumes:/m);
+  });
+
+  it("hands its containers its own secret files, from secrets-test/, never the dev stack's secrets/", () => {
+    const devFiles = [...BASE.matchAll(/^ {2}([a-z0-9-]+):\n {4}file: \.\/secrets\//gm)].map((m) => m[1]);
+    expect(devFiles.length).toBe(4);
+    for (const name of devFiles) expect(TEST, name).toContain(`  ${name}:\n    file: ./secrets-test/${name}\n`);
+    expect(TEST).not.toMatch(/\.\/secrets\//);
+  });
+
+  it("points Convex's own origins and the dashboard at the test ports", () => {
+    expect(block(TEST, "convex-backend")).toContain("CONVEX_CLOUD_ORIGIN: http://127.0.0.1:13210");
+    expect(block(TEST, "convex-backend")).toContain("CONVEX_SITE_ORIGIN: http://127.0.0.1:13211");
+    expect(block(TEST, "convex-dashboard")).toContain("NEXT_PUBLIC_DEPLOYMENT_URL: http://127.0.0.1:13210");
+  });
+});
+
+// The env a test run sees once .env.test.local has been loaded over .env.local.
+const GOOD = {
+  CONVEX_SELF_HOSTED_URL: "http://127.0.0.1:13210",
+  NEXT_PUBLIC_CONVEX_URL: "http://127.0.0.1:13210",
+  LENDLOOP_CONVEX_SITE_URL: "http://127.0.0.1:13211",
+  LENDLOOP_N8N_URL: "http://127.0.0.1:15678",
+  LENDLOOP_MAILPIT_URL: "http://127.0.0.1:18025",
+  COMPOSE_PROJECT_NAME: "lendloop-test",
+  COMPOSE_FILE: "docker-compose.yml:docker-compose.test.yml",
+  COMPOSE_ENV_FILES: ".env.test",
+  LENDLOOP_ENV_FILE: ".env.test",
+};
+
+describe("the guard: a run goes to the test stack or nowhere", () => {
+  it("passes the test stack's env", () => {
+    expect(testStackProblem(GOOD, true)).toBeNull();
+  });
+
+  it("refuses when .env.test.local is missing: the stack was never brought up", () => {
+    expect(testStackProblem(GOOD, false)).toMatch(/\.env\.test\.local.*scripts\/test-stack\.sh up/);
+  });
+
+  it.each([
+    ["CONVEX_SELF_HOSTED_URL", "http://127.0.0.1:3210"],
+    ["CONVEX_SELF_HOSTED_URL", "http://localhost:3210"],
+    ["NEXT_PUBLIC_CONVEX_URL", "http://127.0.0.1:3210"],
+    ["NEXT_PUBLIC_CONVEX_URL", "http://localhost:3210/"],
+    ["NEXT_PUBLIC_CONVEX_URL", "http://[::1]:3210"],
+  ])("refuses %s=%s, the dev Convex, naming scripts/test-stack.sh up", (key, value) => {
+    const problem = testStackProblem({ ...GOOD, [key]: value }, true);
+    expect(problem).toContain("scripts/test-stack.sh up");
+    expect(problem).toContain(key);
+  });
+
+  it.each([
+    ["CONVEX_SELF_HOSTED_URL", undefined],
+    ["NEXT_PUBLIC_CONVEX_URL", ""],
+    ["LENDLOOP_N8N_URL", undefined], // the helpers would fall back to the dev stack's 127.0.0.1:5678
+    ["LENDLOOP_N8N_URL", "http://127.0.0.1:5678"],
+    ["LENDLOOP_MAILPIT_URL", "http://127.0.0.1:8025"],
+    ["LENDLOOP_CONVEX_SITE_URL", "http://127.0.0.1:3211"],
+    ["COMPOSE_PROJECT_NAME", "moonjelly"], // the tests stop and start services by compose project
+    ["COMPOSE_PROJECT_NAME", undefined],
+    ["COMPOSE_ENV_FILES", ".env"], // compose would interpolate the dev stack's values
+    ["LENDLOOP_ENV_FILE", undefined], // the helpers would read the dev .env's keys
+    ["CONVEX_SELF_HOSTED_URL", "not a url"],
+  ])("refuses %s=%s", (key, value) => {
+    expect(testStackProblem({ ...GOOD, [key]: value }, true)).toContain("scripts/test-stack.sh up");
+  });
+
+  it("the E2E and integration entry points call the guard and load .env.test.local over .env.local", () => {
+    for (const config of ["playwright.config.ts", "vitest.integration.config.ts"]) {
+      const text = read(config);
+      expect(text, config).toMatch(/^import \{[^}]*\bloadTestStack\b[^}]*\} from "\.\/tests\/test-stack";$/m);
+      expect(text, config).toMatch(/^loadTestStack\(\);$/m);
+      expect(text, config).not.toMatch(/loadEnvFile\(/); // only through the guard
+    }
+    const guard = read("tests/test-stack.ts");
+    // .env.test.local first: process.loadEnvFile never overwrites a variable already set, so its values win.
+    expect(guard.indexOf('process.loadEnvFile(TEST_STACK.envLocal)')).toBeGreaterThan(-1);
+    expect(guard.indexOf('process.loadEnvFile(TEST_STACK.envLocal)')).toBeLessThan(guard.indexOf('process.loadEnvFile(".env.local")'));
+  });
+});
+
+describe("E2E builds into its own directory, so the owner's next build keeps the dev Convex", () => {
+  it("Playwright's webServer builds with NEXT_DIST_DIR=.next-e2e and never reuses a server already on port 3000", () => {
+    const config = read("playwright.config.ts");
+    expect(config).toMatch(/NEXT_DIST_DIR: "\.next-e2e"/);
+    expect(config).toMatch(/reuseExistingServer: false/);
+  });
+
+  it("next.config.ts maps NEXT_DIST_DIR to distDir, defaulting to .next", async () => {
+    const prev = process.env.NEXT_DIST_DIR;
+    try {
+      process.env.NEXT_DIST_DIR = ".next-e2e";
+      const withVar = (await import(`../../next.config.ts?with=${Date.now()}`)).default;
+      expect(withVar.distDir).toBe(".next-e2e");
+      delete process.env.NEXT_DIST_DIR;
+      const without = (await import(`../../next.config.ts?without=${Date.now()}`)).default;
+      expect(without.distDir).toBe(".next");
+    } finally {
+      if (prev === undefined) delete process.env.NEXT_DIST_DIR;
+      else process.env.NEXT_DIST_DIR = prev;
+    }
+  });
+
+  it(".next-e2e and secrets-test stay out of git, the app image and lint", () => {
+    expect(read(".gitignore").split("\n")).toEqual(expect.arrayContaining(["/.next-e2e/", "/secrets-test/"]));
+    expect(read(".dockerignore").split("\n")).toEqual(expect.arrayContaining([".next-e2e", "secrets-test"]));
+    expect(read("eslint.config.mjs")).toContain('".next-e2e/**"');
+  });
+});
