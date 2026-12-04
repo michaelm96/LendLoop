@@ -34,9 +34,9 @@ export default function RequestForm({ toolId, toolName, today: serverToday }: { 
   }
 
   return (
-    <form onSubmit={onSubmit} aria-label={`Request ${toolName}`} className="space-y-2">
-      <div className="flex flex-wrap items-end gap-3">
-        <div>
+    <form onSubmit={onSubmit} aria-label={`Request ${toolName}`} className="space-y-3">
+      <div className="grid grid-cols-2 gap-3">
+        <div className="min-w-0 space-y-1.5">
           <label htmlFor={`${id}-start`} className="block text-sm font-medium">
             Start date
           </label>
@@ -52,7 +52,7 @@ export default function RequestForm({ toolId, toolName, today: serverToday }: { 
             className={field}
           />
         </div>
-        <div>
+        <div className="min-w-0 space-y-1.5">
           <label htmlFor={`${id}-end`} className="block text-sm font-medium">
             End date
           </label>
@@ -68,11 +68,11 @@ export default function RequestForm({ toolId, toolName, today: serverToday }: { 
             className={field}
           />
         </div>
-        <button type="submit" disabled={pending} className={btnPrimary}>
-          Request<span className="sr-only"> {toolName}</span>
-        </button>
       </div>
-      <p className="text-xs">Up to {LIMITS.loanMaxDays} days, starting within {LIMITS.bookAheadMaxDays} days. Dates are in UTC.</p>
+      <button type="submit" disabled={pending} className={`${btnPrimary} w-full`}>
+        Request<span className="sr-only"> {toolName}</span>
+      </button>
+      <p className="text-xs text-neutral-600 dark:text-neutral-400">Up to {LIMITS.loanMaxDays} days, starting within {LIMITS.bookAheadMaxDays} days. Dates are in UTC.</p>
       <ResultMessage outcome={outcome} />
     </form>
   );

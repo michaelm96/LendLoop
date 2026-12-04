@@ -3,9 +3,12 @@ import { UserButton } from "@clerk/nextjs";
 import { useQuery } from "convex/react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import EnsureUser from "../../components/EnsureUser";
+import TopBar from "../../components/TopBar";
 import { api } from "../../convex/_generated/api";
+import { pageWidth } from "../../lib/ui";
 
 const LINKS = [
   ["/tools", "Browse"],
@@ -14,40 +17,50 @@ const LINKS = [
   ["/incoming", "Incoming"],
 ] as const;
 
+const navLink =
+  "block rounded-md px-3 py-1.5 text-sm font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900 aria-[current=page]:bg-accent-50 aria-[current=page]:text-accent-700 dark:text-neutral-400 dark:hover:bg-neutral-800 dark:hover:text-neutral-100 dark:aria-[current=page]:bg-accent-950 dark:aria-[current=page]:text-accent-300";
+
 // Inside EnsureUser, so users.me runs only after users.ensure. The Admin link is UX only; Convex enforces the role.
-function Nav() {
+// A portal puts the nav in the top bar while it stays in EnsureUser's tree: its query errors still reach EnsureUser's
+// boundary, and the nav goes whenever EnsureUser shows its loading or problem panel.
+function Nav({ slot }: { slot: HTMLElement | null }) {
   const me = useQuery(api.users.me);
   const pathname = usePathname();
   const links = me?.role === "admin" ? [...LINKS, ["/admin", "Admin"] as const] : LINKS;
   return (
-    <nav aria-label="Main">
-      <ul className="flex flex-wrap gap-4">
-        {links.map(([href, label]) => (
-          <li key={href}>
-            <Link href={href} aria-current={pathname.startsWith(href) ? "page" : undefined} className="underline-offset-4 hover:underline aria-[current=page]:font-semibold aria-[current=page]:underline">
-              {label}
-            </Link>
-          </li>
-        ))}
-      </ul>
-    </nav>
+    slot &&
+    createPortal(
+      <nav aria-label="Main" className="order-last basis-full sm:order-none sm:basis-auto">
+        <ul className="-mx-3 flex flex-wrap gap-1 sm:mx-0">
+          {links.map(([href, label]) => (
+            <li key={href}>
+              <Link href={href} aria-current={pathname.startsWith(href) ? "page" : undefined} className={navLink}>
+                {label}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      </nav>,
+      slot,
+    )
   );
 }
 
 export default function SignedInLayout({ children }: { children: ReactNode }) {
+  const [navSlot, setNavSlot] = useState<HTMLElement | null>(null);
   return (
-    <div className="mx-auto max-w-4xl space-y-4 p-4">
-      {/* Outside EnsureUser: sign-out stays reachable on every page, even while suspended or erroring (ASVS 7.4.4). */}
-      <header className="flex items-center justify-between">
-        <Link href="/" className="text-xl font-bold">
-          LendLoop
-        </Link>
-        <UserButton />
-      </header>
-      <EnsureUser>
-        <Nav />
-        <main className="space-y-4">{children}</main>
-      </EnsureUser>
-    </div>
+    <>
+      {/* Outside EnsureUser: sign-out stays reachable on every page, even while suspended or erroring (ASVS 7.4.4).
+          C5b's SignOut control goes next to UserButton, in the same group. */}
+      <TopBar account={<UserButton />}>
+        <div ref={setNavSlot} className="contents" />
+      </TopBar>
+      <div className={`${pageWidth} py-8`}>
+        <EnsureUser>
+          <Nav slot={navSlot} />
+          <main className="space-y-6">{children}</main>
+        </EnsureUser>
+      </div>
+    </>
   );
 }
