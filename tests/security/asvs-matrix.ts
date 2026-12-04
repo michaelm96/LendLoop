@@ -1100,9 +1100,10 @@ export const MATRIX: Record<string, Row> = {
     ],
   },
   "6.6.3": {
-    status: "inherited",
+    status: "gap",
+    cause: "unverified",
     reason:
-      "Ten wrong sign-in codes lock the account for an hour; reverification codes don't count toward the lock, but each takes three wrong tries, and an unpaced burst of them drew a 429 at its fourth attempt, about 6 s in (E2E probes, 2026-12-04).",
+      "Ten wrong sign-in codes lock the account; reverification codes don't count, and a short-window limit drew a 429 at request 6, 6.3 s into a burst, but paced use got about 0.15 guesses/s with no cap on failures; its key and window unmeasured (E2E, 2026-12-04); pre-launch check, production note.",
     evidence: [
       `${PROBES}#6.6.3: a code takes three wrong tries`,
       `${PROBES}#6.6.3 burst (opt-in, run alone)`,
@@ -1494,19 +1495,20 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "PKCE and nonce absent, which ASVS doesn't require when state is checked; Clerk's 40-character state is fresh, single-use and checked, but on the shared dev credentials a state presented from another browser is still exchanged for the sign-in that made it (E2E probe, 2026-12-04); production note.",
+      "PKCE and nonce absent; ASVS lets the state bind the flow, but Clerk's state is not bound to the presenting browser: on the shared dev credentials a state presented from another browser is still exchanged for the sign-in that made it (E2E probe, 2026-12-04); production note.",
     evidence: [
-      `${PROBES}#10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and lands only in the browser that started it`,
+      `${PROBES}#10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and checked, but not bound to the browser that presents it`,
       C9,
       CLERK_SOCIAL,
     ],
   },
   "10.2.1": {
-    status: "inherited",
+    status: "gap",
+    cause: "unverified",
     reason:
-      "PKCE and nonce absent, which ASVS doesn't require when state is checked; Clerk checks it: an unknown or used state is refused (403 authorization_invalid), and one presented from another browser acts only on the sign-in that made it (E2E probe, 2026-12-04, shared dev credentials).",
+      "PKCE and nonce absent; Clerk's state is validated and single-use, and the exchange is recorded on the starting browser's sign-in, but whether the presenting browser receives that sign-in on a real code is unobserved (E2E probe, 2026-12-04, shared dev credentials); pre-launch check, production note.",
     evidence: [
-      `${PROBES}#10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and lands only in the browser that started it`,
+      `${PROBES}#10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and checked, but not bound to the browser that presents it`,
       C9,
       CLERK_SOCIAL,
     ],

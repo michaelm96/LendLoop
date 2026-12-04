@@ -445,10 +445,11 @@ test("6.6.3: a code takes three wrong tries; wrong sign-in codes lock the accoun
 // active), with LENDLOOP_PROBE_BURST=1. It looks for a time-based limit on reverification codes, which the paced test
 // above can't see: wrong codes and the new codes they need, sent back to back, until the first 429 or 30 requests.
 // Run once, alone, on 2026-12-04: start, prepare and three wrong codes went through, and the fourth attempt drew a 429,
-// 6 s in (sessions.md, Clerk probes (C9)).
+// 6 s in (sessions.md, Clerk probes (C9)). The 429 assertion and the 45 s wait were added afterwards to match that run;
+// they have not been run since.
 test("6.6.3 burst (opt-in, run alone): unpaced wrong reverification codes and resends, to the first 429 or 30 requests", async ({ browser }) => {
   test.skip(process.env.LENDLOOP_PROBE_BURST !== "1", "opt-in: set LENDLOOP_PROBE_BURST=1 and run it alone");
-  test.setTimeout(180_000);
+  test.setTimeout(240_000);
   const u = await probeUser("burst"); // its own user, deleted afterwards
   const page = await probePage(browser);
   expect(await probeSignIn(page, u)).toEqual(ACTIVE);
@@ -485,8 +486,9 @@ test("6.6.3 burst (opt-in, run alone): unpaced wrong reverification codes and re
     elapsedMs: Date.now() - started,
     first429,
   };
-  // Positive control, paced and after Clerk's window: the right code with a new password still completes.
-  if (first429 !== null) await new Promise((r) => setTimeout(r, 11_000));
+  // Positive control, paced and after Clerk's window: the right code with a new password still completes. The 11 s wait
+  // of the 2026-12-04 run drew three more 429s first, so wait 45 s.
+  await new Promise((r) => setTimeout(r, 45_000));
   const ctl = reverification(fapi, page);
   u.password = ascii(32);
   const control = { start: outcome(await ctl.start()), prepare: outcome(await ctl.prepare()), right: outcome(await ctl.attempt(TEST_CODE, u.password)) };
@@ -495,7 +497,8 @@ test("6.6.3 burst (opt-in, run alone): unpaced wrong reverification codes and re
   // Every answer is a refused wrong code, a used-up code, a new code sent, or the 429 that ends the burst.
   const known = /^(attempt refused:form_code_incorrect|attempt refused:verification_failed|start ok|prepare ok|(start|prepare|attempt) 429)$/;
   expect(requests.filter((x) => !known.test(x))).toEqual([]);
-  if (first429 === null) expect(burst.requests).toBe(30);
+  // The limit under test: a 429 came within the burst.
+  expect(first429).not.toBeNull();
   expect(control).toEqual({ start: "needs_first_factor", prepare: "needs_first_factor", right: "complete" });
   expect(locked).toBe(false);
   await page.context().close();
@@ -776,8 +779,9 @@ async function startGoogle(page: Page): Promise<URLSearchParams> {
 }
 
 // Presents a state and a junk code at Clerk's callback, as Google's redirect would, from `page`'s browser. Records each
-// hop's status and Clerk's err_code, then stops before Clerk's hosted sso-callback page, which would reset the sign-in.
-async function presentCallback(page: Page, auth: URLSearchParams, state: string): Promise<string[]> {
+// hop's status and Clerk's err_code, and each 303's target into `redirects`, then stops before Clerk's hosted
+// sso-callback page, which would reset the sign-in.
+async function presentCallback(page: Page, auth: URLSearchParams, state: string, redirects: string[] = []): Promise<string[]> {
   const hops: string[] = [];
   await page.context().route(/^https:\/\/accounts\.google\.com\//, (route) => route.abort());
   await page.context().route(/\/sso-callback/, (route) => route.abort());
@@ -785,11 +789,21 @@ async function presentCallback(page: Page, auth: URLSearchParams, state: string)
     const u = new URL(r.url());
     if (r.request().isNavigationRequest() && u.pathname.endsWith("/oauth_callback")) hops.push(`${r.status()} ${u.searchParams.get("err_code") ?? ""}`.trim());
   };
+  // Where the callback sends the browser: host, path and parameter names only, as the values can hand a session over.
+  const onRedirect = (r: Response) => {
+    const location = r.headers()["location"];
+    if (r.status() === 303 && location && new URL(r.url()).pathname.endsWith("/oauth_callback")) {
+      const to = new URL(location, r.url());
+      redirects.push(`${to.host}${to.pathname} [${[...to.searchParams.keys()].sort().join(" ")}]${to.hash ? " #fragment" : ""}`);
+    }
+  };
+  page.on("response", onRedirect);
   page.on("response", onResponse);
   const callback = new URL(auth.get("redirect_uri")!);
   callback.search = new URLSearchParams({ state, code: "4/junk-code-for-a-probe", scope: auth.get("scope") ?? "" }).toString();
   await page.goto(callback.toString()).catch(() => null); // the aborted sso-callback hop ends the navigation
   page.off("response", onResponse);
+  page.off("response", onRedirect);
   return hops;
 }
 
@@ -805,7 +819,7 @@ async function clientSignIn(page: Page) {
   });
 }
 
-test("10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and lands only in the browser that started it; no PKCE or nonce", async ({
+test("10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and checked, but not bound to the browser that presents it; no PKCE or nonce", async ({
   browser,
 }) => {
   test.setTimeout(180_000);
@@ -824,15 +838,24 @@ test("10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and lands o
 
   // Control: a browser presents its own state with a junk code. Clerk exchanges the code for that sign-in, and the
   // exchange error lands there.
-  const own = { hops: await presentCallback(control, controlStart, controlStart.get("state")!), signIn: await clientSignIn(control) };
-  // Forged: another browser presents the starter's state. That browser gets no sign-in; the starter's sign-in gets the
-  // exchange error, so the state is tied to the sign-in of the browser that started it. Observed shortfall (10.1.2): the
-  // callback doesn't check which browser presents the state, so a code from another browser is exchanged for that sign-in.
-  const forged = { hops: await presentCallback(other, started, started.get("state")!), presenter: await clientSignIn(other), starter: await clientSignIn(starter) };
+  const ownRedirects: string[] = [];
+  const own = { hops: await presentCallback(control, controlStart, controlStart.get("state")!, ownRedirects), signIn: await clientSignIn(control) };
+  // Baseline: before the forged request, the starter's sign-in carries no error.
+  const starterBefore = await clientSignIn(starter);
+  // Forged: another browser presents the starter's state. The starter's sign-in gets the exchange error. Observed
+  // shortfall (10.1.2): the callback doesn't check which browser presents the state, so a code from another browser is
+  // exchanged for that sign-in. The presenter shows no sign-in, but that can't tell whether a real code would have handed
+  // it one: it never had one, and its sso-callback page is aborted (10.2.1 stays unverified).
+  const forgedRedirects: string[] = [];
+  const forged = {
+    hops: await presentCallback(other, started, started.get("state")!, forgedRedirects),
+    presenter: await clientSignIn(other),
+    starter: await clientSignIn(starter),
+  };
   // A used state and an unknown one are refused at the callback.
   const reused = await presentCallback(starter, started, started.get("state")!);
   const unknown = await presentCallback(other, started, randomBytes(30).toString("base64url").slice(0, 40));
-  record("10.1.2 10.2.1", { shape, freshState, own, forged, reused, unknown });
+  record("10.1.2 10.2.1", { shape, freshState, own, ownRedirects, starterBefore, forged, forgedRedirects, reused, unknown });
 
   // Observed on Clerk's shared development credentials: a 40-character state, new each time, in a code flow, with no
   // code_challenge (PKCE) and no nonce. ASVS asks for PKCE only where the state isn't checked.
@@ -844,6 +867,9 @@ test("10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and lands o
   }
   expect(freshState).toBe(true);
   expect(own).toEqual({ hops: ["303"], signIn: { strategy: "oauth_google", error: "oauth_token_exchange_error", session: null } });
+  expect(starterBefore).toEqual({ strategy: "oauth_google", error: null, session: null });
+  // Recorded, not asserted: one 303 each, whose target names go in the report (a handoff token would show up here).
+  expect([ownRedirects.length, forgedRedirects.length]).toEqual([1, 1]);
   expect(forged).toEqual({
     hops: ["303"],
     presenter: { signIn: "none", session: null },
