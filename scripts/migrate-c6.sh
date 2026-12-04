@@ -32,7 +32,7 @@ cd "$(dirname "$0")/.."
 repo=$(pwd -P)
 # Rehearsed with C6's compose file only. Closure task C6b's needs secrets/ and recreates more than this script checks.
 ! grep -q 'LENDLOOP_SECRET_FILES' docker-compose.yml || {
-  echo "migrate-c6: this checkout has closure task C6b's compose file. Run this from C6's commit (git checkout f8816c5), then move to C6b as the README says; nothing was changed" >&2
+  echo "migrate-c6: this checkout has closure task C6b's compose file. Run this from C6's commit (git checkout cf6a4cb), then move to C6b as the README says; nothing was changed" >&2
   exit 1
 }
 umask 077

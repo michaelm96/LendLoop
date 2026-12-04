@@ -874,7 +874,7 @@ test("10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and checked
   expect(freshState).toBe(true);
   expect(own).toEqual({ hops: ["303"], signIn: { strategy: "oauth_google", error: "oauth_token_exchange_error", session: null } });
   expect(starterBefore).toEqual({ strategy: "oauth_google", error: null, session: null });
-  // Recorded, not asserted: one 303 each, whose target names go in the report (a handoff token would show up here).
+  // One 303 each, asserted here; their targets are recorded in the report, where a handoff token would show up.
   expect([ownRedirects.length, forgedRedirects.length]).toEqual([1, 1]);
   expect(forged).toEqual({
     hops: ["303"],

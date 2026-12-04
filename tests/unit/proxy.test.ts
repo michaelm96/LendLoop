@@ -4,13 +4,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import { unstable_doesMiddlewareMatch } from "next/experimental/testing/server";
+import { cspDirectives } from "../../lib/csp";
 
 // As in public-limit.test.ts: the mock calls the handler straight through with a stub auth, so the test sees the
-// proxy's own decisions.
+// proxy's own decisions. It also keeps the options proxy.ts hands Clerk, which carry the nonce CSP.
 const protect = vi.fn();
+const clerk = vi.hoisted(() => ({ options: undefined as unknown }));
 vi.mock("@clerk/nextjs/server", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@clerk/nextjs/server")>()),
-  clerkMiddleware: (handler: (auth: unknown, req: NextRequest) => unknown) => (req: NextRequest) => handler({ protect }, req),
+  clerkMiddleware: (handler: (auth: unknown, req: NextRequest) => unknown, options: unknown) => {
+    clerk.options = options;
+    return (req: NextRequest) => handler({ protect }, req);
+  },
 }));
 
 let proxy: (req: NextRequest) => Promise<Response | undefined>;
@@ -21,6 +26,7 @@ beforeEach(async () => {
   vi.resetModules();
   vi.restoreAllMocks();
   protect.mockReset();
+  clerk.options = undefined; // set again by the import below
   // Every refusal writes a line. Captured, not printed: once Next's matcher compiler is loaded, a real console call
   // loads Next's request storage, which needs AsyncLocalStorage that this environment doesn't install.
   warn = vi.fn<(line: string) => void>();
@@ -33,6 +39,26 @@ beforeEach(async () => {
 
 const req = (path: string, method = "GET", headers: Record<string, string> = {}) =>
   new NextRequest(`http://localhost${path}`, { method, headers });
+
+// What only Playwright checked before (final review B-I1): CI runs vitest alone.
+describe("Clerk's nonce CSP (ASVS 3.4.3)", () => {
+  it("is Clerk's strict policy with the app's directives, enforced: exactly these options, so no reportOnly", () => {
+    expect(clerk.options).toStrictEqual({ contentSecurityPolicy: { strict: true, directives: cspDirectives("http://127.0.0.1:3210") } });
+  });
+});
+
+describe("protected paths", () => {
+  it.each(["/tools", "/listings", "/requests", "/incoming", "/admin"])("GET %s calls auth.protect and answers no-store", async (path) => {
+    const res = (await proxy(req(path)))!;
+    expect(protect).toHaveBeenCalledTimes(1);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it.each(["/", "/signed-out"])("GET %s is public: auth.protect is never called", async (path) => {
+    expect(await proxy(req(path))).toBeUndefined();
+    expect(protect).not.toHaveBeenCalled();
+  });
+});
 
 describe("method allow-list", () => {
   it.each(["PUT", "DELETE", "PATCH", "POST", "PROPFIND"])("%s on a page path → 405 with Allow, before auth", async (method) => {

@@ -204,12 +204,15 @@ describe("Convex → n8n webhook (C2N)", () => {
 
 describe("n8n → Convex routes (N2C)", () => {
   it("a signed overdue list is answered 200 with only {forDate, loans}; its replay is refused 401", async () => {
+    const s = seedOverdueLoan(`shape-${runId}`, today); // so the per-loan check below has a loan to check
+    seeded.push(s);
     const r = await signedPost(route("overdue"), "LENDLOOP_N2C_KEY", N2C_ID, { eventId: `overdue-${runId}-replay` });
     expect(r.status).toBe(200);
     expect(r.cache).toBe("no-store");
     const b = JSON.parse(r.text) as { forDate: string; loans: Record<string, unknown>[] };
     expect(Object.keys(b).sort()).toEqual(["forDate", "loans"]);
     expect(b.forDate).toBe(today);
+    expect(b.loans.map((l) => l.loanId)).toContain(s.loanId);
     for (const l of b.loans) expect(Object.keys(l).sort()).toEqual(["borrowerDisplayName", "borrowerEmail", "endDate", "loanId", "toolName"]);
     expect(reply(await post(route("overdue"), r.body, r.signature))).toEqual(UNAUTHORIZED);
   });

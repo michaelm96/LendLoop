@@ -55,7 +55,7 @@ echo "curl $*" >> "$REC"
 printf '{"data":{"userManagement":{"showSetupOnFirstLoad":%s}}}' "$SETUP"
 `;
 
-type Opts = { env?: string; script?: string; fresh?: boolean; git?: boolean; answers?: Record<string, string>; files?: Record<string, string>; c6bCompose?: boolean };
+type Opts = { env?: string; script?: string; fresh?: boolean; git?: boolean | "root"; answers?: Record<string, string>; files?: Record<string, string>; c6bCompose?: boolean };
 let dir: string | undefined;
 afterEach(() => {
   if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
@@ -72,14 +72,15 @@ const gitIn = (cwd: string, ...args: string[]) =>
   });
 
 // By default a checkout set up before C6, with history: a commit holding PRE_C6, then one adding the scripts; OLD_ENV;
-// and .env.local at mode 644 (README §2's old copy step). `git: false` leaves no history; `fresh` starts with no
-// .env or .env.local, as a new clone does; `script` runs gen-secrets.sh instead; `files` are written first (secrets/…).
+// and .env.local at mode 644 (README §2's old copy step). `git: false` leaves no history, and `git: "root"` only the
+// commit adding the scripts, so it has no parent; `fresh` starts with no .env or .env.local, as a new clone does;
+// `script` runs gen-secrets.sh instead; `files` are written first (secrets/…).
 function run(args: string[], o: Opts = {}) {
   dir = mkdtempSync(join(tmpdir(), "lendloop-migrate-c6-"));
   for (const d of ["scripts", "bin"]) mkdirSync(join(dir, d));
-  if (o.git !== false) {
+  if (o.git !== false) gitIn(dir, "init", "-q");
+  if (o.git === undefined || o.git === true) {
     writeFileSync(join(dir, "docker-compose.yml"), PRE_C6);
-    gitIn(dir, "init", "-q");
     gitIn(dir, "add", "docker-compose.yml");
     gitIn(dir, "commit", "-q", "-m", "before C6");
   }
@@ -259,12 +260,34 @@ describe("scripts/migrate-c6.sh", () => {
     ["a stack compose started from another checkout", { answers: { WORKDIR: "/elsewhere/lendloop" } }, "compose project lltest was started from '/elsewhere/lendloop', not "],
     ["a stack with no compose working_dir label", { answers: { WORKDIR: "" } }, "compose project lltest was started from '', not "],
     ["a directory with no git history, so no way back to save", { git: false }, "no git history for scripts/migrate-c6.sh here"],
+    // git show fails after its redirect has created the file: the refusal must remove that empty file.
+    ["a history whose commit adding the script has no parent", { git: "root" }, "no git history for scripts/migrate-c6.sh here"],
   ])("refuses %s before changing anything: exit 1, nothing stopped, .env as it was", (_label, o, message) => {
     const r = run(["--yes"], o);
     expect(r.status).toBe(1);
     expect(r.stderr).toContain(message);
     expect(r.calls.filter((c) => / (stop|up|rm|down)\b/.test(c) || c.startsWith("docker run "))).toEqual([]);
     expect(r.env).toBe(o.env ?? `${OLD_ENV.join("\n")}\n`);
+    // The way back's file is saved before the checks, so it is there unless the history couldn't give it.
+    expect(existsSync(join(r.dir, "backups/docker-compose.pre-c6.yml"))).toBe(!message.startsWith("no git history"));
+  });
+
+  // Failures before the new Postgres starts: n8n stays stopped, nothing is recreated, and there is no new volume to remove.
+  it.each<[string, Record<string, string>, string]>([
+    // project_relation stays in the TOC, so the match must be on the whole table name.
+    ["the dump lacks one of n8n's core tables", { TOC: TOC.replace(/\d+; 0 0 TABLE DATA public project n8n\\n/, "") }, "holds no data for project: stopping before Postgres changes"],
+    // Empty after the restore too, so the row-count diff can't stand in for this check.
+    ["no row counts are read", { COUNTS: "", COUNTS_AFTER: "" }, "no table counts read from lltest_n8n-pg"],
+  ])("fails before Postgres changes when %s: exit 1, no marker, the way back printed", (_label, answers, message) => {
+    const r = run(["--yes"], { answers });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(message);
+    expect(r.env).not.toContain("LENDLOOP_C6_LAYOUT");
+    expect(r.stderr).toContain(wayBack(r.dir));
+    expect(r.stderr).not.toContain(RETRY);
+    expect(at(r.calls, "docker compose stop n8n-runners n8n")).toBeGreaterThanOrEqual(0);
+    expect(at(r.calls, "docker compose up -d --wait n8n-postgres")).toBe(-1);
+    expect(at(r.calls, START)).toBe(-1);
   });
 });
 
@@ -529,7 +552,7 @@ describe("scripts/migrate-c6.sh on a C6b checkout (review M7)", () => {
   it("refuses before it changes anything: it was rehearsed with C6's compose file only", () => {
     const r = run(["--yes"], { c6bCompose: true });
     expect(r.status).toBe(1);
-    expect(r.stderr).toContain("this checkout has closure task C6b's compose file");
+    expect(r.stderr).toContain("this checkout has closure task C6b's compose file. Run this from C6's commit (git checkout cf6a4cb)");
     expect(r.calls).toEqual([]);
     expect(r.env).toBe(`${OLD_ENV.join("\n")}\n`);
     expect(existsSync(join(r.dir, "backups"))).toBe(false);

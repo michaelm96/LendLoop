@@ -100,6 +100,32 @@ describe("Clerk success log lines", () => {
   });
 });
 
+// Final review A-M5: any signed-in user can call these actions with any string. One that isn't shaped like a Convex id is
+// refused before it reaches Convex or a log line. Convex here throws as its argument validator would, which unchecked
+// would log the string in admin.action.failed.
+describe("a userId not shaped like a Convex id", () => {
+  const JUNK = ["", "k57abc123USERS", "k57abc 123", "k57abc123users\n{\"level\":\"info\"}", "a".repeat(65)];
+  it.each([
+    ["suspendUserAction", (id: string) => suspendUserAction(id, REASON)],
+    ["unsuspendUserAction", (id: string) => unsuspendUserAction(id)],
+    ["retryClerkBanAction", (id: string) => retryClerkBanAction(id)],
+  ] as const)("%s: INVALID_INPUT, no Convex or Clerk call, no log line", async (_name, call) => {
+    h.fetchMutation.mockRejectedValue(new Error("ArgumentValidationError"));
+    h.fetchQuery.mockRejectedValue(new Error("ArgumentValidationError"));
+    for (const id of JUNK) await expect(call(id), JSON.stringify(id)).resolves.toEqual({ ok: false, code: "INVALID_INPUT", clerk: "skipped" });
+    expect(h.fetchMutation).not.toHaveBeenCalled();
+    expect(h.fetchQuery).not.toHaveBeenCalled();
+    expectNoClerk();
+    expect([...logLines(), ...infoLines()]).toEqual([]);
+  });
+
+  it("the longest id shape (64 lowercase letters and digits) still reaches Convex", async () => {
+    const id = "k57".padEnd(64, "a1");
+    await expect(unsuspendUserAction(id)).resolves.toEqual({ ok: true, clerk: "done" });
+    expect(h.fetchMutation.mock.calls[0][1]).toEqual({ userId: id });
+  });
+});
+
 describe("suspendUserAction", () => {
   it("Convex ok: calls suspendUser with the caller's token, then bans the Convex-returned clerkUserId", async () => {
     await expect(suspendUserAction(USER_ID, REASON)).resolves.toEqual({ ok: true, clerk: "done" });

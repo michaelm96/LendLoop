@@ -732,7 +732,7 @@ const ERROR_DATA = {
   execution: {
     id: "731",
     url: "http://n8n:5678/workflow/x/executions/731",
-    error: { name: "NodeApiError", message: "550 mailbox unavailable for alice@example.test", stack: "Error: at alice@example.test" },
+    error: { name: "NodeApiError", message: "SMTP-550-zq mailbox unavailable for alice@example.test", stack: "Error: at alice@example.test" },
     lastNodeExecuted: "Send Email",
     mode: "webhook",
   },
@@ -814,7 +814,7 @@ describe("Sign report (errors)", () => {
     const { out } = await report(ERROR_DATA);
     const all = JSON.stringify(out.json);
     expect(all).not.toContain("alice");
-    expect(all).not.toContain("550");
+    expect(all).not.toContain("SMTP-550-zq"); // can't occur in a hex nonce, a signature or an ISO date
     expect(Object.keys(out.json.report as Json).sort()).toEqual(["errorClass", "executionId", "node", "workflow"]);
   });
   it("a trigger failure (no execution) reports unknown fields instead of failing", async () => {

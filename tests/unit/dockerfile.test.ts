@@ -9,6 +9,12 @@ const ROOT = new URL("../../", import.meta.url);
 const DOCKERFILE = readFileSync(new URL("Dockerfile", ROOT), "utf8");
 const DOCKERIGNORE = readFileSync(new URL(".dockerignore", ROOT), "utf8").split("\n").map((l) => l.trim());
 const COMPOSE = readFileSync(new URL("docker-compose.yml", ROOT), "utf8");
+const PKG = JSON.parse(readFileSync(new URL("package.json", ROOT), "utf8")) as { scripts: Record<string, string> };
+
+// What .dockerignore must hold. `.env*` matches at the context root only, hence `**/.env*`; backups/ holds n8n's dumps
+// and hand-made .env copies (scripts/migrate-c6.sh), which COPY . . would put in the build stage's layer.
+const IGNORED = [".git", ".env*", "**/.env*", "backups", "node_modules", ".next", ".superpowers", ".claude", "playwright", "test-results", "tests", "secrets"];
+const unignored = (lines: string[]) => IGNORED.filter((p) => !lines.includes(p));
 
 // What the final stage may copy, from the build stage's WORKDIR (/app). public/ only when the repo has one.
 const OUTPUT = ["/app/.next/standalone", "/app/.next/static", "/app/public"];
@@ -90,10 +96,19 @@ describe("the app image's Dockerfile (13.4.1)", () => {
     expect(app).toMatch(/^ {4}environment:\n {6}- CLERK_SECRET_KEY\n(?! {6})/m);
   });
 
-  it(".dockerignore keeps .git, env files, compose secret files, dependencies, build output, agent files and tests out of the build context", () => {
-    expect(DOCKERIGNORE).toEqual(
-      expect.arrayContaining([".git", ".env*", "node_modules", ".next", ".superpowers", ".claude", "playwright", "test-results", "tests", "secrets"]),
-    );
+  it(".dockerignore keeps .git, env files at any depth, compose secret files, n8n backups, dependencies, build output, agent files and tests out of the build context", () => {
+    expect(unignored(DOCKERIGNORE)).toEqual([]);
+  });
+
+  // Controls: the real file with one entry dropped.
+  it.each(["backups", "**/.env*"])("control: a .dockerignore without %s fails", (entry) => {
+    expect(unignored(DOCKERIGNORE.filter((l) => l !== entry))).toEqual([entry]);
+  });
+
+  // next build copies the root .env, compose's file with every infrastructure secret, into .next/standalone (final
+  // review A-I1). The image never gets one (.dockerignore), but a standalone output shipped another way would.
+  it("npm run build deletes the .env copies next build puts in the standalone output", () => {
+    expect(PKG.scripts.build).toBe("next build && rm -f .next/standalone/.env*");
   });
 
   // Controls: each fixture is the real Dockerfile with one change, so a check that passes is not vacuous.

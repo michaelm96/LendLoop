@@ -433,6 +433,12 @@ describe("tools.listPublic", () => {
       return (await t.query(api.tools.listPublic, {})).map((x) => x.name);
     }
 
+    // Literal, not the constants: the tests below take their sizes from them, so only this pins the absolute bound under
+    // Convex's per-call limits.
+    it("the bounds are 1000 reads and 2000 documents", () => {
+      expect([PUBLIC_READ_LIMIT, PUBLIC_SCAN_LIMIT]).toEqual([1000, 2000]);
+    });
+
     it("one suspended lister with 500 newer tools (the old bound) no longer hides an honest tool: their owner is read once", async () => {
       expect(await behindSuspended(500)).toEqual(["oldest"]);
     });
