@@ -34,9 +34,14 @@ Then C3, C4b, C5a, C6, C8a, C8b, C10 and C12.
 
 **Trimmed by owner decision 2026-12-04.** The owner chose to stop early so that the README, production note and PR come sooner.
 - **Layer 3 finishes:** C9 (with its review fixes), C6 and C6b, and C7b. C7b is the controller-inserted fix that makes the C7 image serve the app.
-- **Moved to Layer 4:** C5b, C11, C3, C4b, C5a and C10. Their rows stay `gap (app)` or `gap (unverified)`, and each reason names Layer 4.
-  - This leaves two Level 1 rows open: 7.4.1 (C5b) and 14.3.1 (C11).
-- **Then:** C12 runs its re-tag step and adds the moved tasks to `tasks/todo.md`'s Layer 4 list, and Tasks 9, 8 and 10 follow.
+- **Same day, the owner added:** "close any L1 in layer 3". Every Level 1 row whose cause is `app` therefore closes here:
+  - **13.4.1:** C7b.
+  - **7.4.1:** C5b's ended-session part (the custom `SignOut` control and the ended-session list).
+  - **14.3.1:** C11.
+  - **7.4.2:** C5a's first bullet (`users.ensure` refuses to reactivate an operator-anonymized row), plus a suspension path that can't skip the Clerk ban.
+  - **15.2.1:** a new task, C13, that scans images. It was in the supply-chain CI set excluded on 2026-12-03; "any L1" brings it back in.
+- **Moved to Layer 4:** C3, C4b, C10, the rest of C5a (the retention erasure event and audit redaction) and the rest of C5b (the D7 heartbeat limits and the second-factor claim). Their rows stay `gap (app)` or `gap (unverified)`, and each reason names Layer 4.
+- **Then:** C12 runs its re-tag step and adds the moved work to `tasks/todo.md`'s Layer 4 list, and Tasks 9, 8 and 10 follow.
 
 **Stopping early.** Each task updates its own rows, so the docs stay consistent at every stop point. The natural minimum stop is after C7: every closable Level 1 gap is done. To stop, run C12's re-tag step, then go on to Tasks 9, 8 and 10.
 
