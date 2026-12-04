@@ -80,7 +80,7 @@ function renderMatrixDoc(matrix: Record<string, Row>): string {
     "",
     "- **owned**: LendLoop's own code or configuration does it. Evidence cites the file that enforces it and, where one exists, the test that proves it.",
     "- **inherited**: a platform does it (Clerk, Convex, Next.js, n8n or the browser). Evidence cites a spike probe in `docs/spike/layer0-results.md` or the vendor's documentation.",
-    "- **gap**: not met, or only partly met. The reason says what is covered and where the rest is tracked: Layer 4, the production note, or an accepted decision. The Status cell also names the gap's cause (see Gaps by cause): **app** and **unverified** gaps are the ones this repo can still close, in whole or in part; **vendor** and **hosting** gaps are not.",
+    "- **gap**: not met, or only partly met. The reason says what is covered and where the rest is tracked: Layer 4, the production note, or an accepted decision. The Status cell also names the gap's cause (see Gaps by cause): **app** and **unverified** gaps are the ones this repo can still close, in whole or in part; **vendor** and **hosting** gaps are not. By owner decision (2026-12-04), the **app** and **unverified** gaps left at submission are planned for Layer 4, except where the reason sends one to the production note or records an acceptance.",
     "- **N/A**: the feature the requirement is about does not exist in LendLoop (for example file uploads, GraphQL or WebRTC).",
     "",
     "L is the requirement's ASVS level. Evidence is `path#needle`: a file, and text that occurs in it (a symbol or a test title); `tests/unit/asvs-matrix.test.ts` checks that every one resolves. End-to-end evidence comes from Playwright in Chromium only.",

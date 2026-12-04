@@ -70,7 +70,7 @@ In order of risk. Each step links to its section below.
   - With Convex Cloud, the hops between Convex and n8n cross the internet, so both use HTTPS with certificate checks.
   - n8n reaches a managed Postgres over TLS with certificate verification, and the mail provider over TLS.
   - The services keep authenticating each other with the HMAC signatures, now carried over TLS. Mutual TLS is an option where the network allows it (12.3.5).
-  - Sign the replies too (closure task C4b).
+  - Sign the replies too (closure task C4b, planned for Layer 4).
 - **Why.** The borrower list and every notification payload hold personal data.
 
 **Capacity and fairness** (15.4.4)
@@ -127,7 +127,7 @@ In order of risk. Each step links to its section below.
     - Next.js puts its version (16.4.6) in every page as `window.next.version`, and no setting removes it (vendor).
     - The Convex dashboard answers `TRACE` with 200 and its own page (vendor).
 - **Change.**
-  - Deploy the build-output image, which holds only Next's build output (`Dockerfile#COPY --from=build /app/.next/standalone ./`). Closure task C7b is the fix that makes the image serve the app (`docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md#C7b is the controller-inserted fix that makes the C7 image serve the app.`).
+  - Deploy the build-output image, which holds only Next's build output (`Dockerfile#COPY --from=build /app/.next/standalone ./`). The image doesn't serve the app yet: its server-side Convex URL is set at build time to `http://127.0.0.1:3210`, which inside the container is the container itself, so `/` answers 500. Closure task C7b, planned for Layer 4, is the fix that makes the image serve the app (`docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md#C7b is the controller-inserted fix that makes the C7 image serve the app.`).
   - Remove the Manual Trigger from the production overdue workflow, and drop Mailpit.
   - Keep the Convex dashboard and n8n's editor off public networks.
   - Check how the production front answers `TRACE`.
@@ -384,10 +384,10 @@ LendLoop implements no cryptographic primitive of its own. Its own keys are 256 
 
 ## Owner decisions
 
-These are decisions, not oversights. Each is recorded in the matrix, except internal TLS, which spec §9 records.
+These are decisions, not oversights. Each is recorded in the matrix; internal TLS's is in spec §9 too.
 - **7.1.2: no limit on concurrent sessions per account** (2026-12-03). People use a phone and a computer, and a cap can't tell the owner's session from a thief's. MFA and the lifetime limits bound sessions instead (`docs/security/sessions.md#Concurrent sessions: no limit`).
 - **15.1.1: remediation deadlines** (2026-12-03). A critical advisory is fixed within 3 days of detection, a high one within 7, a moderate one within 30 and a low one within 90, and every component gets a monthly routine update (`docs/security/risky-components.md#Update and remediation time frames`).
-- **Internal TLS (12.3.1, 12.3.3, 12.3.4):** accepted as a gap at submission (spec §9; see [TLS between services](#hosting-and-tls)).
+- **Internal TLS (12.3.1, 12.3.3, 12.3.4, 12.3.5):** accepted as a gap at submission (spec §9; see [TLS between services](#hosting-and-tls)).
 - **6.3.8: Clerk's enumeration protection stays at Bulk** (D8, 2026-12-03).
 - **2.4.1: `tools.listPublic` stays ungated** (D15 declined, 2026-12-03). The edge limit is the production control.
 - **14.2.6: n8n keeps failed runs for 168 hours** (D14, ruling R16), about 169 in practice.
@@ -403,12 +403,12 @@ These are already on the roadmap (`tasks/todo.md#Layer 4: L3 hardening`).
 - **The `fva` probe** (6.3.4, 10.3.4): try a scalar second-factor claim through Clerk's session-token customization (`tasks/todo.md#Left: try a scalar second-factor claim`).
 - **Optional:** TLS between services inside compose, with a Caddy internal CA (`tasks/todo.md#Optional: TLS between services inside compose (Caddy internal CA)`).
 
-## Moved to Layer 4 (provisional)
+## Moved to Layer 4
 
-The owner moved these on 2026-12-04 and is still deciding whether any of them closes in Layer 3 instead. This section is the only place that lists them. The closure tasks named here are described in `docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md`.
+The owner moved these on 2026-12-04, to submit sooner; the decision is final. Each is a line in `tasks/todo.md#Layer 4: L3 hardening`, and every matrix row named here says Layer 4. The closure tasks named here are described in `docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md`.
 
 **Level 1 rows still `gap (app)`:**
-- 13.4.1: the build-output image (C7b).
+- 13.4.1: the build-output image (C7b): today its `/` answers 500, as the server-side Convex URL set at build time is `http://127.0.0.1:3210`.
 - 7.4.1: the ended-session list (part of C5b).
 - 14.3.1: clearing client storage at every session end (C11).
 - 7.4.2: refusing to reactivate an operator-anonymized account, and a suspension path that can't skip the Clerk ban (part of C5a).
@@ -423,4 +423,4 @@ The owner moved these on 2026-12-04 and is still deciding whether any of them cl
 
 **Product:**
 - The rest of the UI pass: the other pages restyled, and the request disclosure on browse cards.
-- A separate test stack, so tests never touch the dev stack (`docs/superpowers/plans/2026-12-04-lendloop-ui-and-test-stack.md`).
+- A separate test stack, so tests never touch the dev stack (U1 in `docs/superpowers/plans/2026-12-04-lendloop-ui-and-test-stack.md`), then a one-off wipe of the dev Convex data (U2).

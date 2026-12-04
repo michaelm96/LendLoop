@@ -82,6 +82,8 @@ const CURSOR = "convex/lib/domain.ts#export const clampPage";
 const KEY_ROTATION = "tasks/todo.md#- [ ] Key rotation";
 const CADDY = "tasks/todo.md#Optional: TLS between services inside compose (Caddy internal CA)";
 const TLS_INSIDE = `${SPEC}#12.3.x (TLS between services inside compose)`;
+// Owner decision recorded in spec §9; the closure plan rules 12.3.1, 12.3.3, 12.3.4 and 12.3.5 accepted, cause hosting.
+const TLS_ACCEPTED = `${SPEC}#Internal TLS (12.3.1) is listed as a gap at submission.`;
 
 // Docs and needles used by several V14–V17 rows.
 const DC = "docs/security/data-classification.md";
@@ -707,7 +709,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Convex and n8n sign every request to each other (HMAC-SHA256 over the raw body, a key per direction, nonce and time window), but the replies, such as /n8n/overdue's borrower list, are unsigned inside compose, tracked with the 12.3.x gap in the production note.",
+      "Convex and n8n sign every request to each other (HMAC-SHA256 over the raw body, a key per direction, nonce and time window), but the replies, such as /n8n/overdue's borrower list, are unsigned inside compose; signing them is Layer 4, and the 12.3.x gap is in the production note.",
     evidence: [
       "convex/lib/signing.ts#export async function verifySignature",
       "convex/lib/functions.ts#nothing touches the payload before the HMAC",
@@ -718,14 +720,14 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "unverified",
     reason:
-      "Message framing is done by the platforms (Next's Node server, the Convex backend, n8n) and, in production, the hosting front, and none of their smuggling defences were verified (inherited, unverified); tracked in the production note.",
+      "Message framing is done by the platforms (Next's Node server, the Convex backend, n8n) and, in production, the hosting front, and none of their smuggling defences were verified (inherited, unverified); a probe is planned for Layer 4, and the hosting front is in the production note.",
     evidence: [],
   },
   "4.2.2": {
     status: "gap",
     cause: "unverified",
     reason:
-      "LendLoop never sets Content-Length or Transfer-Encoding itself, so responses and Convex's outbound fetch get their framing from the runtime, which was not verified (inherited, unverified); tracked in the production note.",
+      "LendLoop never sets Content-Length or Transfer-Encoding itself, so responses and Convex's outbound fetch get their framing from the runtime, which was not verified (inherited, unverified); a probe is planned for Layer 4; production note.",
     evidence: [],
   },
   "4.2.3": {
@@ -1165,13 +1167,13 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "sessions.md states both values against NIST SP 800-63B-4, but 7 days and no inactivity timeout are a Clerk plan limit, not a risk-based choice; sid reaches Convex (C1 probe), so app-level limits can key on it; Clerk Pro is tracked in the production note.",
+      "sessions.md states both values against NIST SP 800-63B-4, but 7 days and no inactivity timeout are a Clerk plan limit, not a risk-based choice; sid reaches Convex (C1 probe), so app-level limits can key on it (Layer 4); Clerk Pro is tracked in the production note.",
     evidence: ["docs/security/sessions.md#Lifetime and inactivity", NIST_800_63B, "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03"],
   },
   "7.1.2": {
     status: "owned",
     reason:
-      "sessions.md defines no limit on concurrent sessions per account (owner decision, 2026-12-03), with the reason and what happens: a new sign-in neither ends nor is refused by the others; sessions end by the user's revocation, suspension or, after C5b, idle and age limits.",
+      "sessions.md defines no limit on concurrent sessions per account (owner decision, 2026-12-03), with the reason and what happens: a new sign-in neither ends nor is refused by the others; sessions end by the user's revocation, suspension or, once Layer 4 adds them, idle and age limits.",
     evidence: [
       "docs/security/sessions.md#Concurrent sessions: no limit",
       "tests/e2e/signout.spec.ts#a visit to /signed-out while signed in does not sign the user out",
@@ -1216,21 +1218,21 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "There is no inactivity timeout: it is off and needs Clerk Pro (Clerk Dashboard, read 2026-12-03; sessions.md); sid reaches Convex (C1 probe), so an app-level idle limit can key on it; Clerk Pro with at most 1 hour (NIST AAL2) is tracked in the production note.",
+      "There is no inactivity timeout: it is off and needs Clerk Pro (Clerk Dashboard, read 2026-12-03; sessions.md); sid reaches Convex (C1 probe), so an app-level idle limit can key on it (Layer 4); Clerk Pro with at most 1 hour (NIST AAL2) is tracked in the production note.",
     evidence: ["docs/security/sessions.md#Inactivity timeout", CLERK_SESSION_OPTIONS, "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03"],
   },
   "7.3.2": {
     status: "gap",
     cause: "app",
     reason:
-      "A 7-day absolute lifetime is in force (Clerk Dashboard, read 2026-12-03), but it is Clerk's locked Hobby default, not set by risk analysis, and above NIST AAL2's 24 h; sid reaches Convex (C1 probe), so an app-level limit can key on it; production note: Clerk Pro.",
+      "A 7-day absolute lifetime is in force (Clerk Dashboard, read 2026-12-03), but it is Clerk's locked Hobby default, not set by risk analysis, and above NIST AAL2's 24 h; sid reaches Convex (C1 probe), so an app-level limit can key on it (Layer 4); production note: Clerk Pro.",
     evidence: ["docs/security/sessions.md#Maximum session lifetime", CLERK_SESSION_OPTIONS, "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03"],
   },
   "7.4.1": {
     status: "gap",
     cause: "app",
     reason:
-      "Sign-out removes the Clerk session (tested), but a token captured before it stays valid at Convex up to 60 s (P17), with no list of ended sessions; sid reaches Convex and is stable across refresh (C1 probe), the key such a list needs; production note: a deny check fed by Clerk's events.",
+      "Sign-out removes the Clerk session (tested), but a token captured before it stays valid at Convex up to 60 s (P17), with no list of ended sessions; sid reaches Convex and is stable across refresh (C1 probe), the key such a list needs (Layer 4); production note: a deny check fed by Clerk's events.",
     evidence: [
       "tests/e2e/signout.spec.ts#Revoked (7.4.1): Clerk mints no new token for the session",
       "docs/spike/layer0-results.md#P17",
@@ -1338,7 +1340,7 @@ export const MATRIX: Record<string, Row> = {
   "8.1.3": {
     status: "owned",
     reason:
-      "authorization.md lists each contextual attribute in a security decision: the client address (the / limit), method and file extension, the token's iat, nbf and exp, its sts, sid once C5b lands, per-user call rates and the n8n envelope's time; no time of day, location or device.",
+      "authorization.md lists each contextual attribute in a security decision: the client address (the / limit), method and file extension, the token's iat, nbf and exp, its sts, sid once Layer 4 uses it, per-user call rates and the n8n envelope's time; no time of day, location or device.",
     evidence: ["docs/security/authorization.md#Contextual attributes", "proxy.ts#allow(clientIp(", "lib/publicLimit.ts#export function allow"],
   },
   "8.1.4": {
@@ -1856,7 +1858,7 @@ export const MATRIX: Record<string, Row> = {
 
   // V12 Secure Communication. Locally every hop is plain HTTP, WebSocket or SMTP and every published port binds to
   // 127.0.0.1; the only TLS is to Clerk. Production TLS is a hosting setting (production note). TLS inside compose is
-  // spec §7's 12.3.x gap, with an optional Caddy internal CA in Layer 4.
+  // spec §7's 12.3.x gap, accepted at submission (spec §9); a Caddy internal CA stays optional in Layer 4.
   "12.1.1": {
     status: "gap",
     cause: "hosting",
@@ -1904,10 +1906,10 @@ export const MATRIX: Record<string, Row> = {
   },
   "12.3.1": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "Calls to Clerk use HTTPS, but the Next.js server reaches Convex over plain HTTP, and inside compose Convex and n8n, n8n and Postgres (ssl off), n8n and Mailpit (SMTP) and the runners use plaintext; /n8n/overdue's reply is unsigned too (carry 19); Layer 4 (optional Caddy CA), production note.",
-    evidence: [INV_CARRY19, ".env.local.example#NEXT_PUBLIC_CONVEX_URL=http://127.0.0.1", "n8n/workflows/lendloop-overdue.json#http://convex-backend:3211/n8n/overdue", "scripts/setup-automation.sh#\"secure\": false", CADDY, TLS_INSIDE],
+      "Calls to Clerk use HTTPS, but the Next.js server reaches Convex over plain HTTP, and inside compose Convex and n8n, n8n and Postgres (ssl off), n8n and Mailpit (SMTP) and the runners use plaintext; /n8n/overdue's reply is unsigned too (carry 19); accepted, spec §9; production note.",
+    evidence: [INV_CARRY19, ".env.local.example#NEXT_PUBLIC_CONVEX_URL=http://127.0.0.1", "n8n/workflows/lendloop-overdue.json#http://convex-backend:3211/n8n/overdue", "scripts/setup-automation.sh#\"secure\": false", TLS_ACCEPTED, CADDY, TLS_INSIDE],
   },
   "12.3.2": {
     status: "gap",
@@ -1918,24 +1920,24 @@ export const MATRIX: Record<string, Row> = {
   },
   "12.3.3": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "Every internal HTTP hop is plain: Convex to the n8n webhook, n8n to Convex's /n8n/* routes (signed requests, unsigned replies such as /n8n/overdue's borrower list, carry 19); spec §7's 12.3.x gap, tracked in Layer 4 (optional Caddy CA) and the production note.",
-    evidence: ["convex/lib/outbox.ts#plain http to the host", INV_CARRY19, CADDY, TLS_INSIDE],
+      "Every internal HTTP hop is plain: Convex to the n8n webhook, n8n to Convex's /n8n/* routes (signed requests, unsigned replies such as /n8n/overdue's borrower list, carry 19); spec §7's 12.3.x gap, accepted, spec §9; production note.",
+    evidence: ["convex/lib/outbox.ts#plain http to the host", INV_CARRY19, TLS_ACCEPTED, CADDY, TLS_INSIDE],
   },
   "12.3.4": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "No internal TLS exists, so no internal certificate is trusted or pinned; an internal CA trusted only by the services is the optional Caddy item in Layer 4, and the production setup goes in the production note (spec §7, 12.3.x).",
-    evidence: [CADDY, TLS_INSIDE],
+      "No internal TLS exists, so no internal certificate is trusted or pinned; spec §7's 12.3.x gap, accepted, spec §9; the production setup goes in the production note.",
+    evidence: [TLS_ACCEPTED, CADDY, TLS_INSIDE],
   },
   "12.3.5": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "Convex and n8n authenticate each request with HMAC per direction plus a nonce and ±300 s window (Convex stores nonces), but with shared keys, not PKI or TLS client auth; Postgres uses a password, the runners a shared token, Mailpit nothing; Layer 4, production note.",
-    evidence: ["convex/lib/signing.ts#export async function verifySignature", "convex/lib/functions.ts#const NONCE_TTL_MS = 2 * WINDOW_MS", CADDY, TLS_INSIDE],
+      "Convex and n8n authenticate each request with HMAC per direction plus a nonce and ±300 s window (Convex stores nonces), but with shared keys, not PKI or TLS client auth; Postgres uses a password, the runners a shared token, Mailpit nothing; accepted, spec §9; production note.",
+    evidence: ["convex/lib/signing.ts#export async function verifySignature", "convex/lib/functions.ts#const NONCE_TTL_MS = 2 * WINDOW_MS", TLS_ACCEPTED, CADDY, TLS_INSIDE],
   },
 
   // V13 Configuration. The secrets are listed in docs/security/secrets-and-rotation.md (13.1.4). The 13.4 probes ran on
@@ -2093,9 +2095,10 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      ".git is never served (next dev gave 404) and Convex gets bundled functions only; the optional app image (compose profile app) holds only Next's build output, no .git or sources, but the README's npm run start still runs from the checkout, which it can read; production note (deploy the image).",
+      ".git is never served (next dev gave 404); Convex gets bundled functions only; the app image holds only Next's build output, no .git or sources, but its / answers 500 (server-side Convex URL built in as 127.0.0.1:3210), so the app runs from the checkout, which it can read; Layer 4, production note.",
     evidence: [
       OBSERVED,
+      "README.md#which inside the container is the container itself, so",
       "Dockerfile#COPY --from=build /app/.next/standalone ./",
       "tests/unit/dockerfile.test.ts#passes every check: pinned bases, public build arguments only, final stage of build output, non-root",
       "README.md#npm run build && npm run start",

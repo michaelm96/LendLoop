@@ -781,11 +781,14 @@ async function startGoogle(page: Page): Promise<URLSearchParams> {
 // Presents a state and a junk code at Clerk's callback, as Google's redirect would, from `page`'s browser, on a tab of its
 // own. Records each hop's status and Clerk's err_code, and each 303's target into `redirects`. Playwright routes only the
 // first URL of a redirect chain, so the callback's 303 still loads Clerk's hosted sso-callback page, whose scripts go on
-// navigating. Closing that tab once its navigation returns ends them, so none can interrupt a later navigation of `page`.
+// navigating. Closing that tab once its navigation returns stops those scripts, but a request to Clerk they already sent
+// can still land server-side. If that changes what the test reads, it fails loudly, through `own.signIn.error`,
+// `forged.starter` or `presenter`.
 async function presentCallback(page: Page, auth: URLSearchParams, state: string, redirects: string[] = []): Promise<string[]> {
   const hops: string[] = [];
   await page.context().route(/^https:\/\/accounts\.google\.com\//, (route) => route.abort());
-  // Not the callback's redirect (see above): a later, separate navigation to the hosted sso-callback page.
+  // Catches a request whose own URL holds /sso-callback, such as a later navigation of a page in this context to the
+  // hosted sso-callback page. The callback's 303 into that page is a redirect hop, which routing never sees (see above).
   await page.context().route(/\/sso-callback/, (route) => route.abort());
   const tab = await page.context().newPage();
   const onResponse = (r: Response) => {
@@ -847,7 +850,8 @@ test("10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and checked
   // Forged: another browser presents the starter's state. The starter's sign-in gets the exchange error. Observed
   // shortfall (10.1.2): the callback doesn't check which browser presents the state, so a code from another browser is
   // exchanged for that sign-in. The presenter shows no sign-in, but that can't tell whether a real code would have handed
-  // it one: it never had one, and its sso-callback page is aborted (10.2.1 stays unverified).
+  // it one: it never had one, and its sso-callback page loads in a tab of its own, which is then closed (10.2.1 stays
+  // unverified).
   const forgedRedirects: string[] = [];
   const forged = {
     hops: await presentCallback(other, started, started.get("state")!, forgedRedirects),

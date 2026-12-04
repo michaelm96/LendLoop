@@ -33,14 +33,14 @@ Plan: `docs/superpowers/plans/2026-12-02-lendloop-layer2.md`, Tasks 1–12 (PR #
 - [x] Retention cron and inactive-user anonymization (`462d0b9`, `72f9c38`; plus n8n execution data and Mailpit retention: `4162feb`, `4481f84`, `4a67005`)
 
 ## Layer 3: Docs (submittable)
-- [ ] Full nonce-based Content Security Policy and the complete header set. Moved up from Layer 4 on 2026-12-01 because ASVS 3.4.3 is Level 2.
-- [ ] README: setup, env vars, architecture, security and data-minimization decisions
-- [ ] Production note (include: own Google OAuth client and consent screen; enterprise SSO via SAML/OIDC as the B2B next step; Clerk Pro for session timeouts)
-- [ ] README: manual check steps for Google sign-in two-factor enforcement (owner kept Google sign-in, 2026-12-02; it can't be covered by automated tests)
-- [ ] `docs/security/`: ASVS matrix (all 345 requirements), data classification, crypto inventory, logging inventory, secrets and rotation, sessions, risky components
-- [ ] Talking points for the application email's security/privacy note. The owner writes the email.
-- [ ] Clear-Site-Data on sign-out (ASVS 14.3.1, L1; spec §6.7)
-- [ ] Layer 2 docs and matrix entries from "Carried forward from the Layer 2 reviews" (retention and erasure limits, n8n execution data, rate limits, the Decision 2 duplicate window, the `fva` gap R22)
+- [x] Full nonce-based Content Security Policy and the complete header set. Moved up from Layer 4 on 2026-12-01 because ASVS 3.4.3 is Level 2.
+- [x] README: setup, env vars, architecture, security and data-minimization decisions
+- [x] Production note (include: own Google OAuth client and consent screen; enterprise SSO via SAML/OIDC as the B2B next step; Clerk Pro for session timeouts)
+- [x] README: manual check steps for Google sign-in two-factor enforcement (owner kept Google sign-in, 2026-12-02; it can't be covered by automated tests)
+- [x] `docs/security/`: ASVS matrix (all 345 requirements), data classification, crypto inventory, logging inventory, secrets and rotation, sessions, risky components
+- [x] Talking points for the application email's security/privacy note. The owner writes the email.
+- [x] Clear-Site-Data on sign-out (ASVS 14.3.1, L1; spec §6.7). Partly: the menu and suspended-panel sign-outs. Every other session end (C11) moved to Layer 4, below, and 14.3.1 stays a gap.
+- [x] Layer 2 docs and matrix entries from "Carried forward from the Layer 2 reviews" (retention and erasure limits, n8n execution data, rate limits, the Decision 2 duplicate window, the `fva` gap R22)
 
 ## Layer 4: L3 hardening (plan to be written after Layer 3)
 - [ ] Admin step-up (Clerk reverification plus a signed single-use assertion), V9 abuse tests
@@ -48,11 +48,27 @@ Plan: `docs/superpowers/plans/2026-12-02-lendloop-layer2.md`, Tasks 1–12 (PR #
 - [ ] Key rotation
 - [x] ~~Admin session termination (7.4.5)~~ Covered in Layer 1 by account suspension through the Clerk ban (owner decision 2026-12-02).
 - [ ] Supply-chain CI: the rest. osv-scanner, an SBOM and a `convex codegen` drift check. CI already runs lint, typecheck, the unit suites, `npm audit --audit-level=high`, `npm audit signatures` and gitleaks on every PR (added 2026-12-03, before PR #2 merged). Also drop the `ws` override once `convex` depends on `ws` 8.23.0 or later.
-- [ ] `fva` probe: log the identity's claim names on the live backend; require a second-factor claim only if one is visible (R22, R21)
+- [ ] `fva` probe: log the identity's claim names on the live backend; require a second-factor claim only if one is visible (R22, R21). This is the rest of closure task C5b's second-factor part (6.3.3, 6.3.4, 10.3.4).
   - Probed 2026-12-03 (closure C1, `docs/security/sessions.md#Claim names at Convex, observed 2026-12-03`): no second-factor claim reaches Convex (`fva` is dropped), while the scalar custom claims `sts`, `sid` and `v` pass.
   - Left: try a scalar second-factor claim set through Clerk's session-token customization. It needs an owner-approved Clerk dashboard change. If Convex then requires it, move the integration suite to ticket plus TOTP (R21).
-- [ ] Optional: TLS between services inside compose (Caddy internal CA)
-- [ ] Optional: per-loan claim, send, sent loop in the overdue workflow (R70); deduplicate repeated identical denials per actor per minute (R54)
+- [ ] Optional: TLS between services inside compose (Caddy internal CA). 12.3.1, 12.3.3, 12.3.4 and 12.3.5 are accepted gaps at submission (spec §9).
+- [ ] Optional: deduplicate repeated identical denials per actor per minute (R54)
+
+**Moved from Layer 3 by owner decision (2026-12-04), to submit sooner.** Each task is specified in `docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md` (C-tasks) or `docs/superpowers/plans/2026-12-04-lendloop-ui-and-test-stack.md` (U-tasks and the UI pass). Each matrix row named here says Layer 4.
+- [ ] Build-output image that serves the app (C7b; 13.4.1, L1). The C7 image and its compose profile `app` exist, but its `/` answers 500: the server-side Convex URL is set at build time to `http://127.0.0.1:3210`, which inside the container is the container itself.
+- [ ] Ended-session list at Convex: a custom sign-out control, and `getCaller` refuses a token whose `sid` has ended (part of C5b; 7.4.1, L1). The C1 probe found `sid` reaches Convex and is stable across refresh.
+- [ ] Clear site data at every session end: expiry, ban, revocation in another tab, the MFA-setup page's sign-out link, plus Firefox and WebKit (C11, D11; 14.3.1, L1). The menu and suspended-panel sign-outs already do.
+- [ ] `users.ensure` refuses to reactivate an operator-anonymized row (carry 38), and a suspension path that can't skip the Clerk ban (part of C5a; 7.4.2, L1).
+- [ ] Image scanning in CI (C13; 15.2.1, L1). It belongs with the supply-chain CI line above.
+- [ ] Client error reporting: `POST /api/client-error`, name and digest only (C3; 16.3.4, 16.5.4).
+- [ ] Signed service replies, the per-loan claim, send, sent loop in the overdue workflow (R70), and the claim reply carrying the address n8n mails (R78) (C4b; 4.1.5, 15.4.2).
+- [ ] Protocol probes: request smuggling, logger escaping and fairness (C10; 4.2.1, 4.2.2, 15.4.4, 16.4.1).
+- [ ] App-level session limits at Convex: refuse a session idle for 30 minutes or older than 12 hours, with activity from a heartbeat (rest of C5b, D7; 7.1.1, 7.3.1, 7.3.2). The second-factor part is the `fva` line above.
+- [ ] The retention erasure event (`users.erasure_pending`) and redaction of admin free-text audit reasons (rest of C5a, D16, D17; 14.2.7, 16.2.5).
+- [ ] A separate test stack, so tests never touch the dev stack (U1; no ASVS row). Partial work: WIP commit `4c22d76` on branch `worktree-agent-a2c49ea5a84958852`.
+- [ ] One-off wipe of the dev Convex data, after U1 lands and the owner's runs use the test stack (U2; no ASVS row). Owner-approved 2026-12-04; it can't be undone.
+- [ ] UI pass part 2: the other pages restyled, and the request disclosure on browse cards (U3; no ASVS row). Partial patch kept.
+- [ ] C6b review minors (no ASVS row): N1, `scripts/check-secret-files.sh` strips newlines from the container value; N2, `scripts/gen-secrets.sh` misses the `KEY: value` form; N3, the README apply steps lack "dump first".
 
 ## Review
 ### Layers 0–1 (closed 2026-12-02)
