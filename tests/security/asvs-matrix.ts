@@ -921,7 +921,7 @@ export const MATRIX: Record<string, Row> = {
     evidence: [
       "README.md#Promote yourself",
       "README.md#create the n8n owner account yourself",
-      "docs/security/authorization.md#Never sets role, trustedLender or suspension fields",
+      "docs/security/authorization.md#never changes an existing row's role, trustedLender or suspension fields",
     ],
   },
   "6.3.3": {
@@ -1334,8 +1334,8 @@ export const MATRIX: Record<string, Row> = {
   "8.1.2": {
     status: "owned",
     reason:
-      "authorization.md's rules name the fields each function returns and may write, and the status they depend on: for example users.ensure never sets role, trustedLender or suspension fields, and no result a user or admin can call carries email.",
-    evidence: ["docs/security/authorization.md#Never sets role, trustedLender or suspension fields", "docs/security/authorization.md#(never email)"],
+      "authorization.md's rules name the fields each function returns and may write, and the status they depend on: for example users.ensure never changes an existing row's role, trustedLender or suspension fields, and no result a user or admin can call carries email.",
+    evidence: ["docs/security/authorization.md#never changes an existing row's role, trustedLender or suspension fields", "docs/security/authorization.md#(never email)"],
   },
   "8.1.3": {
     status: "owned",

@@ -11,7 +11,7 @@ Every cell below is asserted by `tests/convex/authz-matrix.test.ts` (ASVS 8.1.1,
 
 | Function | Kind | Rule | Anonymous | Owner | Other user | Admin |
 |---|---|---|---|---|---|---|
-| `users.ensure` | mutation | Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName ("Neighbor" if unusable or holding a link, R45), email, lastSeenAt. Never sets role, trustedLender or suspension fields. Works while suspended. Returns null. | deny:UNAUTHENTICATED | allow | allow | allow |
+| `users.ensure` | mutation | Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName ("Neighbor" if unusable or holding a link, R45), email, lastSeenAt. Creates every new row with role user (trustedLender false) and never changes an existing row's role, trustedLender or suspension fields. Works while suspended. Returns null. | deny:UNAUTHENTICATED | allow | allow | allow |
 | `users.me` | query | Provisioned, non-suspended caller. Reads only the caller's own row. Returns displayName, role, trustedLender, todayUtc (never email). | deny:UNAUTHENTICATED | allow | allow | allow |
 | `tools.listPublic` | query | Anyone, including anonymous. Returns only name and category of non-removed, currently available tools whose owner is not suspended (newest first, max 100), reading at most 2,000 non-removed tools and about 1,000 owner and availability reads (each owner once), so the list can come up short. | allow | allow | allow | allow |
 | `tools.browse` | query | Provisioned, non-suspended caller. Non-removed tools of non-suspended owners as cards (never email); page size clamped to 50. | deny:UNAUTHENTICATED | allow | allow | allow |

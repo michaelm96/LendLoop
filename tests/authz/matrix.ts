@@ -66,7 +66,7 @@ export const MATRIX: Row[] = [
     fn: "users.ensure",
     kind: "mutation",
     rule:
-      "Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName (\"Neighbor\" if unusable or holding a link, R45), email, lastSeenAt. Never sets role, trustedLender or suspension fields. Works while suspended. Returns null.",
+      "Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName (\"Neighbor\" if unusable or holding a link, R45), email, lastSeenAt. Creates every new row with role user (trustedLender false) and never changes an existing row's role, trustedLender or suspension fields. Works while suspended. Returns null.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "allow",
