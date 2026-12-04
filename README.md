@@ -1,6 +1,6 @@
 # LendLoop
 
-A neighbourhood tool-lending app: neighbours list tools, request loans, approve or decline them, and get emailed about each step; admins can suspend users and remove listings. The security-relevant design decisions are written down and tested, to an OWASP ASVS 5.0 Level 3 bar. This README claims no conformance: the [matrix](docs/security/asvs-matrix.md) records, requirement by requirement, what is owned, inherited, a gap or not applicable.
+A neighbourhood tool-lending app: neighbours list tools, request loans, approve or decline them, and get emailed about each step; admins can suspend users and remove listings. The security-relevant design decisions are written down and tested, with an OWASP ASVS 5.0 Level 3 bar as the target. Level 1 is not yet met: the matrix summary lists the open gaps at every level. This README claims no conformance: the [matrix](docs/security/asvs-matrix.md) records, requirement by requirement, what is owned, inherited, a gap or not applicable.
 
 **Stack:** Next.js 16 (App Router) and React, Clerk (sign-in, MFA, sessions), self-hosted Convex (data and backend functions), n8n behind a Caddy proxy (notification and overdue-reminder workflows), Postgres (n8n's database), Mailpit (dev mail catcher), Docker Compose, Vitest and Playwright. The UI has a top bar, a card grid on home and browse, and light and dark themes.
 
@@ -55,6 +55,7 @@ Trust boundaries and the control at each:
 
 - Docker (Docker Desktop, OrbStack or Colima)
 - Node 22
+- openssl (`scripts/gen-secrets.sh` and `scripts/gen-automation-keys.sh`), curl and python3 (`scripts/smoke-infra.sh`)
 - A Clerk **development** app (dashboard.clerk.com)
 
 ## 1. Install and start the stack
@@ -93,7 +94,7 @@ bash scripts/smoke-infra.sh
 
 `scripts/gen-secrets.sh --add-missing` refuses, changing nothing, if a value in `.env` is not the plain hex it writes, if one of the stack's own keys is set more than once or not on one plain `KEY=value` line (`export`, an indent, spaces), or if a file in `secrets/` differs from `.env`. `scripts/check-secret-files.sh` then catches what `.env` can't show, such as a value compose took from the shell. If it says DIFFERS, don't run `up`: n8n's encryption key must stay exactly as it was, or n8n can't read its stored credentials (it refuses to start on a key that doesn't match its own copy). The way back changes no data either: check out the previous commit, then `docker compose up -d --wait --force-recreate --remove-orphans`, which also removes `n8n-proxy`, so n8n can publish port 5678 again.
 
-**A stack set up before C6** needs a one-time migration, which recreates n8n's database. It was rehearsed with C6's own compose file (commit `f8816c5`), not with C6b's, so run it from that commit, then move to C6b as above:
+**A stack set up before C6** needs a one-time migration, which recreates n8n's database. It was rehearsed with C6's own compose file (commit `cf6a4cb`), not with C6b's, so run it from that commit, then move to C6b as above:
 - Run `bash scripts/migrate-c6.sh --yes` from the repo, with the stack still up as it was. Until it finishes, compose refuses the new file on that stack (`LENDLOOP_C6_LAYOUT` is not in `.env`), so nothing starts n8n on a new, empty database first.
 - It backs up n8n's database to `backups/` first, and leaves the old volume in place.
 - If a check fails, it stops n8n and prints the way back, which removes containers and never volumes, and how to try again. Its comment lists every step.
@@ -131,7 +132,7 @@ Convex hands each notification to n8n, which claims it from Convex, emails it an
 The order, from a fresh checkout:
 
 1. `bash scripts/gen-secrets.sh` (step 1).
-2. `bash scripts/gen-automation-keys.sh` appends four values to `.env`. It refuses if any `LENDLOOP_*` value is already there, and never prints a key.
+2. `bash scripts/gen-automation-keys.sh` appends four values to `.env`. It refuses if a `LENDLOOP_C2N_*` or `LENDLOOP_N2C_*` value is already there, and never prints a key.
 
    | Name | Value |
    |---|---|
@@ -155,7 +156,7 @@ Check it by hand: `curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0
 
 **Mail.** Every email goes to Mailpit: read it at http://127.0.0.1:8025, signed in as `lendloop` with the `MAILPIT_UI_PASSWORD` from `.env`. If n8n fails to report one of its own failed executions to Convex, it emails `ops@lendloop.test` instead, which also lands in Mailpit.
 
-The keys live only in `.env` (gitignored), the Convex env and n8n's encrypted credentials. Never commit `.env`.
+The keys live only in `.env` (gitignored), the Convex env and n8n's encrypted credentials, and, because Next.js loads `.env` too, in the local Next.js server's environment (see Security decisions). Never commit `.env`.
 
 ## 4. Clerk dashboard settings
 
@@ -322,7 +323,7 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 
 ## Environment variables
 
-Names only; values never go in this file. "Set in": `.env` is read by compose (gitignored, mode 600); `.env.local` by Next.js and the Convex CLI (gitignored, mode 600); "Convex env" is the deployment's environment (`npx convex env set`, or `scripts/setup-automation.sh`); `secrets/` holds the files compose mounts into n8n and Postgres.
+Names only; values never go in this file. "Set in": `.env` is read by compose, and Next.js loads it too (gitignored, mode 600; see Security decisions); `.env.local` by Next.js and the Convex CLI (gitignored, mode 600); "Convex env" is the deployment's environment (`npx convex env set`, or `scripts/setup-automation.sh`); `secrets/` holds the files compose mounts into n8n and Postgres.
 
 | Name | Set in | Secret | Purpose | Generated by |
 |---|---|---|---|---|
@@ -355,25 +356,26 @@ Names only; values never go in this file. "Set in": `.env` is read by compose (g
 One line each; the linked document owns the detail and the evidence.
 
 - **The public page shows `{name, category}` only.** `tools.listPublic` returns nothing else, to anyone ([authorization](docs/security/authorization.md)).
-- **Email is in no DTO.** No query returns an address; the only copy that leaves Convex is the recipient's own, in the notification payload ([data classification](docs/security/data-classification.md)).
+- **Email is in no DTO.** No query returns an address; the only copy that leaves Convex is the recipient's own, in the notification payload and the overdue-reminder list ([data classification](docs/security/data-classification.md)).
 - **The outbox stores references only.** Rows hold ids and a kind; the payload is built at delivery, from current data, and n8n gets a minimal payload ([automation](docs/automation.md)).
 - **Email is plain text.** The n8n send nodes use `emailFormat: text`, and a display name that looks like a link is sent as "Neighbor" ([automation](docs/automation.md)).
 - **Roles are read from the database on every call,** never from the token, so a demotion or suspension applies on the next call ([authorization](docs/security/authorization.md)).
 - **Suspension has two layers.** A Convex flag refuses the user's next call, and a Clerk ban ends sessions and blocks sign-in; the flag closes the 60-second token window ([sessions](docs/security/sessions.md)). Suspended users still get reminders and notifications (D4; [automation](docs/automation.md)).
-- **MFA is enforced at the Convex API.** Convex accepts only `sts: "active"` sessions, so a session that has not finished MFA setup reaches no function ([sessions](docs/security/sessions.md)).
+- **Convex refuses pending sessions.** Convex refuses any session Clerk still marks pending (`sts` not `active`); with Require MFA on (section 4), that is every session that hasn't set up MFA. Convex can't see which factor a session used ([sessions](docs/security/sessions.md)).
 - **Retention and anonymization.** A daily job deletes each table past its age and anonymizes users inactive for 365 days; the table is in section 8, and erasure requests follow section 5 ([data classification](docs/security/data-classification.md)).
 - **Nonce CSP, per response.** `/` renders per request so each response carries a fresh nonce (D1), and Clerk's own CSP option builds the policy, which adds sources the app doesn't use (D2) ([browser features](docs/security/browser-features.md)).
 - **Sign-out sends `Clear-Site-Data: "cache", "storage"`, not `"cookies"`** (D5): cookies are not port-scoped, so `"cookies"` would also sign the reviewer out of n8n and the Convex dashboard on localhost ([sessions](docs/security/sessions.md)).
 - **Odd Unicode stays allowed in names** (D3): U+00AD, tag characters and variation selectors are part of ordinary emoji, and `hasLink` strips default-ignorable characters before it matches, so they can't hide a link. Two names can look identical ([authorization](docs/security/authorization.md)).
 - **`hasLink` has a known false positive** (R59, carry 32): a name with four dotted numbers after a space is refused as an IPv4 address. A rare tool name; accepted ([authorization](docs/security/authorization.md)).
 - **Rate limits** per user and action, and per IP on `/` (section 8; [connections](docs/security/connections.md)), with the gaps named there.
+- **Locally, the Next.js server holds every secret in `.env`.** Next.js loads the root `.env`, the same file compose reads, so under `npm run dev` or `npm run start` its process environment holds every secret in it, including `INSTANCE_SECRET` (enough to make a Convex admin key), both HMAC keys, `N8N_ENCRYPTION_KEY` and the Postgres passwords, though it needs none of them. `npm run build` deletes the copy of `.env` that Next writes into its standalone output, and the Docker image carries none, since `.dockerignore` drops `.env*` from the build context (inferred from that file). Moving compose's values to a file Next.js never loads is a Layer 4 item, and production keeps them in a vault (matrix 13.3.2; [production note](docs/production-note.md)).
 - **No conformance claim.** The [matrix](docs/security/asvs-matrix.md) lists what is owned, inherited, a gap or not applicable, with evidence for each.
 
 ## Manual checks
 
 Two checks that no automated test covers. Update the date when you redo one.
 
-**Google sign-in two-factor.** Not automated because Google blocks automated sign-ins. Last done: 2026-12-02 (hosted sign-in page, Clerk's shared development OAuth credentials).
+**Google sign-in two-factor.** Not automated because Google blocks automated sign-ins. Last done: 2026-12-04, by the owner (hosted sign-in page, Clerk's shared development OAuth credentials): the first Google sign-in stopped at authenticator setup, and the account page refused entry.
 
 1. Sign in with Google on the hosted sign-in page, with a Google account that has no LendLoop account yet.
 2. You must land on "Two-step verification setup / Add authenticator application", not in the app.
@@ -381,9 +383,9 @@ Two checks that no automated test covers. Update the date when you redo one.
 4. Open `/user`. It must not let you in.
 5. Enroll an authenticator app with a **fresh** QR code. Never share or screenshot it.
 
-**Sign-in page console.** With bot protection on (section 4), and again through the Google path, the browser console must show no `Content-Security-Policy` errors. Last done: not yet recorded.
+**Sign-in page console.** With bot protection on (section 4), and again through the Google path, the browser console must show no `Content-Security-Policy` errors from LendLoop's policy. Last done: 2026-12-04, by the owner: none. The only violations in the console quoted `script-src 'unsafe-inline' 'unsafe-eval'` in report-only mode. That is Clerk's own policy on its hosted sign-in pages, not LendLoop's, which is an enforcing nonce policy.
 
-1. Run the production build (section 6) and open http://localhost:3000 in a private window with the developer console open.
+1. Run the production build (section 6) and open http://localhost:3000 in a private window with browser extensions disabled (an extension's injected scripts can trip a policy) and the developer console open.
 2. Click **Sign in**, wait for Clerk's page to load fully, and read the console.
 3. Repeat, starting from "Sign in with Google".
-4. Any line that says a resource was refused by a directive is a failure: note the blocked source and compare it with the policy in `proxy.ts`.
+4. Any line that says a resource was refused by a directive of LendLoop's policy is a failure: note the blocked source and compare it with the policy in `proxy.ts`. A report-only line from Clerk's hosted page, such as the one above, is Clerk's policy, not a failure.

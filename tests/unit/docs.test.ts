@@ -106,6 +106,15 @@ describe("docs", () => {
       `${rows.length} requirements: ${status("owned")} owned, ${status("inherited")} inherited, ${status("N/A")} N/A and ${status("gap")} gaps`,
     );
     expect(text).toContain(`${cause("vendor")} vendor, ${cause("hosting")} hosting, ${cause("app")} app and ${cause("unverified")} unverified`);
+    const level1 = read("docs/security/asvs-5.0-requirements.tsv")
+      .split("\n")
+      .filter((l) => !l.startsWith("#") && l.split("\t")[2] === "1")
+      .map((l) => l.split("\t")[1]);
+    expect(level1.length).toBeGreaterThan(0);
+    expect(text).toContain(`Level 1 is not met: ${level1.filter((id) => MATRIX[id].status === "gap").length} of its ${level1.length} requirements are gaps`);
+    const closable = rows.filter((r) => r.status === "gap" && (r.cause === "app" || r.cause === "unverified"));
+    const layer4 = closable.filter((r) => /Layer 4/.test(r.reason)).length;
+    expect(text).toContain(`${layer4} of those ${closable.length} are planned for Layer 4; the other ${closable.length - layer4} go to`);
   });
 
   it.each([

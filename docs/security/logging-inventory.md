@@ -60,7 +60,7 @@ No layer ships its logs anywhere else: no log stream, collector or error tracker
 
 - **What:** one row per audited decision. Every user, admin, operator and n8n mutation writes an allow row; a denied mutation from a caller with a `users` row writes a deny row (rate-limit denials and calls with no row are logged only). Cascades write one row per closed loan or removed listing, and every retention run one `retention.run` row with counts.
 - **Fields:** `at` (server time, epoch milliseconds, which is UTC), `requestId`, `actorId` or `actor` (`user`, `operator`, `system`, `n8n`), `action`, `targetType`, `targetId`, `decision`, `reason`.
-- **Append-only to code:** no function updates or deletes a row except the retention job (`convex/schema.ts#Append-only: nothing but the retention job may update or delete rows.`). The admin key is not bound by that: the dashboard and `npx convex import` can edit or delete any row.
+- **Append-only to code:** no function updates or deletes a row except the retention job (`convex/schema.ts#Append-only: nothing but the retention job may update or delete rows.`). This is read from the code; no test or lint rule enforces it. The admin key is not bound by that: the dashboard and `npx convex import` can edit or delete any row.
 - **Read by:** the operator only. No function returns audit rows.
 - **Kept:** 365 days.
 - **Old action names** (carry 18). Layer 2 renamed `loans.notReturned` to `loans.not_returned`, and rows written before keep the old name until they age out (`tasks/todo.md#older audit rows keep the old name`). A search for not-returned loans must match both.

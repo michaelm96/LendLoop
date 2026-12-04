@@ -213,7 +213,7 @@ Checked on Clerk's account page (user menu, then "Manage account") on 2026-12-04
   - The proxy treats a pending session as signed out.
   - The app opens only after TOTP is enrolled (`tests/e2e/flows.spec.ts#MFA session task: a new user without TOTP lands on MFA setup and reaches no app until enrolled`).
 - **Google sign-in.** Kept by owner decision.
-  - Checked by hand on 2026-12-02 on the hosted sign-in page: a first Google sign-in stops at "Two-step verification setup", and cancelling it does not let the user in.
+  - Checked by hand on 2026-12-02, and again by the owner on 2026-12-04, on the hosted sign-in page: a first Google sign-in stops at "Two-step verification setup", and cancelling it does not let the user in.
   - Sources: spec §6.10 and `README.md#check by hand that MFA is enforced for Google users`.
   - Google refuses sign-in from browsers "controlled through software automation rather than a human" ([Google Account Help: couldn't sign you in](https://support.google.com/accounts/answer/7675428)), so this path is not in the automated tests.
 

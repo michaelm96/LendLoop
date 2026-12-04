@@ -45,7 +45,7 @@ Plan: `docs/superpowers/plans/2026-12-02-lendloop-layer2.md`, Tasks 1–12 (PR #
 ## Layer 4: L3 hardening (plan to be written after Layer 3)
 - [ ] Admin step-up (Clerk reverification plus a signed single-use assertion), V9 abuse tests
 - [ ] Content Security Policy violation reporting (3.4.7)
-- [ ] Key rotation
+- [ ] Key rotation and signing v2: a previous-key window, and the route inside the signed envelope. Today the signature covers the body, not the path, and only the routes' disjoint field lists stop a body signed for one route being accepted by another (11.2.2, 13.2.1, 13.3.4).
 - [x] ~~Admin session termination (7.4.5)~~ Covered in Layer 1 by account suspension through the Clerk ban (owner decision 2026-12-02).
 - [ ] Supply-chain CI: the rest. osv-scanner, an SBOM and a `convex codegen` drift check. CI already runs lint, typecheck, the unit suites, `npm audit --audit-level=high`, `npm audit signatures` and gitleaks on every PR (added 2026-12-03, before PR #2 merged). Also drop the `ws` override once `convex` depends on `ws` 8.23.0 or later.
 - [ ] `fva` probe: log the identity's claim names on the live backend; require a second-factor claim only if one is visible (R22, R21). This is the rest of closure task C5b's second-factor part (6.3.3, 6.3.4, 10.3.4).
@@ -58,7 +58,7 @@ Plan: `docs/superpowers/plans/2026-12-02-lendloop-layer2.md`, Tasks 1–12 (PR #
 - [ ] Build-output image that serves the app (C7b; 13.4.1, L1). The C7 image and its compose profile `app` exist, but its `/` answers 500: the server-side Convex URL is set at build time to `http://127.0.0.1:3210`, which inside the container is the container itself.
 - [ ] Ended-session list at Convex: a custom sign-out control, and `getCaller` refuses a token whose `sid` has ended (part of C5b; 7.4.1, L1). The C1 probe found `sid` reaches Convex and is stable across refresh.
 - [ ] Clear site data at every session end: expiry, ban, revocation in another tab, the MFA-setup page's sign-out link, plus Firefox and WebKit (C11, D11; 14.3.1, L1). The menu and suspended-panel sign-outs already do.
-- [ ] `users.ensure` refuses to reactivate an operator-anonymized row (carry 38), and a suspension path that can't skip the Clerk ban (part of C5a; 7.4.2, L1).
+- [ ] `users.ensure` refuses to reactivate an operator-anonymized row (carry 38), and a suspension path that can't skip the Clerk ban (part of C5a; 7.4.2, L1). Both are still open in code: `ensure` clears `anonymizedAt` on any anonymized row, operator erasures included, so a token issued before the Clerk deletion can restore the row until that token expires; and `admin.suspendUser` is a public admin mutation, so an admin who calls it directly skips the ban the server action adds. Suspension itself still holds: every user and admin wrapper refuses a suspended caller, and anonymization keeps the suspension.
 - [ ] Image scanning in CI (C13; 15.2.1, L1). It belongs with the supply-chain CI line above.
 - [ ] Client error reporting: `POST /api/client-error`, name and digest only (C3; 16.3.4, 16.5.4).
 - [ ] Signed service replies, the per-loan claim, send, sent loop in the overdue workflow (R70), and the claim reply carrying the address n8n mails (R78) (C4b; 4.1.5, 15.4.2).
@@ -69,6 +69,16 @@ Plan: `docs/superpowers/plans/2026-12-02-lendloop-layer2.md`, Tasks 1–12 (PR #
 - [ ] One-off wipe of the dev Convex data, after U1 lands and the owner's runs use the test stack (U2; no ASVS row). Owner-approved 2026-12-04; it can't be undone.
 - [ ] UI pass part 2: the other pages restyled, and the request disclosure on browse cards (U3; no ASVS row). Partial patch kept.
 - [ ] C6b review minors (no ASVS row): N1, `scripts/check-secret-files.sh` strips newlines from the container value; N2, `scripts/gen-secrets.sh` misses the `KEY: value` form; N3, the README apply steps lack "dump first".
+
+**From the final pre-merge review (2026-12-04).**
+- [ ] Split compose's secrets from Next's environment. Next.js loads the root `.env`, the file compose reads, so locally its server holds `INSTANCE_SECRET`, both HMAC keys, `N8N_ENCRYPTION_KEY` and the Postgres passwords. Keep compose's values only in `secrets/` or a vault (or a file Next.js never loads, through `COMPOSE_ENV_FILES` or `--env-file`), and update every script that reads `.env` (13.3.2). The build already deletes the copy in Next's standalone output.
+- [ ] Key the public `/` limiter on the hop your own proxy appends, not on the first `x-forwarded-for` hop, which the client sets; or rate-limit `/` at the edge. Today a client that rotates the header gets unlimited `GET /`, each one a `listPublic` render, and spoofed keys can push real clients' windows out of the 10,000-key map (4.1.3, 2.4.1).
+- [ ] Cheaper refusals on `/n8n/*`, and a bounded `noOpenActivity`. Every unsigned POST to `/n8n/*` costs one Convex mutation (the probe that feeds the bad-signature alarm), and retention's `noOpenActivity` collects all of a user's loans on both sides, with a budget sized in index ranges, not documents (15.2.2).
+- [ ] Clerk rate limits across Playwright workers: pace sign-ins across processes (a lock file in `playwright/.auth/` that `signIn` uses too), or move `clerk-probes` and `account-page` into their own project with `workers: 1`. Today each process paces on its own, and the unpaced sign-ins in `flows.spec.ts` and `signout.spec.ts` fail on a 429 (inferred, not observed; no ASVS row).
+- [ ] The Google state probe presents the callback through `page.context().request.get(callback, { maxRedirects: 0 })` instead of a page, so Clerk's sso-callback script can't race the reads that follow; also fix its "Recorded, not asserted" comment, which sits over an assertion (the probe is evidence for 10.1.2 and 10.2.1).
+- [ ] Pin Clerk's browser scripts: set `NEXT_PUBLIC_CLERK_JS_VERSION` and `NEXT_PUBLIC_CLERK_UI_VERSION` to exact versions (deferred from closure task C8a; 3.6.1). A pinned version is versioned, but still has no SRI.
+- [ ] Log the proxy's extension 404s, and `TRACE`, which Next answers with its own 500 (or record `TRACE` as a vendor residual). CSP violations are the 3.4.7 line above (16.3.3).
+- [ ] Find the rules by which Convex purges its server-side query cache, and record them in the matrix (14.2.2).
 
 ## Review
 ### Layers 0–1 (closed 2026-12-02)

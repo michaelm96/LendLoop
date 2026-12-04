@@ -76,7 +76,7 @@ function renderMatrixDoc(matrix: Record<string, Row>): string {
     "",
     "<!-- Generated from tests/security/asvs-matrix.ts by tests/unit/asvs-matrix.test.ts. Do not edit by hand. Regenerate with: UPDATE_DOCS=1 npx vitest run tests/unit/asvs-matrix.test.ts -->",
     "",
-    "Every OWASP ASVS 5.0 requirement, classified for LendLoop, which is built to a Level 3 bar. This matrix is a classification, not a claim of conformance: each row says who carries the requirement and on what evidence, and every shortfall stays listed as a gap.",
+    `Every OWASP ASVS 5.0 requirement, classified for LendLoop, with a Level 3 bar as the target. Level 1 is not yet met: ${count(1, "gap")} of its ${TSV.filter((r) => r.level === 1).length} requirements are gaps, and the summary below lists the open gaps at every level. This matrix is a classification, not a claim of conformance: each row says who carries the requirement and on what evidence, and every shortfall stays listed as a gap.`,
     "",
     "- **owned**: LendLoop's own code or configuration does it. Evidence cites the file that enforces it and, where one exists, the test that proves it.",
     "- **inherited**: a platform does it (Clerk, Convex, Next.js, n8n or the browser). Evidence cites a spike probe in `docs/spike/layer0-results.md` or the vendor's documentation.",
@@ -190,6 +190,16 @@ describe("ASVS matrix rows", () => {
     expect(FIXED["2.3.5"]).toBe("N/A");
     expect(Object.keys(FIXED).filter((id) => id.startsWith("5."))).toHaveLength(13);
     expect(Object.values(FIXED).filter((s) => s === "gap")).toHaveLength(FIXED_GAP.length);
+  });
+
+  // Controls: if resolves() were always true, every evidence check above would pass vacuously.
+  it.each([
+    ["convex/nope.ts", false],
+    ["convex/lib/validation.ts#noSuchNeedleAnywhere", false],
+    ["convex/lib#hasLink", false], // a directory never holds a needle
+    ["convex/lib/validation.ts#hasLink", true],
+  ])("control: resolves(%j) → %j", (e, expected) => {
+    expect(resolves(e)).toBe(expected);
   });
 
   it("control: requirement text drops 'Verify that ' and cuts at a word boundary", () => {

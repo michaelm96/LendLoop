@@ -285,6 +285,7 @@ The Clerk probes could not settle these four (`docs/security/sessions.md#Pre-lau
 **A vault or KMS** (13.3.1, 13.3.3, 13.3.2, 11.1.1, 15.2.5, 13.2.2)
 - **Today.** Secrets sit in `.env` (mode 600), `.env.local`, the Convex env and n8n's encrypted credentials, and never in source.
   - Compose hands n8n, its runners and Postgres their secrets as files. But `.env` still holds every value those files copy, so each HMAC key has a third holder besides Convex and n8n (11.1.1).
+  - Next.js loads the root `.env` too, the same file compose reads. So locally the Next.js server process holds every secret in `.env`, including `INSTANCE_SECRET`, which is enough to make a Convex admin key, both HMAC keys, `N8N_ENCRYPTION_KEY` and the Postgres passwords. It needs none of them (13.3.2). This holds under `next dev` and `next start` alike. The build deletes the copy of `.env` that Next writes into its standalone output, and the Docker image carries none, since `.dockerignore` drops `.env*` (inferred from that file). Moving compose's values to a file Next.js never loads is planned for Layer 4.
   - `CONVEX_SELF_HOSTED_ADMIN_KEY` sits in `.env.local`, which the Next.js server process can read.
   - The Convex admin key and `CLERK_SECRET_KEY` each carry full rights (13.2.2).
   - Every key is used in ordinary process memory, not in a vault or HSM (13.3.3).
@@ -294,7 +295,7 @@ The Clerk probes could not settle these four (`docs/security/sessions.md#Pre-lau
   - Delete the `.env` copies once provisioning is done.
   - Keep the Clerk secret key on the Next.js host only, and the Convex admin key in the deploy pipeline only: never on the app host.
   - Check file owners and modes on the production host's operating system.
-- **Why.** Today one file holds every compose secret, and any package in the Next.js server could read the key that runs anything on Convex.
+- **Why.** Today one file holds every compose secret, Next.js loads it, and any package in the Next.js server could read the keys that run anything on Convex.
 
 **The rotation schedule** (13.2.1)
 - **Today.** Nothing expires. Rotation is a manual cut-over (`docs/security/secrets-and-rotation.md#Rotating the signing keys`), and the HMAC key IDs are fixed, so an old key and a new one can't be valid at once.
@@ -330,7 +331,7 @@ LendLoop implements no cryptographic primitive of its own. Its own keys are 256 
 
 **Convex log streams to Datadog, plus n8n's logs** (16.4.3, 16.4.2, 16.2.4)
 - **Today.** Every log stays on the host or inside the backend, and nothing ships it anywhere (`docs/security/logging-inventory.md#No separate log system`).
-  - **Tamper resistance.** No function but the retention job can change an audit row. But anyone who holds the admin key or Docker access can edit or delete logs and audit rows.
+  - **Tamper resistance.** No function but the retention job changes an audit row (read from the code; no test enforces it). But anyone who holds the admin key or Docker access can edit or delete logs and audit rows.
   - **Formats.** LendLoop's Convex lines are one JSON object per line, and each shares a `requestId` with its audit row. n8n, Next.js and Convex's own error lines use other formats.
 - **Change.**
   - Send Convex's function logs to Datadog through Convex log streams.
@@ -399,6 +400,7 @@ These are already on the roadmap (`tasks/todo.md#Layer 4: L3 hardening`).
 - **Admin step-up** (7.5.3, 8.4.2): Clerk reverification plus a signed, single-use assertion.
 - **CSP violation reporting** (3.4.7).
 - **Key rotation and signing v2** (11.2.2, 13.2.1, 13.3.4): a previous-key window, with the route inside the signed envelope.
+- **Compose's secrets out of Next's environment** (13.3.2): compose's values in a file Next.js never loads, or only in `secrets/` and a vault.
 - **The rest of supply-chain CI** (15.1.2, 15.2.4): osv-scanner, an SBOM and a `convex codegen` drift check.
 - **The `fva` probe** (6.3.4, 10.3.4): try a scalar second-factor claim through Clerk's session-token customization (`tasks/todo.md#Left: try a scalar second-factor claim`).
 - **Optional:** TLS between services inside compose, with a Caddy internal CA (`tasks/todo.md#Optional: TLS between services inside compose (Caddy internal CA)`).

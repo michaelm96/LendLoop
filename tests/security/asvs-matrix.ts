@@ -159,7 +159,7 @@ export const MATRIX: Record<string, Row> = {
   "1.2.5": {
     status: "owned",
     reason:
-      "No LendLoop runtime code runs an OS command (Convex runs in isolates, the Next server spawns nothing), n8n's Code nodes may require only crypto, and the operator scripts take no arguments, read only the operator's .env, pattern-check the keys and pipe Convex env values on stdin.",
+      "No LendLoop runtime code runs an OS command (Convex runs in isolates, the Next server spawns nothing), n8n's Code nodes may require only crypto, and the operator scripts take only fixed flags, matched literally, read .env and two env vars, pattern-check the keys and pipe Convex env values on stdin.",
     evidence: [
       "infra/n8n/n8n-task-runners.json#\"NODE_FUNCTION_ALLOW_BUILTIN\": \"crypto\"",
       "tests/unit/workflow-exports.test.ts#every Code node is JavaScript and requires nothing but crypto",
@@ -696,7 +696,7 @@ export const MATRIX: Record<string, Row> = {
   "4.1.4": {
     status: "owned",
     reason:
-      "proxy.ts lets pages take GET, HEAD, OPTIONS (204) and POST as a server action only, and answers 405 with Allow to the rest before auth (tested); /api/ route handlers 405 what they don't export, /n8n/* takes POST only, Convex's API 405s PUT and DELETE, and TRACE gets Next's 500.",
+      "proxy.ts lets pages take GET, HEAD, OPTIONS (204) and POST as a server action only, and answers 405 with Allow to the rest before auth (tested); /n8n/* takes POST only, Convex's API 405s PUT and DELETE, and TRACE gets Next's 500.",
     evidence: [
       "proxy.ts#const ALLOW = \"GET, HEAD, OPTIONS\"",
       "tests/unit/proxy.test.ts#method allow-list",
@@ -917,7 +917,7 @@ export const MATRIX: Record<string, Row> = {
   "6.3.2": {
     status: "owned",
     reason:
-      "No account exists by default: users come only from Clerk (sign-up, or the Backend API for test users), users.ensure never sets a role, the first admin is promoted by the operator's setRole, and the operator creates n8n's owner account with a generated password.",
+      "No account exists by default: users come only from Clerk (sign-up, or the Backend API for test users), users.ensure creates each row with role user and never changes a role, the first admin is promoted by the operator's setRole, and the operator creates n8n's owner account with a generated password.",
     evidence: [
       "README.md#Promote yourself",
       "README.md#create the n8n owner account yourself",
@@ -2063,7 +2063,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Each container gets only the secrets it names: n8n and its runners as files, not env, Postgres from a file its entrypoint exports (pinned; seen on C6b), but .env still holds every value the files copy, Convex's backend takes its secret from env and its functions read every env var; production note.",
+      "Containers get only the secrets they name (files for n8n, its runners and Postgres), but Next.js loads compose's .env too, so locally its server holds INSTANCE_SECRET, both HMAC keys, N8N_ENCRYPTION_KEY and the Postgres passwords; Convex's functions read every env var; Layer 4, production note.",
     evidence: [
       "docker-compose.yml#N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n-encryption-key",
       `${C6_PINS}#compose secret files (13.3.2)`,
