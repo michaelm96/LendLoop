@@ -8,7 +8,9 @@ A neighbourhood tool-lending app: neighbours list tools, request loans, approve 
 
 ## Demo
 
-Demo video: link to be added.
+Demo video: 
+
+https://github.com/user-attachments/assets/37920389-64ba-4d0c-b4f6-25a9f48ff09c
 
 ## Documentation map
 
