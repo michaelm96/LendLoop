@@ -23,12 +23,18 @@
 # `-f backups/docker-compose.pre-c6.yml --project-directory .`. Keep n8n-pg until the integration suite passes: under
 # the new file, `docker compose down -v` removes n8n-db, the migrated data (it also removed n8n-pg on one throwaway run
 # and not on another), and `docker volume prune` deletes n8n-pg, which no container uses once this has run.
-# Refuses without --yes, outside a git checkout (no way back to save), or when the running stack was started from another
-# directory. Rehearsed on throwaway projects (2026-12-03). Never prints a secret.
+# Refuses without --yes, outside a git checkout (no way back to save), when the running stack was started from another
+# directory, or on a checkout with closure task C6b's compose file. Rehearsed on throwaway projects (2026-12-03). Never
+# prints a secret.
 set -euo pipefail
 [ "${1:-}" = --yes ] || { echo "usage: bash scripts/migrate-c6.sh --yes (it moves n8n to a new database: read the steps at its top first)" >&2; exit 2; }
 cd "$(dirname "$0")/.."
 repo=$(pwd -P)
+# Rehearsed with C6's compose file only. Closure task C6b's needs secrets/ and recreates more than this script checks.
+! grep -q 'LENDLOOP_SECRET_FILES' docker-compose.yml || {
+  echo "migrate-c6: this checkout has closure task C6b's compose file. Run this from C6's commit (git checkout f8816c5), then move to C6b as the README says; nothing was changed" >&2
+  exit 1
+}
 umask 077
 
 # The compose project, as compose names it: COMPOSE_PROJECT_NAME, else .env's, else this directory's name.

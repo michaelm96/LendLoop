@@ -48,6 +48,10 @@ describe("retention outside Convex (R16, R19)", () => {
 // Not retention: hardening pins, kept here because they read the same compose file.
 const HARDENING: [service: string, key: string, value: string][] = [
   ["n8n", "N8N_BLOCK_ENV_ACCESS_IN_NODE", "true"], // Code nodes cannot read the container's environment
+  // File nodes reach only ~/.n8n-files, so not /run/secrets, and never n8n's own files (@n8n/config security.config.js:
+  // both are n8n's defaults; an empty N8N_RESTRICT_FILE_ACCESS_TO would lift the restriction)
+  ["n8n", "N8N_RESTRICT_FILE_ACCESS_TO", "~/.n8n-files"],
+  ["n8n", "N8N_BLOCK_FILE_ACCESS_TO_N8N_FILES", "true"],
   // 15.2.3: no API keys and no Swagger UI. n8n 3.4.1 still serves /api/v1/openapi.yml to anyone, so its proxy answers
   // 404 for all of /api (infra/n8n/Caddyfile, pinned below).
   ["n8n", "N8N_PUBLIC_API_DISABLED", "true"],

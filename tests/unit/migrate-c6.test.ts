@@ -47,6 +47,7 @@ case "$*" in
   "compose exec -T n8n-postgres psql -U postgres -d postgres"*"pg_authid"*) echo "$ROLES" ;;
   "compose exec -T n8n-postgres psql -U n8n -d n8n"*"query_to_xml"*) [ "$COUNTS_AFTER_EXIT" = 0 ] || exit 1; printf '%b' "$COUNTS_AFTER" ;;
   "compose exec -T n8n-postgres psql -U n8n -d n8n"*"global:owner"*) echo "$OWNER_AFTER" ;;
+  "compose exec -T "*" printenv "*) [ "$4" != "$DOWN" ] || exit 1; v="ENV_$6"; [ -n "\${!v+set}" ] || exit 1; printf '%s\\n' "\${!v}" ;;
 esac
 `;
 const curl = `#!/bin/bash
@@ -54,7 +55,7 @@ echo "curl $*" >> "$REC"
 printf '{"data":{"userManagement":{"showSetupOnFirstLoad":%s}}}' "$SETUP"
 `;
 
-type Opts = { env?: string; script?: string; fresh?: boolean; git?: boolean; answers?: Record<string, string>; files?: Record<string, string> };
+type Opts = { env?: string; script?: string; fresh?: boolean; git?: boolean; answers?: Record<string, string>; files?: Record<string, string>; c6bCompose?: boolean };
 let dir: string | undefined;
 afterEach(() => {
   if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
@@ -82,7 +83,14 @@ function run(args: string[], o: Opts = {}) {
     gitIn(dir, "add", "docker-compose.yml");
     gitIn(dir, "commit", "-q", "-m", "before C6");
   }
-  for (const f of ["scripts/migrate-c6.sh", "scripts/gen-secrets.sh", "scripts/gen-automation-keys.sh", "docker-compose.yml", ".env.local.example"]) copyFileSync(new URL(f, REPO), join(dir, f));
+  for (const f of ["scripts/migrate-c6.sh", "scripts/gen-secrets.sh", "scripts/gen-automation-keys.sh", "scripts/check-secret-files.sh", "docker-compose.yml", ".env.local.example"]) {
+    copyFileSync(new URL(f, REPO), join(dir, f));
+  }
+  // migrate-c6.sh refuses C6b's compose file: the stubs stand for a checkout of C6's, so drop C6b's marker line unless asked.
+  if (o.c6bCompose !== true) {
+    const compose = readFileSync(join(dir, "docker-compose.yml"), "utf8");
+    writeFileSync(join(dir, "docker-compose.yml"), compose.split("\n").filter((l) => !l.includes("LENDLOOP_SECRET_FILES")).join("\n"));
+  }
   if (o.git !== false) {
     gitIn(dir, "add", "scripts", "docker-compose.yml", ".env.local.example");
     gitIn(dir, "commit", "-q", "-m", "C6");
@@ -119,6 +127,7 @@ function run(args: string[], o: Opts = {}) {
     OWNER_AFTER: "1",
     UP_EXIT: "0",
     STOP_EXIT: "0",
+    DOWN: "",
     SETUP: "false",
     ...o.answers,
   };
@@ -330,7 +339,7 @@ describe("scripts/gen-secrets.sh (13.3.2)", () => {
 
   // Closure task C6b: the move of a stack on the C6 layout. A changed N8N_ENCRYPTION_KEY would lock its owner out of
   // every stored n8n credential, so each file must hold exactly the value compose passed from .env until now.
-  it("--add-missing on a C6 stack writes each secret file byte-for-byte from .env, with no newline, at 600 in a 700 directory, then the marker; nothing else changes", () => {
+  it("--add-missing on a C6 stack writes each secret file byte-for-byte from .env, with no newline, at 644 in a 700 directory, then the marker; nothing else changes", () => {
     const r = run(["--add-missing"], { script: "gen-secrets.sh", env: C6_ENV });
     expect(r.stderr).toBe("");
     expect(r.status).toBe(0);
@@ -346,11 +355,40 @@ describe("scripts/gen-secrets.sh (13.3.2)", () => {
     expectFiles(r.dir, r.env);
   });
 
-  it("takes a key's last line, as compose reads .env", () => {
-    const env = C6_ENV.replace(`N8N_ENCRYPTION_KEY=${"2".repeat(64)}\n`, `N8N_ENCRYPTION_KEY=${"7".repeat(64)}\nN8N_ENCRYPTION_KEY=${"2".repeat(64)}\n`);
+  // Compose honours `export K=`, indented and spaced lines and takes the last of several (review I2): gen-secrets.sh reads
+  // only plain lines, so it refuses any other form of a stack's own key rather than guess which value the stack runs with.
+  it.each<[string, string, string]>([
+    ["a duplicate", "N8N_ENCRYPTION_KEY", `N8N_ENCRYPTION_KEY=${"7".repeat(64)}\nN8N_ENCRYPTION_KEY=${"2".repeat(64)}`],
+    ["an export line", "N8N_ENCRYPTION_KEY", `export N8N_ENCRYPTION_KEY=${"2".repeat(64)}`],
+    ["an indented line beside the plain one", "N8N_ENCRYPTION_KEY", `N8N_ENCRYPTION_KEY=${"2".repeat(64)}\n  N8N_ENCRYPTION_KEY=${"7".repeat(64)}`],
+    ["spaces around =", "POSTGRES_PASSWORD", `POSTGRES_PASSWORD = ${"4".repeat(48)}`],
+    ["a duplicate superuser password on the C6 layout", "POSTGRES_SUPERUSER_PASSWORD", `POSTGRES_SUPERUSER_PASSWORD=${"5".repeat(48)}\nPOSTGRES_SUPERUSER_PASSWORD=${"8".repeat(48)}`],
+  ])("--add-missing refuses %s of a stack's own key and changes nothing", (_what, key, lines) => {
+    const env = `${C6_ENV.split("\n").filter((l) => !l.startsWith(`${key}=`)).join("\n").trimEnd()}\n${lines}\n`;
     const r = run(["--add-missing"], { script: "gen-secrets.sh", env });
-    expect(r.status).toBe(0);
-    expect(readFileSync(join(r.dir, "secrets/n8n-encryption-key"), "utf8")).toBe("2".repeat(64));
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(`.env sets ${key} more than once, or not as one plain ${key}=value line`);
+    expect(r.env).toBe(env);
+    expect(existsSync(join(r.dir, "secrets"))).toBe(false);
+    expect(r.calls).toEqual([]);
+  });
+
+  it("--add-missing on the C6 layout refuses an .env without the superuser password: the cluster has one", () => {
+    const env = C6_ENV.replace(`POSTGRES_SUPERUSER_PASSWORD=${"5".repeat(48)}\n`, "");
+    const r = run(["--add-missing"], { script: "gen-secrets.sh", env });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(".env lacks POSTGRES_SUPERUSER_PASSWORD");
+    expect(r.env).toBe(env);
+    expect(r.calls).toEqual([]);
+  });
+
+  it("--add-missing checks the values before it appends anything or calls docker (review M6)", () => {
+    const env = `${OLD_ENV.map((l) => (l.startsWith("N8N_ENCRYPTION_KEY=") ? `N8N_ENCRYPTION_KEY='${"2".repeat(64)}'` : l)).join("\n")}\n`;
+    const r = run(["--add-missing"], { script: "gen-secrets.sh", env });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(".env's N8N_ENCRYPTION_KEY is not plain lowercase hex: nothing changed");
+    expect(r.env).toBe(env); // no POSTGRES_SUPERUSER_PASSWORD or Mailpit lines appended
+    expect(r.calls).toEqual([]); // no Mailpit hash made
   });
 
   // gen-secrets.sh has only ever written plain lowercase hex: anything else would need a guess at how compose read it.
@@ -409,12 +447,91 @@ const fromEnv = (env: string, key: string) =>
     .filter((l) => l.startsWith(`${key}=`))
     .at(-1)
     ?.slice(key.length + 1);
-// Exactly the four files, each .env's value with no newline, at 600, in secrets/ at 700.
+// Exactly the four files, each .env's value with no newline, at 644, in secrets/ at 700 (review I1).
 function expectFiles(d: string, env: string) {
   expect(statSync(join(d, "secrets")).mode & 0o777).toBe(0o700);
   expect(readdirSync(join(d, "secrets")).sort()).toEqual(FILES.map(([f]) => f).sort());
   for (const [file, key] of FILES) {
     expect(readFileSync(join(d, "secrets", file), "utf8"), file).toBe(fromEnv(env, key));
-    expect(statSync(join(d, "secrets", file)).mode & 0o777, file).toBe(0o600);
+    expect(statSync(join(d, "secrets", file)).mode & 0o777, file).toBe(0o644);
   }
 }
+
+// The pre-flight between gen-secrets.sh --add-missing and docker compose up (review I2): each file against the value the
+// running container that uses it holds, through a stub docker that answers printenv from ENV_<VAR>. Prints no value.
+describe("scripts/check-secret-files.sh", () => {
+  const written = Object.fromEntries(FILES.map(([file, key]) => [`secrets/${file}`, fromEnv(C6_ENV, key) ?? ""]));
+  const running = {
+    ENV_N8N_ENCRYPTION_KEY: "2".repeat(64),
+    ENV_DB_POSTGRESDB_PASSWORD: "4".repeat(48),
+    ENV_N8N_RUNNERS_AUTH_TOKEN: "3".repeat(64),
+    ENV_POSTGRES_PASSWORD: "5".repeat(48),
+  };
+  const check = (answers: Record<string, string>, files = written) => run([], { script: "check-secret-files.sh", env: C6_ENV, files, answers: { ...running, ...answers } });
+  const noValue = (out: string) => {
+    for (const v of [...Object.values(running), "9".repeat(64)]) expect(out).not.toContain(v);
+  };
+
+  it("says same for each file the running containers match, and exits 0", () => {
+    const r = check({});
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim().split("\n").slice(0, 4)).toEqual([
+      "same: secrets/n8n-encryption-key",
+      "same: secrets/n8n-db-password",
+      "same: secrets/n8n-runners-auth-token",
+      "same: secrets/postgres-superuser-password",
+    ]);
+    expect(r.calls).toEqual([
+      "docker compose exec -T n8n printenv N8N_ENCRYPTION_KEY",
+      "docker compose exec -T n8n printenv DB_POSTGRESDB_PASSWORD",
+      "docker compose exec -T n8n printenv N8N_RUNNERS_AUTH_TOKEN",
+      "docker compose exec -T n8n-postgres printenv POSTGRES_PASSWORD",
+    ]);
+    noValue(r.stdout + r.stderr);
+  });
+
+  it("names the file whose running value differs, exits 1, and tells you not to run up", () => {
+    const r = check({ ENV_N8N_ENCRYPTION_KEY: "9".repeat(64) });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("DIFFERS: secrets/n8n-encryption-key");
+    expect(r.stdout).toContain("same: secrets/n8n-db-password");
+    expect(r.stderr).toContain("do not run docker compose up");
+    noValue(r.stdout + r.stderr);
+  });
+
+  it("a container that is down, or a variable it doesn't hold, is a difference, not a pass", () => {
+    const down = check({ DOWN: "n8n" });
+    expect(down.status).toBe(1);
+    expect(down.stdout.match(/^DIFFERS: /gm)).toHaveLength(3);
+    expect(down.stdout).toContain("same: secrets/postgres-superuser-password");
+    const unset = check({ ENV_POSTGRES_PASSWORD: "" });
+    expect(unset.status).toBe(1);
+    expect(unset.stdout).toContain("DIFFERS: secrets/postgres-superuser-password");
+  });
+
+  it("a missing or empty file is a difference, even beside an empty variable in the container (empty = empty)", () => {
+    const r = check({}, { ...written, "secrets/n8n-runners-auth-token": "" });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("DIFFERS: secrets/n8n-runners-auth-token");
+    const both = check({ ENV_N8N_RUNNERS_AUTH_TOKEN: "" }, { ...written, "secrets/n8n-runners-auth-token": "" });
+    expect(both.status).toBe(1);
+    expect(both.stdout).toContain("DIFFERS: secrets/n8n-runners-auth-token");
+  });
+
+  it("a file with a newline the running value lacks is a difference: the comparison is byte for byte", () => {
+    const r = check({}, { ...written, "secrets/n8n-encryption-key": `${"2".repeat(64)}\n` });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("DIFFERS: secrets/n8n-encryption-key");
+  });
+});
+
+describe("scripts/migrate-c6.sh on a C6b checkout (review M7)", () => {
+  it("refuses before it changes anything: it was rehearsed with C6's compose file only", () => {
+    const r = run(["--yes"], { c6bCompose: true });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("this checkout has closure task C6b's compose file");
+    expect(r.calls).toEqual([]);
+    expect(r.env).toBe(`${OLD_ENV.join("\n")}\n`);
+    expect(existsSync(join(r.dir, "backups"))).toBe(false);
+  });
+});

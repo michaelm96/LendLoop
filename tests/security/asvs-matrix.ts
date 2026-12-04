@@ -2061,7 +2061,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Each container gets only the secrets it names, n8n, its runners and Postgres as files, not env (pinned; seen on a C6b stack), and .env is mode 600, but .env still holds every value the files copy, Convex's backend takes its secret from env and Convex functions read every env var; production note.",
+      "Each container gets only the secrets it names: n8n and its runners as files, not env, Postgres from a file its entrypoint exports (pinned; seen on C6b), but .env still holds every value the files copy, Convex's backend takes its secret from env and its functions read every env var; production note.",
     evidence: [
       "docker-compose.yml#N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n-encryption-key",
       `${C6_PINS}#compose secret files (13.3.2)`,
@@ -2133,7 +2133,7 @@ export const MATRIX: Record<string, Row> = {
   "13.4.5": {
     status: "owned",
     reason:
-      "Nothing documents or monitors without sign-in: Convex's metrics are off, n8n's /metrics and its whole public API, Swagger UI and openapi.yml included, answer 404 (the API at the proxy, n8n publishing no port), and Mailpit's API docs need its login (pinned; seen on C6 and C6b stacks).",
+      "Beyond intended liveness checks (n8n's /healthz, Convex's /version), nothing documents or monitors without sign-in: Convex's metrics are off, n8n's /metrics and public API, openapi.yml included, answer 404 (the API at its proxy), and Mailpit's docs need its login (pinned; seen on C6 and C6b stacks).",
     evidence: [
       "docker-compose.yml#DISABLE_METRICS_ENDPOINT: \"true\"",
       "docker-compose.yml#N8N_PUBLIC_API_SWAGGERUI_DISABLED: \"true\"",
@@ -2384,9 +2384,9 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.2.5": {
     status: "gap",
-    cause: "vendor",
+    cause: "app",
     reason:
-      "Code nodes run in a runner container (no env, only crypto, no code generation); it, n8n, Postgres and Mailpit have no route out (internal networks); n8n's database role is not a superuser (pinned; seen on C6 and C6b stacks); but Convex's admin key runs anything and can't be scoped; production note.",
+      "Code nodes run in a runner container (no env, only crypto, no eval); it, n8n, Postgres and Mailpit have no route out; n8n's DB role isn't a superuser (pinned; seen on C6b), but the admin key runs anything, and .env.local hands it to the Next.js server, where any package can read it; production note.",
     evidence: [
       "docker-compose.yml#N8N_RUNNERS_MODE: external",
       "infra/n8n/n8n-task-runners.json#--disallow-code-generation-from-strings",
@@ -2396,6 +2396,7 @@ export const MATRIX: Record<string, Row> = {
       OBSERVED_C6,
       OBSERVED_C6B,
       `${RISKY}#so the audit table is append-only to LendLoop's code but not to the key's holder`,
+      ".env.local.example#CONVEX_SELF_HOSTED_ADMIN_KEY=",
     ],
   },
   "15.3.1": {

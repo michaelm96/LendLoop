@@ -28,10 +28,17 @@ check n8n-healthz curl -fsS "$n8n/healthz"
 # 13.4.5, 15.2.3: n8n's proxy answers 404 for all of its public API, the OpenAPI file n8n 3.4.1 serves to anyone included.
 [ "$(status "$n8n/api/v1/openapi.yml")" = 404 ] && pass n8n-openapi-404 || fail n8n-openapi-404
 [ "$(status "$n8n/api/v1/workflows")" = 404 ] && pass n8n-public-api-404 || fail n8n-public-api-404
+# Caddy's own matching and path cleaning, sent as written (--path-as-is): another case, an encoded letter, a dot segment.
+for path in /API/v1/openapi.yml /%61pi/v1/openapi.yml /rest/..%2fapi/v1/openapi.yml /rest/../api/v1/openapi.yml; do
+  [ "$(status --path-as-is "$n8n$path")" = 404 ] || fail "n8n-api-404-variants ($path)"
+done
+pass n8n-api-404-variants
 # 14.3.2: n8n's /rest answers are no-store through its proxy.
 [ "$(curl -s -o /dev/null -w '%header{cache-control}' "$n8n/rest/settings")" = no-store ] && pass n8n-rest-no-store || fail n8n-rest-no-store
 # 13.2.4, 15.2.5: n8n publishes no port and has no route out of the host: neither a name nor an address answers.
 [ "$(docker inspect -f '{{len .HostConfig.PortBindings}}' "$(docker compose ps -q n8n)")" = 0 ] && pass n8n-no-published-port || fail n8n-no-published-port
+# The control first: the same wget, inside n8n, reaches n8n itself, so a failure below is the network's, not exec's.
+check n8n-exec-wget-control docker compose exec -T n8n wget -q -T 5 -O /dev/null http://127.0.0.1:5678/healthz
 ! docker compose exec -T n8n wget -q -T 5 -O /dev/null http://example.com/ >/dev/null 2>&1 &&
   ! docker compose exec -T n8n wget -q -T 5 -O /dev/null http://1.1.1.1/ >/dev/null 2>&1 && pass n8n-no-route-out || fail n8n-no-route-out
 

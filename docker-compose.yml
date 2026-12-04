@@ -93,6 +93,10 @@ services:
       N8N_RUNNERS_AUTH_TOKEN_FILE: /run/secrets/n8n-runners-auth-token
       N8N_RUNNERS_BROKER_LISTEN_ADDRESS: 0.0.0.0
       N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"
+      # n8n's file nodes reach only ~/.n8n-files, so not /run/secrets, and never n8n's own files. Both are n8n's defaults
+      # (@n8n/config security.config.js), pinned: an empty N8N_RESTRICT_FILE_ACCESS_TO would lift the restriction.
+      N8N_RESTRICT_FILE_ACCESS_TO: "~/.n8n-files"
+      N8N_BLOCK_FILE_ACCESS_TO_N8N_FILES: "true"
       GENERIC_TIMEZONE: UTC
       N8N_DIAGNOSTICS_ENABLED: "false"
       N8N_VERSION_NOTIFICATIONS_ENABLED: "false"
@@ -229,7 +233,7 @@ networks:
     internal: true
 
 # 13.3.2: each container gets only the files it names, at /run/secrets/<name>. The four files are copies of .env's
-# values that scripts/gen-secrets.sh writes (no newline, mode 600, in secrets/ at 700, gitignored); Mailpit's is made
+# values that scripts/gen-secrets.sh writes (no newline, mode 644, in secrets/ at 700, gitignored); Mailpit's is made
 # by compose from .env.
 secrets:
   mailpit-ui-auth:
