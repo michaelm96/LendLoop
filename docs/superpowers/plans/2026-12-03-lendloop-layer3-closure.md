@@ -32,6 +32,12 @@
 
 Then C3, C4b, C5a, C6, C8a, C8b, C10 and C12.
 
+**Trimmed by owner decision 2026-12-04.** The owner chose to stop early so that the README, production note and PR come sooner.
+- **Layer 3 finishes:** C9 (with its review fixes), C6 and C6b, and C7b. C7b is the controller-inserted fix that makes the C7 image serve the app.
+- **Moved to Layer 4:** C5b, C11, C3, C4b, C5a and C10. Their rows stay `gap (app)` or `gap (unverified)`, and each reason names Layer 4.
+  - This leaves two Level 1 rows open: 7.4.1 (C5b) and 14.3.1 (C11).
+- **Then:** C12 runs its re-tag step and adds the moved tasks to `tasks/todo.md`'s Layer 4 list, and Tasks 9, 8 and 10 follow.
+
 **Stopping early.** Each task updates its own rows, so the docs stay consistent at every stop point. The natural minimum stop is after C7: every closable Level 1 gap is done. To stop, run C12's re-tag step, then go on to Tasks 9, 8 and 10.
 
 ## What stays out (rulings already made)
