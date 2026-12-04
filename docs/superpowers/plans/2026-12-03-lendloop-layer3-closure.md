@@ -40,6 +40,7 @@ Then C3, C4b, C5a, C6, C8a, C8b, C10 and C12.
   - **14.3.1:** C11.
   - **7.4.2:** C5a's first bullet (`users.ensure` refuses to reactivate an operator-anonymized row), plus a suspension path that can't skip the Clerk ban.
   - **15.2.1:** a new task, C13, that scans images. It was in the supply-chain CI set excluded on 2026-12-03; "any L1" brings it back in.
+    - **Later the same day, the owner moved C13 back to Layer 4,** to finish sooner. 15.2.1 stays `gap (app)` with a Layer 4 reason, and the production note says so. Tasks 9 and 8 are drafted in parallel with the remaining Level 1 tasks, and C12 reconciles them with the final matrix.
 - **Moved to Layer 4:** C3, C4b, C10, the rest of C5a (the retention erasure event and audit redaction) and the rest of C5b (the D7 heartbeat limits and the second-factor claim). Their rows stay `gap (app)` or `gap (unverified)`, and each reason names Layer 4.
 - **Then:** C12 runs its re-tag step and adds the moved work to `tasks/todo.md`'s Layer 4 list, and Tasks 9, 8 and 10 follow.
 
