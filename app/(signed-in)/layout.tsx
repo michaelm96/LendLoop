@@ -23,6 +23,8 @@ const navLink =
 // Inside EnsureUser, so users.me runs only after users.ensure. The Admin link is UX only; Convex enforces the role.
 // A portal puts the nav in the top bar while it stays in EnsureUser's tree: its query errors still reach EnsureUser's
 // boundary, and the nav goes whenever EnsureUser shows its loading or problem panel.
+// Below sm its min width (the row less 4rem) is too wide to sit beside the wordmark, so it wraps to a second row, and
+// leaves room at that row's end for the account control (up to 3rem, plus the 1rem gap).
 function Nav({ slot }: { slot: HTMLElement | null }) {
   const me = useQuery(api.users.me);
   const pathname = usePathname();
@@ -30,7 +32,7 @@ function Nav({ slot }: { slot: HTMLElement | null }) {
   return (
     slot &&
     createPortal(
-      <nav aria-label="Main" className="basis-full sm:basis-auto">
+      <nav aria-label="Main" className="min-w-[calc(100%-4rem)] flex-1 sm:min-w-0 sm:flex-initial">
         <ul className="-mx-3 flex flex-wrap gap-1 sm:mx-0">
           {links.map(([href, label]) => (
             <li key={href}>
