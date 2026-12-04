@@ -67,9 +67,8 @@ test("public page shows tool name and category but not the owner", async ({ as, 
   expect(await (await request.get("/")).text()).toContain(name);
   await page.goto("/");
   const item = page.getByRole("main").getByRole("listitem").filter({ hasText: name });
-  // Exactly the name and the category, nothing else. The card shows them as two blocks, so its visible text (innerText,
-  // whitespace collapsed) is "<name> <category>".
-  await expect(item).toHaveText(`${name} Power tools`, { useInnerText: true });
+  // Exactly the name and the category, nothing else; no space between them, because they are two block elements.
+  await expect(item).toHaveText(`${name}Power tools`);
   // Neither the rendered page nor the raw HTML (with its RSC payload) carries the owner.
   await expect(page.locator("body")).not.toContainText(lender.firstName);
   const html = await (await request.get("/")).text();

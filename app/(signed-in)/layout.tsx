@@ -30,7 +30,7 @@ function Nav({ slot }: { slot: HTMLElement | null }) {
   return (
     slot &&
     createPortal(
-      <nav aria-label="Main" className="order-last basis-full sm:order-none sm:basis-auto">
+      <nav aria-label="Main" className="basis-full sm:basis-auto">
         <ul className="-mx-3 flex flex-wrap gap-1 sm:mx-0">
           {links.map(([href, label]) => (
             <li key={href}>
