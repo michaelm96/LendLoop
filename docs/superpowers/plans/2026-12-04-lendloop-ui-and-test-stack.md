@@ -64,7 +64,12 @@
   1. Record the dev Convex row count of each table (read-only, through the CLI against `127.0.0.1:3210`).
   2. Run `npm run test:integration`, then `npm run test:e2e` (the full suite).
   3. Record the dev counts again. **They must be identical.** Put both count lists in the report.
-- [ ] **Step 4:** Run `npx vitest run`, `npm run lint`, `npm run typecheck` and `bash -n scripts/test-stack.sh`. Commit: `feat: tests run on their own stack (lendloop-test), never on the dev stack`.
+- [ ] **Step 4: A browser test for the reminder line** (owner request, 2026-12-04). The posting's bonus example is "Reminder sent 2 days ago"; today only unit, Convex and integration tests cover it. Add one test to `tests/e2e/automation.spec.ts`: "an overdue loan's borrower sees 'Reminder sent to borrower' on My requests after the overdue workflow runs".
+  - Make a loan overdue on the **test stack only**, the way `tests/integration/automation.int.test.ts` does (its overdue setup through the admin key).
+  - Run the real overdue workflow.
+  - Then use `rowShows(borrowerPage, "/requests", tool, "Reminder sent to borrower")`.
+  - The test refuses to run unless the Step 1 guard passes. It must never set up an overdue loan on the dev stack.
+- [ ] **Step 5:** Run `npx vitest run`, `npm run lint`, `npm run typecheck` and `bash -n scripts/test-stack.sh`. Commit: `feat: tests run on their own stack (lendloop-test), never on the dev stack`.
 
 ### U2: One-off wipe of the dev Convex data (after U1 is merged and the owner's runs use the test stack)
 
