@@ -1,14 +1,18 @@
 // The docs checker: every citation in the docs resolves, every README command exists, and no doc claims conformance.
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { MATRIX } from "../security/asvs-matrix";
 
 const ROOT = new URL("../../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, ROOT), "utf8");
 const exists = (path: string) => existsSync(new URL(path, ROOT));
 
-// Tasks 4–9 add docs to these paths only.
+// Tasks 4–9 add docs to these paths only. The email talking points are checked too, as a reviewer reads them.
 const SECURITY = readdirSync(new URL("docs/security/", ROOT)).filter((f) => f.endsWith(".md")).map((f) => `docs/security/${f}`);
-const DOCS = ["README.md", ...SECURITY, "docs/automation.md", "docs/production-note.md"].filter(exists);
+const DOCS = ["README.md", ...SECURITY, "docs/automation.md", "docs/production-note.md", "tasks/email-talking-points.md"].filter(exists);
+
+// An ASVS ID counts only as itself: 3.4.1 is not inside 13.4.1 or 3.4.10, and "12.3.x" names no row.
+const mentionsId = (md: string, id: string) => new RegExp(`(?<![\\d.])${id.replace(/\./g, "\\.")}(?!\\.?\\d)`).test(md);
 
 // Written by the E2E setup, so a fresh checkout doesn't have them.
 const UNTRACKED_OK = ["playwright/.auth/"];
@@ -82,6 +86,38 @@ describe("docs", () => {
     names.delete("NODE_ENV");
     expect(names.size).toBeGreaterThan(15);
     expect([...names].filter((n) => !section!.includes(`\`${n}\``))).toEqual([]);
+  });
+
+  it("(e) every gap row whose reason defers to the production note has its ID in docs/production-note.md", () => {
+    const note = read("docs/production-note.md");
+    const ids = Object.entries(MATRIX)
+      .filter(([, row]) => row.status === "gap" && /production note/i.test(row.reason))
+      .map(([id]) => id);
+    expect(ids.length).toBeGreaterThan(0);
+    expect(ids.filter((id) => !mentionsId(note, id))).toEqual([]);
+  });
+
+  it("(f) the email talking points quote the matrix's current counts", () => {
+    const rows = Object.values(MATRIX);
+    const status = (s: string) => rows.filter((r) => r.status === s).length;
+    const cause = (c: string) => rows.filter((r) => r.status === "gap" && r.cause === c).length;
+    const text = read("tasks/email-talking-points.md");
+    expect(text).toContain(
+      `${rows.length} requirements: ${status("owned")} owned, ${status("inherited")} inherited, ${status("N/A")} N/A and ${status("gap")} gaps`,
+    );
+    expect(text).toContain(`${cause("vendor")} vendor, ${cause("hosting")} hosting, ${cause("app")} app and ${cause("unverified")} unverified`);
+  });
+
+  it.each([
+    ["(3.4.1, 3.4.4)", "3.4.1", true],
+    ["ends a sentence with 7.4.1.", "7.4.1", true],
+    ["only 13.4.1 here", "3.4.1", false],
+    ["only 11.1.1 here", "1.1.1", false],
+    ["only 7.4.10 here", "7.4.1", false],
+    ["only 6.2.11 here", "6.2.1", false],
+    ["12.3.x", "12.3.1", false],
+  ])("control: %j mentions %j → %j", (md, id, expected) => {
+    expect(mentionsId(md, id)).toBe(expected);
   });
 
   // Controls: the checker's own rules, so a check that passes is not vacuous.
