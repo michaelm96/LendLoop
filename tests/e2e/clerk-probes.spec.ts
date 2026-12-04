@@ -778,13 +778,16 @@ async function startGoogle(page: Page): Promise<URLSearchParams> {
   return (google as unknown as URL).searchParams;
 }
 
-// Presents a state and a junk code at Clerk's callback, as Google's redirect would, from `page`'s browser. Records each
-// hop's status and Clerk's err_code, and each 303's target into `redirects`, then stops before Clerk's hosted
-// sso-callback page, which would reset the sign-in.
+// Presents a state and a junk code at Clerk's callback, as Google's redirect would, from `page`'s browser, on a tab of its
+// own. Records each hop's status and Clerk's err_code, and each 303's target into `redirects`. Playwright routes only the
+// first URL of a redirect chain, so the callback's 303 still loads Clerk's hosted sso-callback page, whose scripts go on
+// navigating. Closing that tab once its navigation returns ends them, so none can interrupt a later navigation of `page`.
 async function presentCallback(page: Page, auth: URLSearchParams, state: string, redirects: string[] = []): Promise<string[]> {
   const hops: string[] = [];
   await page.context().route(/^https:\/\/accounts\.google\.com\//, (route) => route.abort());
+  // Not the callback's redirect (see above): a later, separate navigation to the hosted sso-callback page.
   await page.context().route(/\/sso-callback/, (route) => route.abort());
+  const tab = await page.context().newPage();
   const onResponse = (r: Response) => {
     const u = new URL(r.url());
     if (r.request().isNavigationRequest() && u.pathname.endsWith("/oauth_callback")) hops.push(`${r.status()} ${u.searchParams.get("err_code") ?? ""}`.trim());
@@ -797,13 +800,12 @@ async function presentCallback(page: Page, auth: URLSearchParams, state: string,
       redirects.push(`${to.host}${to.pathname} [${[...to.searchParams.keys()].sort().join(" ")}]${to.hash ? " #fragment" : ""}`);
     }
   };
-  page.on("response", onRedirect);
-  page.on("response", onResponse);
+  tab.on("response", onRedirect);
+  tab.on("response", onResponse);
   const callback = new URL(auth.get("redirect_uri")!);
   callback.search = new URLSearchParams({ state, code: "4/junk-code-for-a-probe", scope: auth.get("scope") ?? "" }).toString();
-  await page.goto(callback.toString()).catch(() => null); // the aborted sso-callback hop ends the navigation
-  page.off("response", onResponse);
-  page.off("response", onRedirect);
+  await tab.goto(callback.toString()).catch(() => null); // never printed: the URL carries a live state
+  await tab.close();
   return hops;
 }
 
