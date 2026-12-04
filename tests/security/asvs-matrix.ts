@@ -73,6 +73,11 @@ const OBSERVED = `${INV}#Observed on the running stack (2026-12-03)`;
 // the owner's running stack keeps the older layout until scripts/migrate-c6.sh runs.
 const OBSERVED_C6 = `${INV}#Observed on a throwaway stack built from this compose file (2026-12-03)`;
 const C6_PINS = "tests/unit/compose-retention.test.ts";
+// Closure task C6b's layout (n8n behind a proxy, no route out, compose secret files), observed on a throwaway project
+// moved to it from C6's layout with scripts/gen-secrets.sh --add-missing and docker compose up -d.
+const OBSERVED_C6B = `${INV}#Observed on a throwaway stack moved to closure task C6b's layout (2026-12-04)`;
+const N8N_PROXY_PINS = `${C6_PINS}#the Caddyfile: a 404 for /api, no-store on /rest`;
+const N8N_NO_ROUTE = `${C6_PINS}#every network n8n joins is internal: no default network, no route out`;
 const CURSOR = "convex/lib/domain.ts#export const clampPage";
 const KEY_ROTATION = "tasks/todo.md#- [ ] Key rotation";
 const CADDY = "tasks/todo.md#Optional: TLS between services inside compose (Caddy internal CA)";
@@ -1623,7 +1628,7 @@ export const MATRIX: Record<string, Row> = {
     evidence: [
       `${SECRETS}#runs its own keys through the key lifecycle of`,
       `${SECRETS}#That copy goes past ASVS's limit.`,
-      `${SECRETS}#is one more holder of each`,
+      `${SECRETS}#four of them as the files compose hands n8n, its runners and Postgres; both are holders`,
       `${SECRETS}#This is the cut-over the scripts allow today`,
       "https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final",
     ],
@@ -2001,7 +2006,7 @@ export const MATRIX: Record<string, Row> = {
       "No service uses a default credential: the Postgres, runner and Convex secrets are generated per install by gen-secrets.sh, the HMAC keys by gen-automation-keys.sh, and the operator creates the n8n owner, which setup-automation.sh requires first.",
     evidence: [
       "scripts/gen-secrets.sh#postgres_password=$(openssl rand -hex 24)",
-      "docker-compose.yml#N8N_DB_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/gen-secrets.sh}",
+      "docker-compose.yml#DB_POSTGRESDB_PASSWORD_FILE: /run/secrets/n8n-db-password",
       "scripts/setup-automation.sh#an n8n with no owner account makes its first visitor the instance admin",
       "tests/unit/setup-automation.test.ts#an explicit showSetupOnFirstLoad false passes the gate",
     ],
@@ -2010,14 +2015,16 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Convex fetches only the n8n webhook (webhookUrl) and the workflows only Convex's /n8n/ routes and Mailpit (tested); Postgres, the task runners and Mailpit have no route out (internal networks, pinned and probed), but n8n, Convex and Next.js egress is open; Layer 4 (n8n), production note.",
+      "Convex fetches only the n8n webhook (webhookUrl), the workflows only Convex's /n8n/ routes and Mailpit (tested), and n8n, Postgres, the runners and Mailpit have no route out (internal networks; pinned, probed), but the Convex backend (for Clerk's keys) and Next.js have open egress; production note.",
     evidence: [
       "convex/lib/outbox.ts#export function webhookUrl",
       "tests/unit/outbox-backoff.test.ts#accepts the compose base URL and appends the webhook path",
       "tests/unit/workflow-exports.test.ts#every HTTP Request is a signed raw POST to a Convex /n8n/ route that never follows redirects",
       `${C6_PINS}#internal networks for Postgres, the task runners and Mailpit's backend side`,
+      N8N_NO_ROUTE,
+      "scripts/smoke-infra.sh#n8n-no-route-out",
       OBSERVED_C6,
-      "tasks/todo.md#n8n behind a proxy, as Mailpit is since closure task C6",
+      OBSERVED_C6B,
       `${SPEC}#**Outbound allow-list (13.2.4, 13.2.5).**`,
     ],
   },
@@ -2054,14 +2061,17 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Compose passes each container only the secrets it names (Mailpit only its login's hash), Code nodes can't read env, and .env and .env.local are mode 600 (tested), but one .env holds every compose secret (compose *_FILE secrets, C6b) and Convex functions read every env var; production note.",
+      "Each container gets only the secrets it names, n8n, its runners and Postgres as files, not env (pinned; seen on a C6b stack), and .env is mode 600, but .env still holds every value the files copy, Convex's backend takes its secret from env and Convex functions read every env var; production note.",
     evidence: [
+      "docker-compose.yml#N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n-encryption-key",
+      `${C6_PINS}#compose secret files (13.3.2)`,
+      "tests/unit/migrate-c6.test.ts#--add-missing on a C6 stack writes each secret file byte-for-byte from .env",
       "scripts/gen-secrets.sh#chmod 600 .env.local",
-      "tests/unit/migrate-c6.test.ts#on a fresh checkout writes .env, with the layout marker, and .env.local at mode 600",
-      "tests/unit/migrate-c6.test.ts#adds C6's secrets and then the marker, at mode 600",
+      "tests/unit/migrate-c6.test.ts#on a fresh checkout writes .env, with the layout marker, the secret files and their marker, and .env.local at mode 600",
       "docker-compose.yml#N8N_BLOCK_ENV_ACCESS_IN_NODE: \"true\"",
       "tests/unit/compose-retention.test.ts#Code nodes cannot read the container's environment",
-      `${SECRETS}#on the host holds every compose secret`,
+      OBSERVED_C6B,
+      `${SECRETS}#on the host still holds every compose secret`,
       `${SPEC}#13.3.1/13.3.2 (gap: no vault locally)`,
     ],
   },
@@ -2121,17 +2131,19 @@ export const MATRIX: Record<string, Row> = {
     evidence: ["tests/e2e/headers.spec.ts#TRACE is refused and echoes nothing", OBSERVED],
   },
   "13.4.5": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "Convex's metrics are off, n8n's /metrics and Swagger UI answer 404 and Mailpit's API docs need its login (pinned; seen on a C6 stack), but n8n 3.4.1 serves /api/v1/openapi.yml without sign-in whatever its settings (localhost only); closure task C6b puts n8n behind a proxy, production note.",
+      "Nothing documents or monitors without sign-in: Convex's metrics are off, n8n's /metrics and its whole public API, Swagger UI and openapi.yml included, answer 404 (the API at the proxy, n8n publishing no port), and Mailpit's API docs need its login (pinned; seen on C6 and C6b stacks).",
     evidence: [
       "docker-compose.yml#DISABLE_METRICS_ENDPOINT: \"true\"",
       "docker-compose.yml#N8N_PUBLIC_API_SWAGGERUI_DISABLED: \"true\"",
+      "infra/n8n/Caddyfile#respond 404",
+      N8N_PROXY_PINS,
+      "scripts/smoke-infra.sh#n8n-openapi-404",
       "docker-compose.yml#MP_UI_AUTH_FILE: /run/secrets/mailpit-ui-auth",
       OBSERVED,
       OBSERVED_C6,
-      "tasks/todo.md#n8n behind a proxy, as Mailpit is since closure task C6",
+      OBSERVED_C6B,
     ],
   },
   "13.4.6": {
@@ -2264,19 +2276,21 @@ export const MATRIX: Record<string, Row> = {
     ],
   },
   "14.3.2": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "Next.js sends no-store on signed-in pages, their redirects, / and /signed-out, /n8n/* replies carry it (tested), and a proxy stamps it on Mailpit's UI and API (pinned; seen on a C6 stack), but n8n's signed-in /rest/ answers, workflows and runs included, send no Cache-Control; Layer 4.",
+      "Next.js sends no-store on signed-in pages, their redirects, / and /signed-out, /n8n/* replies carry it (tested), and proxies stamp it on Mailpit's UI and API and on n8n's /rest answers, workflows and runs included, which n8n sends without one (pinned; seen on C6 and C6b stacks).",
     evidence: [
       "next.config.ts#Signed-in pages must never be cached (ASVS 14.3.2)",
       "tests/e2e/headers.spec.ts#signed-in /tools response is no-store",
       "tests/e2e/headers.spec.ts#/ is not cacheable",
       "convex/lib/functions.ts#\"cache-control\": \"no-store\"",
       `${C6_PINS}#the Caddyfile forwards to Mailpit, stamps every answer no-store`,
+      "infra/n8n/Caddyfile#header_down Cache-Control \"no-store\"",
+      N8N_PROXY_PINS,
+      "scripts/smoke-infra.sh#n8n-rest-no-store",
       OBSERVED_C6,
+      OBSERVED_C6B,
       `${DC}#Cache headers.`,
-      "tasks/todo.md#n8n behind a proxy, as Mailpit is since closure task C6",
     ],
   },
   "14.3.3": {
@@ -2350,13 +2364,15 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Convex deploys only wrapper-built functions and no test code (tested), and n8n's API keys and Swagger UI are off (pinned; seen on a C6 stack), but the README runs next dev, the overdue workflow keeps a Manual Trigger for tests and Mailpit is a dev tool; production note (next start, no Mailpit).",
+      "Convex deploys only wrapper-built functions and no test code (tested), n8n's API keys are off and its proxy answers 404 for its whole public API (pinned; seen on a C6b stack), but the README runs next dev, the overdue workflow keeps a test Manual Trigger and Mailpit is a dev tool; production note.",
     evidence: [
       "tests/convex/no-raw-exports.test.ts#no file under convex/ imports from tests/ (test probes are never deployed)",
       "README.md#npm run dev",
       "n8n/workflows/lendloop-overdue.json#n8n-nodes-base.manualTrigger",
       "docker-compose.yml#N8N_PUBLIC_API_DISABLED: \"true\"",
+      N8N_PROXY_PINS,
       OBSERVED_C6,
+      OBSERVED_C6B,
     ],
   },
   "15.2.4": {
@@ -2368,16 +2384,17 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.2.5": {
     status: "gap",
-    cause: "app",
+    cause: "vendor",
     reason:
-      "Code nodes run in a runner container (no env, only crypto, no code generation) that, like Postgres and Mailpit, has no route out (internal networks), and n8n's database role is not a superuser (pinned; seen on a C6 stack), but n8n has egress and the admin key runs anything; Layer 4, production note.",
+      "Code nodes run in a runner container (no env, only crypto, no code generation); it, n8n, Postgres and Mailpit have no route out (internal networks); n8n's database role is not a superuser (pinned; seen on C6 and C6b stacks); but Convex's admin key runs anything and can't be scoped; production note.",
     evidence: [
       "docker-compose.yml#N8N_RUNNERS_MODE: external",
       "infra/n8n/n8n-task-runners.json#--disallow-code-generation-from-strings",
       `${C6_PINS}#internal networks for Postgres, the task runners and Mailpit's backend side`,
+      N8N_NO_ROUTE,
       "infra/postgres/init.sql#CREATE ROLE n8n LOGIN NOSUPERUSER",
       OBSERVED_C6,
-      "tasks/todo.md#n8n behind a proxy, as Mailpit is since closure task C6",
+      OBSERVED_C6B,
       `${RISKY}#so the audit table is append-only to LendLoop's code but not to the key's holder`,
     ],
   },

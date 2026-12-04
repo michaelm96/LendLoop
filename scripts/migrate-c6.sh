@@ -4,8 +4,9 @@
 # so nothing else can start n8n on the new, empty database first.
 #   0. Checks, changing nothing: the compose project's n8n-postgres runs on <project>_n8n-pg with n8n as its superuser,
 #      n8n has an owner account, and <project>_n8n-db doesn't exist yet. Uses docker, not compose, which needs step 1.
-#   1. Adds the secrets C6 introduced to .env (gen-secrets.sh --add-missing, which never makes the stack's own keys) and
-#      sets .env and .env.local to mode 600.
+#   1. Adds the secrets C6 introduced to .env (gen-secrets.sh --add-missing, which never makes the stack's own keys, and
+#      since closure task C6b also writes secrets/ from .env) and sets .env and .env.local to mode 600. Rehearsed with
+#      C6's compose file only: on a stack set up before C6, run this from C6's commit, then move to C6b (README).
 #   2. Stops n8n and its runners, records every n8n table's row count, backs up n8n's database with pg_dump to backups/
 #      (gitignored), and stops if the dump lacks one of n8n's core tables.
 #   3. Starts Postgres on a new volume, <project>_n8n-db, where init.sql makes the superuser `postgres` (verifier at

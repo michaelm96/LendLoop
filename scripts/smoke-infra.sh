@@ -14,7 +14,7 @@ url() { echo "http://$(docker compose port "$1" "$2")"; } # url <service> <conta
 status() { curl -s -o /dev/null -w '%{http_code}' "$@" || true; }
 
 convex=$(url convex-backend 3210)
-n8n=$(url n8n 5678)
+n8n=$(url n8n-proxy 5678) # n8n itself publishes no port since closure task C6b
 mailpit=$(url mailpit-proxy 8025)
 
 check convex-backend-version curl -fsS "$convex/version"
@@ -25,10 +25,15 @@ code=$(status "$(url convex-backend 3211)/")
 check convex-dashboard curl -fsS "$(url convex-dashboard 6791)"
 check n8n-healthz curl -fsS "$n8n/healthz"
 
-# 13.4.5, 15.2.3: n8n's Swagger UI is off, and its public API takes no request without the editor's session. (n8n 3.4.1
-# still serves /api/v1/openapi.yml, whatever its settings.)
-[ "$(status "$n8n/api/v1/docs/")" = 404 ] && pass n8n-swagger-ui-off || fail n8n-swagger-ui-off
-[ "$(status "$n8n/api/v1/workflows")" = 401 ] && pass n8n-public-api-needs-session || fail n8n-public-api-needs-session
+# 13.4.5, 15.2.3: n8n's proxy answers 404 for all of its public API, the OpenAPI file n8n 3.4.1 serves to anyone included.
+[ "$(status "$n8n/api/v1/openapi.yml")" = 404 ] && pass n8n-openapi-404 || fail n8n-openapi-404
+[ "$(status "$n8n/api/v1/workflows")" = 404 ] && pass n8n-public-api-404 || fail n8n-public-api-404
+# 14.3.2: n8n's /rest answers are no-store through its proxy.
+[ "$(curl -s -o /dev/null -w '%header{cache-control}' "$n8n/rest/settings")" = no-store ] && pass n8n-rest-no-store || fail n8n-rest-no-store
+# 13.2.4, 15.2.5: n8n publishes no port and has no route out of the host: neither a name nor an address answers.
+[ "$(docker inspect -f '{{len .HostConfig.PortBindings}}' "$(docker compose ps -q n8n)")" = 0 ] && pass n8n-no-published-port || fail n8n-no-published-port
+! docker compose exec -T n8n wget -q -T 5 -O /dev/null http://example.com/ >/dev/null 2>&1 &&
+  ! docker compose exec -T n8n wget -q -T 5 -O /dev/null http://1.1.1.1/ >/dev/null 2>&1 && pass n8n-no-route-out || fail n8n-no-route-out
 
 # Mailpit, through its proxy. The login is the one in .env, handed to curl on stdin so it never reaches a process's argv.
 mailpit_password=$(sed -n 's/^MAILPIT_UI_PASSWORD=//p' .env | tail -n 1)

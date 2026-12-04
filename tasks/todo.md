@@ -51,7 +51,6 @@ Plan: `docs/superpowers/plans/2026-12-02-lendloop-layer2.md`, Tasks 1–12 (PR #
 - [ ] `fva` probe: log the identity's claim names on the live backend; require a second-factor claim only if one is visible (R22, R21)
   - Probed 2026-12-03 (closure C1, `docs/security/sessions.md#Claim names at Convex, observed 2026-12-03`): no second-factor claim reaches Convex (`fva` is dropped), while the scalar custom claims `sts`, `sid` and `v` pass.
   - Left: try a scalar second-factor claim set through Clerk's session-token customization. It needs an owner-approved Clerk dashboard change. If Convex then requires it, move the integration suite to ticket plus TOTP (R21).
-- [ ] n8n behind a proxy, as Mailpit is since closure task C6 (planned as closure task C6b, with compose `*_FILE` secrets): `Cache-Control: no-store` on its signed-in `/rest/*` answers (14.3.2), a 404 for `/api/v1/openapi.yml`, which n8n 3.4.1 serves whatever its settings (13.4.5), and n8n itself on internal networks only, so it has no route out of the host (13.2.4, 15.2.5). Seen on the C6 throwaway stack.
 - [ ] Optional: TLS between services inside compose (Caddy internal CA)
 - [ ] Optional: per-loan claim, send, sent loop in the overdue workflow (R70); deduplicate repeated identical denials per actor per minute (R54)
 

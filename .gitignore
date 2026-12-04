@@ -23,3 +23,6 @@ playwright/.auth/
 
 # pg_dump backups (scripts/migrate-c6.sh): they hold n8n credentials and run data
 backups/
+
+# compose secret files (scripts/gen-secrets.sh): copies of .env values
+/secrets/

@@ -1,0 +1,29 @@
+# The only way into n8n from the host (docker-compose.yml, n8n-proxy), on the port n8n itself published before closure
+# task C6b. n8n publishes nothing and sits on internal networks only. This proxy adds what n8n 3.4.1 can't be set to do:
+# - a 404 for its public API, all of /api (ASVS 13.4.5, 15.2.3): nothing in this repo uses it, and n8n serves
+#   /api/v1/openapi.yml to anyone whatever its settings. Any case and any number of leading slashes: n8n's router
+#   ignores case;
+# - Cache-Control: no-store on its /rest answers (ASVS 14.3.2), which carry workflows, credential names and runs.
+# Everything else passes as it is: the editor, its /rest/push websocket and /webhook. tests/unit/compose-retention.test.ts
+# pins every line below.
+{
+	admin off
+	auto_https off
+}
+
+:5678 {
+	header -Server
+	@api path_regexp (?i)^/+api(/|$)
+	handle @api {
+		respond 404
+	}
+	@rest path_regexp (?i)^/+rest(/|$)
+	handle @rest {
+		reverse_proxy n8n:5678 {
+			header_down Cache-Control "no-store"
+		}
+	}
+	handle {
+		reverse_proxy n8n:5678
+	}
+}

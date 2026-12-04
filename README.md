@@ -14,10 +14,10 @@ This README is the **setup section only**. Architecture, security decisions and 
 
 ```bash
 npm ci
-bash scripts/gen-secrets.sh        # writes .env with generated secrets, and .env.local from its example, both mode 600; refuses to overwrite an existing .env
+bash scripts/gen-secrets.sh        # writes .env with generated secrets, and .env.local from its example, both mode 600, and secrets/ (mode 700) with the files compose hands n8n and Postgres; refuses to overwrite either
 bash scripts/gen-automation-keys.sh  # appends the Convex <-> n8n signing keys to .env (step 3)
 docker compose up -d --wait
-bash scripts/smoke-infra.sh        # checks every service is up, and the C6 hardening below
+bash scripts/smoke-infra.sh        # checks every service is up, and the C6 and C6b hardening below
 ```
 
 All ports bind to 127.0.0.1 only. `scripts/gen-secrets.sh` needs Docker running: it hashes Mailpit's password with the Caddy image the compose file pins.
@@ -25,10 +25,24 @@ All ports bind to 127.0.0.1 only. `scripts/gen-secrets.sh` needs Docker running:
 The compose layout, from closure task C6:
 - n8n logs in to Postgres as its own role, which is not a superuser and owns only its database (`infra/postgres/init.sql`). Its password verifier takes 100,000 SCRAM iterations, the most n8n's database client accepts; the superuser's takes 600,000.
 - Postgres, the n8n task runners and Mailpit sit on internal networks, with no route out of the host.
-- n8n's API keys and Swagger UI are off. Its public API (`/api/v1`) still answers the editor's signed-in session, and n8n serves its OpenAPI file, /api/v1/openapi.yml, without sign-in until closure task C6b puts n8n behind a proxy.
+- n8n's API keys and Swagger UI are off.
 - Mailpit asks for a login, and a Caddy proxy in front of it marks every answer `Cache-Control: no-store`.
 
-**A stack set up before C6** needs a one-time migration, which recreates n8n's database:
+And from closure task C6b:
+- n8n publishes no port and sits on internal networks only, so it has no route out of the host. A Caddy proxy serves it on 127.0.0.1:5678, as before: it answers 404 for n8n's public API (`/api`, whose OpenAPI file n8n serves without sign-in) and marks n8n's `/rest` answers `Cache-Control: no-store`.
+- n8n, its task runners and Postgres read their secrets from files in `secrets/` (gitignored), which `scripts/gen-secrets.sh` copies byte for byte from `.env`; each container gets only its own. Back up `secrets/` with `.env`. On Linux, n8n and its runners read the files as uid 1000, so run `scripts/gen-secrets.sh` as that user (Docker Desktop maps file owners for you).
+
+**A stack already on the C6 layout** moves to C6b with no data migration. Until then `docker compose up` refuses with "run scripts/gen-secrets.sh --add-missing":
+
+```bash
+bash scripts/gen-secrets.sh --add-missing   # writes secrets/ from .env's values and one marker line; changes no value
+docker compose up -d --wait
+bash scripts/smoke-infra.sh
+```
+
+`scripts/gen-secrets.sh --add-missing` refuses, changing nothing, if a value in `.env` is not the plain hex it writes, or if a file in `secrets/` differs from `.env`: n8n's encryption key must stay exactly as it was, or n8n can't read its stored credentials (it refuses to start on a key that doesn't match its own copy). The way back changes no data either: check out the previous commit, then `docker compose up -d --wait --force-recreate --remove-orphans`, which also removes `n8n-proxy`, so n8n can publish port 5678 again.
+
+**A stack set up before C6** needs a one-time migration, which recreates n8n's database. It was rehearsed with C6's own compose file (commit `f8816c5`), not with C6b's, so run it from that commit, then move to C6b as above:
 - Run `bash scripts/migrate-c6.sh --yes` from the repo, with the stack still up as it was. Until it finishes, compose refuses the new file on that stack (`LENDLOOP_C6_LAYOUT` is not in `.env`), so nothing starts n8n on a new, empty database first.
 - It backs up n8n's database to `backups/` first, and leaves the old volume in place.
 - If a check fails, it stops n8n and prints the way back, which removes containers and never volumes, and how to try again. Its comment lists every step.

@@ -90,9 +90,9 @@ describe("the app image's Dockerfile (13.4.1)", () => {
     expect(app).toMatch(/^ {4}environment:\n {6}- CLERK_SECRET_KEY\n(?! {6})/m);
   });
 
-  it(".dockerignore keeps .git, env files, dependencies, build output, agent files and tests out of the build context", () => {
+  it(".dockerignore keeps .git, env files, compose secret files, dependencies, build output, agent files and tests out of the build context", () => {
     expect(DOCKERIGNORE).toEqual(
-      expect.arrayContaining([".git", ".env*", "node_modules", ".next", ".superpowers", ".claude", "playwright", "test-results", "tests"]),
+      expect.arrayContaining([".git", ".env*", "node_modules", ".next", ".superpowers", ".claude", "playwright", "test-results", "tests", "secrets"]),
     );
   });
 

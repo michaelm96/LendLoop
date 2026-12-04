@@ -59,7 +59,8 @@ These apply to every third-party component: npm packages (direct and transitive)
   - Code nodes run in a separate runner container, not in n8n's process (`docker-compose.yml#N8N_RUNNERS_MODE: external`). The runner starts Node.js with `--disallow-code-generation-from-strings` and `--disable-proto=delete`, passes it only a short allow-list of environment variables, and allows only the `crypto` built-in (`infra/n8n/n8n-task-runners.json#"NODE_FUNCTION_ALLOW_BUILTIN": "crypto"`); the Python runner allows no modules.
   - Code nodes can't read n8n's environment (`docker-compose.yml#N8N_BLOCK_ENV_ACCESS_IN_NODE: "true"`, pinned by `tests/unit/compose-retention.test.ts#Code nodes cannot read the container's environment`).
   - The runner container sits alone with n8n on an internal network (`docker-compose.yml#networks: [runners]`), so code that escapes a Code node reaches no other service and nothing outside the host. Postgres is on an internal network of its own, shared only with n8n, and n8n's database role is not a superuser (`infra/postgres/init.sql#CREATE ROLE n8n LOGIN NOSUPERUSER`). All three are pinned by `tests/unit/compose-retention.test.ts#internal networks for Postgres, the task runners and Mailpit's backend side`.
-  - n8n's API keys and Swagger UI are off (`docker-compose.yml#N8N_PUBLIC_API_DISABLED: "true"`). Its public API still answers the editor's signed-in session, n8n 3.4.1 serves the API's OpenAPI file without sign-in, and its signed-in answers carry no `Cache-Control`, until closure task C6b puts n8n behind a proxy (`tasks/todo.md#n8n behind a proxy, as Mailpit is since closure task C6`).
+  - n8n itself sits on internal networks only, so it has no route out of the host, and publishes no port (`tests/unit/compose-retention.test.ts#every network n8n joins is internal: no default network, no route out`). A Caddy proxy (below) is the host's only way in: it answers 404 for all of n8n's public API, `/api`, whose OpenAPI file n8n 3.4.1 serves to anyone whatever its settings, and stamps `Cache-Control: no-store` on the editor's `/rest` answers, which carry none (`infra/n8n/Caddyfile#header_down Cache-Control "no-store"`). n8n's API keys and Swagger UI are off as well (`docker-compose.yml#N8N_PUBLIC_API_DISABLED: "true"`).
+  - n8n reads its encryption key, database password and runner token from compose secret files, not its environment (`docker-compose.yml#N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n-encryption-key`).
   - Diagnostics, templates and version notifications are off; payloads are capped at 64 KiB (`docker-compose.yml#N8N_PAYLOAD_SIZE_MAX: "0.0625"`); run data is pruned; every call between n8n and Convex is signed both ways (the `/n8n/overdue` reply is not; carry 19).
   - The workflows are committed, checked by `tests/unit/workflow-exports.test.ts` and re-imported by `scripts/setup-automation.sh`.
 - **Update policy:** the time frames above. n8n and the runner image move together, at the same version. An update re-runs the workflow-export tests and the integration suite, and re-checks the environment pins, because n8n's settings have changed meaning between versions (R70: 3.4.1 dropped the inline binary mode).
@@ -92,12 +93,12 @@ These apply to every third-party component: npm packages (direct and transitive)
   - It is a development tool and not part of a production deployment, which sends through a real SMTP provider.
 - **Update policy:** the time frames above.
 
-### Caddy 2.11.9 (Mailpit's proxy)
+### Caddy 2.11.9 (Mailpit's and n8n's proxies)
 
-- **Why:** Mailpit sends no `Cache-Control`, so a proxy in front of its UI and API adds `no-store` (`infra/mailpit/Caddyfile#header_down Cache-Control "no-store"`). `scripts/gen-secrets.sh` also runs the same image, with no network, to hash Mailpit's password.
+- **Why:** Mailpit sends no `Cache-Control`, so a proxy in front of its UI and API adds `no-store` (`infra/mailpit/Caddyfile#header_down Cache-Control "no-store"`). Since closure task C6b a second one, from the same image, fronts n8n: it refuses n8n's public API and adds `no-store` to its `/rest` answers (`infra/n8n/Caddyfile#respond 404`). `scripts/gen-secrets.sh` also runs the same image, with no network, to hash Mailpit's password.
 - **Pin:** `docker-compose.yml#caddy@sha256:003a9780`, the multi-arch index digest of the `2-alpine` tag on 2026-12-03.
-- **Risk:** it handles the login Mailpit checks and every email Mailpit serves.
-- **Mitigation:** its admin API is off, it serves plain HTTP on `127.0.0.1:8025` only, it drops the `Server` header, and its configuration is one committed file pinned by `tests/unit/compose-retention.test.ts#the Caddyfile forwards to Mailpit`. It is development-only, like Mailpit.
+- **Risk:** it handles the login Mailpit checks and every email Mailpit serves, and n8n's editor session, workflows and webhooks.
+- **Mitigation:** the admin API is off in both, they serve plain HTTP on `127.0.0.1:8025` and `127.0.0.1:5678` only, they drop the `Server` header, and each configuration is one committed file pinned by `tests/unit/compose-retention.test.ts#the Caddyfile forwards to Mailpit` and `tests/unit/compose-retention.test.ts#the Caddyfile: a 404 for /api, no-store on /rest`. Mailpit's is development-only, like Mailpit; n8n's goes wherever n8n does.
 - **Update policy:** the time frames above.
 
 ### Postgres 17
@@ -108,7 +109,7 @@ These apply to every third-party component: npm packages (direct and transitive)
 - **Mitigation:**
   - n8n logs in as a role that is not a superuser, can't create roles or databases, and owns only its database (`infra/postgres/init.sql#CREATE ROLE n8n LOGIN NOSUPERUSER`). The superuser `postgres` has its own password, which only the Postgres container gets.
   - n8n's verifier takes 100,000 SCRAM iterations (`docker-compose.yml#scram_iterations=100000`), the most n8n's pg client accepts, short of Appendix C's 600,000 (matrix 11.4.2). The superuser's takes 600,000 (`infra/postgres/init.sql#SET scram_iterations = 600000;`).
-  - Its port is not published to the host, and it sits on an internal network that only n8n shares. Each password is random per install.
+  - Its port is not published to the host, and it sits on an internal network that only n8n shares. Each password is random per install, and reaches Postgres as a compose secret file, not an environment variable (`docker-compose.yml#POSTGRES_PASSWORD_FILE: /run/secrets/postgres-superuser-password`).
   - A stack set up before closure task C6 still has the old layout until `scripts/migrate-c6.sh` runs.
 - **Update policy:** the time frames above, within major version 17.
 
