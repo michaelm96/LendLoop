@@ -19,8 +19,9 @@ type ConvexStep = (token: string, userId: Id<"users">) => Promise<Result<{ clerk
 
 async function convexThenClerk(userId: unknown, op: "ban" | "unban", convex: ConvexStep): Promise<AdminActionResult> {
   // Server action arguments come straight from the client: check the types before anything else. The id's shape too (as
-  // convex/lib/routeFields.ts checks loan ids), so a junk string never reaches a log line or Convex (any signed-in user
-  // can call these actions; Convex's validator would throw, and that failure is logged with the id).
+  // convex/lib/routeFields.ts checks loan ids), so a string not shaped like an id is refused before any log line or
+  // Convex call and leaves no trace. An id-shaped but unknown id still goes to Convex, and its failure is logged with the
+  // bounded id (any signed-in user can call these actions).
   if (typeof userId !== "string" || !/^[a-z0-9]{1,64}$/.test(userId)) return skipped("INVALID_INPUT");
   const session = await auth();
   const token = await session.getToken();

@@ -45,7 +45,7 @@ Plan: `docs/superpowers/plans/2026-12-02-lendloop-layer2.md`, Tasks 1–12 (PR #
 ## Layer 4: L3 hardening (plan to be written after Layer 3)
 - [ ] Admin step-up (Clerk reverification plus a signed single-use assertion), V9 abuse tests
 - [ ] Content Security Policy violation reporting (3.4.7)
-- [ ] Key rotation and signing v2: a previous-key window, and the route inside the signed envelope. Today the signature covers the body, not the path, and only the routes' disjoint field lists stop a body signed for one route being accepted by another (11.2.2, 13.2.1, 13.3.4).
+- [ ] Key rotation and signing v2: a previous-key window, and the route inside the signed envelope. Today the signature covers the body, not the path, and only the fact that no two routes take the same set of fields (with `parseSigned` refusing unknown fields) stops a body signed for one route being accepted by another (11.2.2, 13.2.1, 13.3.4).
 - [x] ~~Admin session termination (7.4.5)~~ Covered in Layer 1 by account suspension through the Clerk ban (owner decision 2026-12-02).
 - [ ] Supply-chain CI: the rest. osv-scanner, an SBOM and a `convex codegen` drift check. CI already runs lint, typecheck, the unit suites, `npm audit --audit-level=high`, `npm audit signatures` and gitleaks on every PR (added 2026-12-03, before PR #2 merged). Also drop the `ws` override once `convex` depends on `ws` 8.23.0 or later.
 - [ ] `fva` probe: log the identity's claim names on the live backend; require a second-factor claim only if one is visible (R22, R21). This is the rest of closure task C5b's second-factor part (6.3.3, 6.3.4, 10.3.4).
@@ -79,6 +79,10 @@ Plan: `docs/superpowers/plans/2026-12-02-lendloop-layer2.md`, Tasks 1–12 (PR #
 - [ ] Pin Clerk's browser scripts: set `NEXT_PUBLIC_CLERK_JS_VERSION` and `NEXT_PUBLIC_CLERK_UI_VERSION` to exact versions (deferred from closure task C8a; 3.6.1). A pinned version is versioned, but still has no SRI.
 - [ ] Log the proxy's extension 404s, and `TRACE`, which Next answers with its own 500 (or record `TRACE` as a vendor residual). CSP violations are the 3.4.7 line above (16.3.3).
 - [ ] Find the rules by which Convex purges its server-side query cache, and record them in the matrix (14.2.2).
+- [ ] Rate-limit the admin server actions: an id-shaped but unknown id logs one line per call, so the volume is unbounded (ASVS 16.x, 2.4.x).
+- [ ] The Playwright CSP guard is read after `close()` with no flush, so late violations can be lost (`tests/e2e/flows.spec.ts`, `tests/e2e/automation.spec.ts`).
+- [ ] The `.env` leak check in `tests/unit/workflow-exports.test.ts` never runs in CI, because it needs a `.env` (Gitleaks covers part of it).
+- [ ] Several E2E requests to `/` share the limiter's "local" bucket with global setup: about 11 of 60, low risk.
 
 ## Review
 ### Layers 0–1 (closed 2026-12-02)
@@ -265,7 +269,7 @@ Every carry and deferred minor from the Layer 2 reviews is in one place below, o
   - retention backlog signals: treat a tools page read without reaching the cutoff or wrapping as full (today one blocked tool ends tools for the night with no warning), put backlogged step names in the `retention.run` audit row, and count rows read, not deleted, for the loans step so pre-Layer-2 loans with no `closedAt` cannot hide a backlog
   - n8n's Sign report node trims to 100 code points before Convex normalizes to NFC, so a name of composition-excluded characters (for example U+0958) can double past 100 and the error report is refused; normalize to NFC in the node before slicing
   - prove `N8N_BLOCK_ENV_ACCESS_IN_NODE` on the external runner with a live probe (a Code node reading `$env` must fail); today only the compose pin and the source grep cover it
-  - signing v2 with key rotation: put the route in the signed envelope (today only disjoint field lists stop a body for one route being accepted by another), and let `replay`, `stale` and `unknown_key` feed the `n8n_auth_failures` alarm
+  - signing v2 with key rotation: put the route in the signed envelope (today only the fact that no two routes take the same set of fields stops a body for one route being accepted by another), and let `replay`, `stale` and `unknown_key` feed the `n8n_auth_failures` alarm
   - the claim reply carries the address n8n mails, so an email re-sync between list (or payload) and claim cannot mail the old address (R78)
   - **Deferred minors (triaged at the Layer 2 close).** None was confirmed fixed; each is small and none blocks the layer.
     - Tests, convex-test:

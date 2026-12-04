@@ -26,7 +26,7 @@ Each point below is a fact from this build, with the evidence that backs it. Not
    - **Evidence.** `tests/convex/wrappers.test.ts#session status: only an active (MFA-complete) session reaches the API`, `tests/e2e/flows.spec.ts#Convex rejects a pending (MFA not enrolled) session token`, `docs/security/sessions.md#Clerk probes (C9)`.
 6. **Service-to-service calls are signed.**
    - **Fact.** Convex and n8n sign every request with HMAC-SHA256, with one key per direction, and signatures are compared in constant time. Each request carries a fresh nonce and must arrive within ±300 s. Convex refuses a reused n8n nonce. n8n keeps no nonce store; Convex's once-per-attempt claim stops a replayed notification.
-   - **Honest limit.** Inside the compose network the hops are plain HTTP, the replies are not yet signed, and the signature covers the body but not the route (today the routes' disjoint field lists stop a body signed for one being accepted by another).
+   - **Honest limit.** Inside the compose network the hops are plain HTTP, the replies are not yet signed, and the signature covers the body but not the route (today no two routes take the same set of fields, and `parseSigned` refuses unknown fields, so a body signed for one is not accepted by another).
    - **Evidence.** `tests/unit/signing.test.ts#compares in constant time: crypto.subtle.verify, never a hex string compare`, `tests/convex/n8n-routes.test.ts#a signed request → 200; the identical request again → 401 replay, with nothing more written`.
    - **Carries over.** An integration with a health system gets the same treatment: authenticated requests that can't be replayed.
 7. **An honest classification against OWASP ASVS 5.0.**
