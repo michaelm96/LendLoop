@@ -86,7 +86,7 @@ This covers ASVS 6.1.1 and 6.3.1.
   - A user whose correct password turns up there must reset it before sign-in completes. If the user has no way to reset it, the sign-in continues as normal ([Clerk: passwords](https://clerk.com/docs/guides/secure/password-protection-and-rules)).
   - A correct stolen password still needs the user's TOTP code or a backup code (see MFA enforcement).
 - **Brute force.**
-  - During sign-in, the lockout counts failed password attempts, password resets, backup-code requests, email and phone codes, and TOTP attempts ([Clerk: lockout](https://clerk.com/docs/guides/secure/user-lockout)). Reverification is not on that list, and a probe on 2026-12-04 found wrong reverification codes don't count (Clerk probes (C9), below).
+  - During sign-in, the lockout counts failed password attempts, password resets, backup-code requests, email and phone codes, and TOTP attempts ([Clerk: lockout](https://clerk.com/docs/guides/secure/user-lockout)). Reverification is not on that list, and a probe on 2026-12-04 found wrong reverification codes don't count; they are rate-limited instead (Clerk probes (C9), below).
   - After 10 failures the account is locked for an hour.
   - The 15-character minimum and the breach check rule out short and known passwords.
 - **Enumeration.**
@@ -279,7 +279,7 @@ So enrolment rests on control of the account's verified email address, or on the
   - revoking a session;
   - deleting the account.
 
-  Whether that level means every factor was not checked. Reverification also offers the reset-password email code as a factor (P8 (d)). On 2026-12-04 it completed with the test code, and Clerk takes that code only together with a new password, so it resets the password too (Clerk probes (C9), below). See matrix 7.5.1.
+  Whether that level means every factor was not checked. Reverification also offers the reset-password email code as a factor (P8 (d)). On 2026-12-04 it completed with the test code and a new password; the same code without one was refused (`form_conditional_param_missing`), so this reverification resets the password too (`tests/e2e/clerk-probes.spec.ts#without a password shows that the code only counts together with one`). See matrix 7.5.1.
 
 ## The fva gap (R22)
 
@@ -389,20 +389,22 @@ Run on 2026-12-04 against the development instance by `tests/e2e/clerk-probes.sp
 | Input past the cap at sign-in | With a 72-byte password set, that password plus one character, and plus 28 characters, both sign in. Changing its 72nd byte is refused. So Clerk cuts sign-in input to 72 bytes before checking it (bcrypt's limit, inferred). | 6.2.8: gap (vendor) |
 | Other changes at sign-in | Swapped case, a double space collapsed to one, a leading space and a trailing space are each refused with `form_password_incorrect`; the exact password signs in. | 6.2.8 |
 | The hosted sign-in field | `type=password`. Show password turns it to `text`, and Hide password back. A password put on the clipboard and pasted with the paste shortcut fills the field, and Clerk then asks for the authenticator code, so it was accepted. The field has no `autocomplete` attribute, so autofill is not turned off. No real password manager was run. | 6.2.6, 6.2.7: inherited |
+| The hosted sign-up field | `type=password`; Show password and Hide password toggle it, as at sign-in. Nothing was submitted. | 6.2.6 |
+| The hosted reset form | New password and confirm are `type=password` (the 7.4.3 reset test). | 6.2.6 |
 | The account page's password form | New password and confirm are `type=password`. No current-password field is shown (6.2.3, below). | 6.2.6 |
 
 ### One-time codes
 
 | Probe | Observed | Matrix |
 |---|---|---|
-| TOTP window | Codes from the step before and the step after the current one are accepted; two steps away they are refused (`form_code_incorrect`); the current code is accepted. Each offset used its own user, and Clerk's clock was within 3 s of ours. So a code is accepted for up to 90 s. | 6.5.5: gap (vendor) |
+| TOTP window | Codes from the step before and the step after the current one are accepted; two steps away they are refused (`form_code_incorrect`); the current code is accepted. Each offset used its own user. Clerk's clock was within 3 s of ours (its `Date` header), and each code was sent at least 4 s into its step and 6 s before the step's end, so Clerk saw the same step. So a code is accepted for up to 90 s. | 6.5.5: gap (vendor) |
 | TOTP reuse | After a code completes a sign-in, the same code is refused in the same 30 s step and in the next one, where Clerk still takes that step's codes. The next step's new code is accepted. | 6.5.1 |
 | Backup codes | `createBackupCode` returns 10 distinct codes of 8 characters, lower-case letters and digits: about 41 bits each if drawn uniformly, which is inferred. A used code is refused (`form_code_incorrect`); another code still signs in. | 6.5.1, 6.5.4 |
 | Email codes: lifetime and single use | The sign-up code and the sign-in reset code are each issued for 600 s (the verification's `expireAt`, as Clerk returned it; waiting 10 minutes to see a late code refused was not run). A wrong code is refused. After the right code, the same code is refused (`client_state_invalid` for the finished sign-up, `verification_not_sent` for the reset). | 6.4.1, 6.5.1, 6.5.5 |
-| Email codes: binding | A reset code sent to a sign-in that never asked for one is refused (`verification_not_sent`). With one fixed code for every request, nothing more can be seen. | 6.6.2: gap (vendor) |
-| Wrong email codes | Each code takes three wrong tries; the next answer is `verification_failed`, and a new code must be sent. At sign-in, ten wrong reset codes lock the account (the last ones carry `account_lockout_warning`, then `user_locked`), and the right password is then refused with `user_locked`. Eleven wrong reverification codes (Clerk's step-up) neither warn nor lock, and the password still works. | 6.6.3: gap (vendor) |
+| Email codes: binding | A reset code sent to a sign-in that never asked for one is refused (`verification_not_sent`). With one fixed code for every request, nothing more can be seen: whether a real code works only for its own request needs a real mailbox, which this project's `+clerk_test`-only rule rules out here. | 6.6.2: gap (unverified) |
+| Wrong email codes | A reverification code takes three wrong tries; the next answer is `verification_failed`, and a new code must be sent. At sign-in the first two codes did the same; near the lock a third code took a fourth wrong try (observed in the test's record, not asserted). At sign-in, ten wrong reset codes lock the account (the last ones carry `account_lockout_warning`, then `user_locked`), and the right password is then refused with `user_locked`. Eleven wrong reverification codes (Clerk's step-up), paced, neither warn nor lock, and the password still works. Sent unpaced instead, the fourth attempt drew a 429 (below). | 6.6.3: inherited |
 
-So the lockout doesn't count reverification codes, as Clerk's lockout page suggests by leaving reverification off its list. Each new code allows three more tries there.
+So the lockout doesn't count reverification codes, as Clerk's lockout page suggests by leaving reverification off its list. A rate limit covers them instead. The opt-in burst probe (`tests/e2e/clerk-probes.spec.ts#6.6.3 burst (opt-in, run alone)`) ran once, alone, on 2026-12-04, with no other test run active: started a reverification, sent a code, then wrong codes back to back. Three wrong codes were refused, and the fourth attempt drew a 429, 6 s and 6 requests in. The paced calls that followed, 11 s apart, drew three more 429s before the right code completed the positive control. The limit's exact window, and whether it is per IP or per session, were not measured.
 
 ### Enumeration at Bulk
 
@@ -412,21 +414,20 @@ So the lockout doesn't count reverification codes, as Clerk's lockout page sugge
 | Sign-in with a wrong password | `form_password_incorrect` | `form_identifier_not_found` |
 | Sign-up with the address | `form_identifier_exists` | `missing_requirements` |
 
-The reset starts from the sign-in, so it reveals the same. Response times were not measured. Positive control: the right password reaches `needs_second_factor`. Keeping Bulk is the owner's decision D8 (matrix 6.3.8).
+The reset starts from the same sign-in lookup, so it reveals the same (inferred: the reset itself was not probed for an unknown address). Response times were not measured. Positive control: the right password reaches `needs_second_factor`. Keeping Bulk is the owner's decision D8 (matrix 6.3.8).
 
 ### Sessions
 
 - **New session at sign-in, not at re-authentication** (7.2.4: gap (vendor)).
   - Signing in, out and in again in one browser gives a new session id, and the old session is `removed`.
-  - Reverification with the password completes (the positive control), but the session id stays the same.
-  - A token minted before the reverification still reaches Convex afterwards: Convex answered `NOT_PROVISIONED` for the probe user, not `UNAUTHENTICATED`.
+  - Reverification with the password completes (the positive control), but the session id stays the same, on the client and in the `sid` of a token minted afterwards. This reads the session id as ASVS's "session token": the JWTs are re-minted about every 50 s anyway, and Convex checks each one on its own until its `exp`, so a JWT minted before re-authentication says nothing about it.
   - The dev-browser token (`__clerk_db_jwt`) does not change at sign-in. That is a development-instance cookie; production's `__client` cookie can't be seen here.
-- **Cookie size** (3.3.5: inherited). Clerk's caps, read from Backend API refusals: first name 256 bytes, email address 254 characters. A user at both caps, in the characters Clerk's JSON encodes longest (`<` in the name, `&` in the address), signed in. Its `__session` carried both claims in full, and the largest cookie on localhost, a `__session`, was 3,548 bytes, name and value together.
+- **Cookie size** (3.3.5: inherited). Clerk's caps, from Backend API refusals the test asserts: first name 256 UTF-8 bytes (257 `<` refused, and 65 four-byte characters, only 130 UTF-16 units, refused too), email address 254 characters (255 refused). Two users at both caps signed in: one with 256 `<` and an `&`-padded address, which a JSON encoder escaping HTML characters writes six bytes each, and one with 64 four-byte characters, which an encoder escaping non-ASCII would write twelve bytes each. Each `__session` carried both claims in full. The largest cookie on localhost, a `__session`, was 3,528 bytes (name and value) for the first and 1,795 for the second, so Clerk's encoder escapes `<` and `&` but not four-byte characters.
 - **The account page lists sessions and ends them** (7.5.2). With one user signed in in two browsers, Active devices shows two entries, one marked This device. Sign out of device on the other one ends it: Clerk reports it `revoked`, and the Backend API mints no token for it (404), while the current session still gets one.
 - **Ending other sessions after a factor changes** (7.4.3: gap (vendor)).
   - Password change on the account page: Sign out of all other devices is shown and checked by default. Saving with it checked ends the other session (`ended`), keeps the current one, and the new password signs in while the old one is refused.
-  - Password reset on the hosted sign-in (email code, new password, then the authenticator code): the same checkbox, checked by default. The other session ends (`revoked`), and the new password signs in.
-  - MFA change: with MFA required and one authenticator, the account page offers no way to remove it (its row has no menu). Adding backup codes, the change it does offer, shows no offer to end other sessions, and the other browser stays `active`.
+  - Password reset on the hosted sign-in (email code, new password, then the authenticator code): the same checkbox, checked by default. The other session ends (`ended`), and the new password signs in.
+  - MFA change: with MFA required and one authenticator, the account page offers no way to remove it (its row has no menu). Adding backup codes, the change it does offer, shows no offer to end other sessions (neither the offer's text, which the password-change test shows matches Clerk's wording, nor its checkbox), and the other browser stays `active`.
 - **MFA reset by the operator, steps 3 to 5** (6.4.4). Before: a password sign-in asks for TOTP.
   - After `disableUserMFA`, the user has no TOTP, no backup codes and no second factor.
   - Revoking the one active session leaves the lost device's session `revoked`.
@@ -435,12 +436,14 @@ The reset starts from the sign-in, so it reveals the same. Response times were n
 
 ### Google sign-in (10.1.2, 10.2.1)
 
-Started twice from Clerk's hosted sign-in. The browser's request to `accounts.google.com` was caught and aborted, so nothing reached Google and nothing signed in there.
-- The request is a code flow (`response_type=code`) with Clerk's shared development client. Its `redirect_uri` is on `clerk.shared.lcl.dev`.
-- It carries a 40-character `state`, different each time.
-- It carries no `code_challenge` (PKCE) and no `nonce`. Its parameters are `access_type`, `claims`, `client_id`, `prompt`, `redirect_uri`, `response_type`, `scope` and `state`.
-- Whether Clerk's callback checks the `state` against this browser can't be seen without completing a Google sign-in, which Google blocks for automation.
-- A production instance uses the app's own Google client, which may behave differently. That is tracked in the production note.
+Started from Clerk's hosted sign-in in separate browsers. Every request to `accounts.google.com` was caught and aborted, so nothing reached Google and no Google account was used.
+- **The authorization request.** A code flow (`response_type=code`) with Clerk's shared development client, whose `redirect_uri` is on `clerk.shared.lcl.dev`. It carries a 40-character `state`, different each time, and no `code_challenge` (PKCE) and no `nonce`; its parameters are `access_type`, `claims`, `client_id`, `prompt`, `redirect_uri`, `response_type`, `scope` and `state`. ASVS accepts a checked `state` in place of PKCE (10.2.1), and names `state` among the client secrets that bind the answer to the browser (10.1.2), so the missing PKCE and nonce are no shortfall when the state is checked and bound.
+- **The state at Clerk's callback.** Each probe presents a state with a junk code, as Google's redirect would, and stops before Clerk's hosted sso-callback page:
+  - Control: a browser presenting its own state is sent on (303), and its own sign-in then shows `oauth_token_exchange_error`: Clerk tried the code for that sign-in.
+  - Another browser presenting the first browser's state is also sent on (303), but has no sign-in and no session afterwards, while the first browser's sign-in shows `oauth_token_exchange_error`.
+  - The same state presented again, and an unknown state, are refused: a 301, then 403 with `err_code=authorization_invalid`.
+- **What that shows.** The state is checked and used once, and the result goes to the sign-in of the browser that started it. So a victim's browser made to present an attacker's state and code is not signed in (login CSRF; matrix 10.2.1). But the callback doesn't check which browser presents the state: another browser's request used up the starter's state and ran its exchange for the starter's sign-in. So whoever holds a live sign-in's state can feed a code of their choosing into that sign-in, which the starting browser may then complete with that code's account (inferred: only a junk code was tried). ASVS 10.1.2 asks the client to accept the code only from the user agent session that started the flow, so that row stays a gap (vendor).
+- The junk code went from Clerk to Google's token endpoint. All of this ran on Clerk's shared development credentials; a production instance uses the app's own Google client and callback host.
 
 ## Known gaps
 
@@ -467,9 +470,9 @@ Started twice from Clerk's hosted sign-in. The browser's request to `accounts.go
   - sign-in cuts password input to 72 bytes, so the set password plus anything after it signs in (6.2.8);
   - passwords are capped at 72 UTF-8 bytes, so some 64-character passwords are refused (6.2.9);
   - TOTP codes from the neighbouring steps are accepted, so a code lives up to 90 s (6.5.5);
-  - wrong reverification codes don't count toward the lockout (6.6.3);
-  - reverification keeps the same session, and earlier tokens stay valid (7.2.4);
+  - reverification keeps the same session id (7.2.4);
   - nothing offers to end other sessions after an MFA change (7.4.3);
-  - Google sign-in, on the shared development credentials, sends no PKCE challenge and no nonce (10.1.2, 10.2.1);
-  - at Bulk, sign-in and sign-up tell a known address from an unknown one (6.3.8, kept by owner decision D8).
+  - at Bulk, sign-in and sign-up tell a known address from an unknown one (6.3.8, kept by owner decision D8);
+  - Google sign-in's callback, on the shared development credentials, doesn't check which browser presents the `state`: a code presented from another browser is exchanged for the sign-in that made the state (10.1.2; PKCE and nonce are absent too, which ASVS doesn't require when the state is checked).
+- **Email codes' binding to their request is unchecked** (6.6.2). Test addresses get one fixed code, so this needs a real mailbox: a pre-launch check in the production note.
 - **No concurrent-session limit**, by design (7.1.2; Concurrent sessions, above).

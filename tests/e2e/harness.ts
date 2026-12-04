@@ -183,8 +183,10 @@ export async function ticketSignIn(page: Page, clerkId: string, code: (() => Pro
     async ({ ticket, code }) => {
       const C = window.Clerk;
       const fail = (step: string, e: unknown) => {
-        const errors = (e as { errors?: { code?: string }[] } | null)?.errors;
-        return { ok: false as const, step, codes: Array.isArray(errors) ? errors.map((x) => String(x.code)) : [String(e)] };
+        const x = e as { status?: number; errors?: { code?: string }[] } | null;
+        const codes = Array.isArray(x?.errors) ? x.errors.map((c) => String(c.code)) : [String(e)];
+        if (x?.status === 429 && !codes.includes("too_many_requests")) codes.push("too_many_requests");
+        return { ok: false as const, step, codes };
       };
       let r;
       try {
@@ -270,6 +272,16 @@ export const stepNow = () => step();
 export const totpAtStep = (secret: string, s: number) => hotp(unbase32(secret), s);
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+// Waits until now is at least `minIn` ms into a 30 s step and at least `minLeft` ms before its end, and returns that
+// step. Both margins cover clock skew with Clerk, so the step Clerk sees is this one.
+export async function stepInWindow(minIn: number, minLeft: number): Promise<number> {
+  for (;;) {
+    const into = Date.now() % 30_000;
+    if (into >= minIn && 30_000 - into >= minLeft) return step();
+    await sleep(250);
+  }
+}
+
 // Waits for a 30 s step with at least `need` ms left in it, and returns that step.
 export async function stepWithRoom(need: number): Promise<number> {
   const left = () => 30_000 - (Date.now() % 30_000);
@@ -308,10 +320,13 @@ declare global {
 
 // One Frontend API request from the page: `fn` wraps it in window.__try, which returns Clerk's error codes and HTTP
 // status instead of throwing.
-export async function fapi<A, V>(page: Page, fn: (a: A) => Promise<Tried<V>>, arg: A): Promise<Tried<V>> {
+export const fapi = <A, V>(page: Page, fn: (a: A) => Promise<Tried<V>>, arg: A): Promise<Tried<V>> => fapiAt(page, fn, async () => arg);
+
+// fapi, with the argument made after the pacing wait, so a time-dependent one (a TOTP code) is current when sent.
+export async function fapiAt<A, V>(page: Page, fn: (a: A) => Promise<Tried<V>>, makeArg: () => Promise<A>): Promise<Tried<V>> {
   for (let i = 0; ; i++) {
     await paceFapi();
-    const r = await page.evaluate(fn as (a: unknown) => Promise<Tried<V>>, arg);
+    const r = await page.evaluate(fn as (a: unknown) => Promise<Tried<V>>, await makeArg());
     if (r.ok || r.status !== 429 || i === 3) return r;
     console.log("clerk-probe: 429 from Clerk's Frontend API, waiting 11 s to ask again");
     await sleep(11_000);
@@ -336,10 +351,16 @@ export async function probePage(browser: Browser, options: BrowserContextOptions
   return page;
 }
 
-// Ticket then TOTP (P9) for a probe user, paced like fapi: it makes one creation and one attempt.
+// Ticket then TOTP (P9) for a probe user, paced like fapi: it makes one creation and one attempt. A 429 is no data, as
+// in fapi: wait Clerk's window out and sign in again with a new ticket and code.
 export async function probeSignIn(page: Page, u: ProbeUser): Promise<SignInResult> {
-  await paceFapi();
-  return ticketSignIn(page, u.id, () => freshProbeCode(u));
+  for (let i = 0; ; i++) {
+    await paceFapi();
+    const r = await ticketSignIn(page, u.id, () => freshProbeCode(u));
+    if (r.ok || !r.codes.includes("too_many_requests") || i === 3) return r;
+    console.log("clerk-probe: 429 from Clerk's Frontend API at sign-in, waiting 11 s to sign in again");
+    await sleep(11_000);
+  }
 }
 
 // A JWT's payload, for claim checks. Callers compare claims; they never print the token.

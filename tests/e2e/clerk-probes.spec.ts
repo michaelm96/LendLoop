@@ -5,7 +5,7 @@
 // statuses, Clerk error codes, lengths and booleans. Results are recorded in docs/security/sessions.md (Clerk probes).
 import { createHash, randomBytes } from "node:crypto";
 import { clerk } from "@clerk/testing/playwright";
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page, type Response } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import {
   PROBE_PREFIX,
@@ -14,10 +14,13 @@ import {
   deleteProbeUsers,
   deniedCode,
   fapi,
+  fapiAt,
   jwtClaims,
+  openApp,
   probePage,
   probeSignIn,
   probeUser,
+  stepInWindow,
   stepWithRoom,
   tokenOf,
   totpAtStep,
@@ -30,6 +33,8 @@ test.afterAll(deleteProbeUsers);
 const ACTIVE = { ok: true, sessionStatus: "active", task: null };
 // Clerk's fixed verification code for +clerk_test addresses (Clerk test mode; spike P8). Real codes can't be seen here.
 const TEST_CODE = "424242";
+// What Clerk answers to a reverification email code sent without the new password it requires.
+const NO_PASSWORD = "refused:form_conditional_param_missing";
 const WRONG_CODES = ["000000", "111111", "222222", "333333", "444444", "555555", "666666", "777777", "888888", "999999"];
 
 // Passwords no breach corpus holds. ASCII: base64url characters, one byte each. Two-byte: Latin-1 letters (U+00C0 to
@@ -62,6 +67,13 @@ const secondFactor = (page: Page, strategy: "totp" | "backup_code", code: string
     page,
     (a) => window.__try(async () => (window.__si = await window.__si.attemptSecondFactor(a as { strategy: "totp"; code: string })).status),
     { strategy, code },
+  );
+// secondFactor with the code made just before sending (after the pacing wait), for codes tied to a 30 s step.
+const secondFactorAt = (page: Page, code: () => Promise<string>) =>
+  fapiAt(
+    page,
+    (a) => window.__try(async () => (window.__si = await window.__si.attemptSecondFactor(a as { strategy: "totp"; code: string })).status),
+    async () => ({ strategy: "totp", code: await code() }),
   );
 // The verification's own expiry, in seconds from now, as Clerk returned it.
 const prepareReset = (page: Page) =>
@@ -157,23 +169,27 @@ async function clerkClockSkewMs(): Promise<number> {
 
 test("6.5.5: Clerk accepts TOTP codes from neighbouring 30 s steps", async ({ browser }) => {
   test.setTimeout(240_000);
-  expect(Math.abs(await clerkClockSkewMs())).toBeLessThan(3_000);
-  const seen: Record<string, unknown> = {};
+  const skewMs = await clerkClockSkewMs();
+  expect(Math.abs(skewMs)).toBeLessThan(3_000);
+  const seen: Record<string, unknown> = { skewS: Math.round(skewMs / 1000) };
   // A user and a context per offset: an accepted code is then never a reused one, and its session stays apart.
   for (const offset of [-2, 2, 1, -1, 0]) {
     const u = await probeUser("totpwindow");
     const page = await probePage(browser);
     expect(outcome(await passwordSignIn(page, u.email, u.password))).toBe("needs_second_factor");
-    const s = await stepWithRoom(10_000); // the next call waits up to 4 s for pacing, then needs time to land
-    seen[`step ${offset}`] = outcome(await secondFactor(page, "totp", totpAtStep(u.secret, s + offset)));
+    // Sent at least 4 s into a step and 6 s before its end: with Clerk's clock within 3 s of ours, Clerk is in the
+    // same step when the code arrives.
+    seen[`step ${offset}`] = outcome(await secondFactorAt(page, async () => totpAtStep(u.secret, (await stepInWindow(4_000, 6_000)) + offset)));
     await page.context().close();
   }
   record("6.5.5", seen);
   expect(seen).toEqual({
+    skewS: expect.any(Number),
     "step -2": "refused:form_code_incorrect",
     "step 2": "refused:form_code_incorrect",
     "step 1": "complete",
-    // Observed shortfall (6.5.5): the previous step's code is accepted, so a code lives up to 90 s, not 30 s.
+    // Observed shortfall (6.5.5): the previous and the next step's codes are accepted, so a code is accepted for up to
+    // 90 s (from the step before its own to the step after), not 30 s.
     "step -1": "complete",
     "step 0": "complete", // positive control
   });
@@ -330,14 +346,14 @@ async function wrongCodes(tryCode: (code: string) => Promise<string>, resend: ()
 // Wrong tries per code: the answers between two verification_failed.
 const runs = (seen: string[]) => seen.join(" ").split("refused:verification_failed").map((run) => run.trim().split(/\s+/).filter(Boolean).length);
 
-test("6.6.3: a code takes three wrong tries; wrong sign-in codes lock the account, wrong reverification codes don't", async ({ browser }) => {
-  test.setTimeout(480_000);
-  const u = await probeUser("lockout"); // locked for an hour by this test, then deleted
-  const page = await probePage(browser);
-  expect(await probeSignIn(page, u)).toEqual(ACTIVE);
-  const start = () => fapi(page, () => window.__try(async () => (await window.Clerk.session!.startVerification({ level: "first_factor" })).status), null);
-  const prepare = () =>
-    fapi(
+// Clerk's reverification (the account page's step-up) by email code, one request per call. `send` is fapi (paced, a 429
+// retried) or unpaced (each call sent at once, a 429 returned as is).
+type Send = <A, V>(page: Page, fn: (a: A) => Promise<Tried<V>>, arg: A) => Promise<Tried<V>>;
+const unpaced: Send = (page, fn, arg) => page.evaluate(fn as (a: unknown) => Promise<Tried<never>>, arg);
+const reverification = (send: Send, page: Page) => ({
+  start: () => send(page, () => window.__try(async () => (await window.Clerk.session!.startVerification({ level: "first_factor" })).status), null),
+  prepare: () =>
+    send(
       page,
       () =>
         window.__try(async () => {
@@ -348,23 +364,48 @@ test("6.6.3: a code takes three wrong tries; wrong sign-in codes lock the accoun
           return v.status;
         }),
       null,
-    );
-  // Reverification by email code also sets a new password: Clerk takes the code only together with one.
-  const attempt = (code: string, password = ascii(32)) =>
-    fapi(
+    ),
+  // Clerk's type requires a new password with the code; `password: null` leaves it out, to see what Clerk does then.
+  attempt: (code: string, password: string | null) =>
+    send(
       page,
       (a) =>
-        window.__try(async () => (await window.Clerk.session!.attemptFirstFactorVerification({ strategy: "reset_password_email_code", ...a })).status),
+        window.__try(
+          async () =>
+            (
+              await window.Clerk.session!.attemptFirstFactorVerification(
+                (a.password === null ? { strategy: "reset_password_email_code", code: a.code } : { strategy: "reset_password_email_code", ...a }) as {
+                  strategy: "reset_password_email_code";
+                  code: string;
+                  password: string;
+                },
+              )
+            ).status,
+        ),
       { code, password },
-    );
+    ),
+});
 
-  // Reverification (Clerk's account-page step-up). Positive control: the right code is accepted.
+test("6.6.3: a code takes three wrong tries; wrong sign-in codes lock the account, wrong reverification codes don't", async ({ browser }) => {
+  test.setTimeout(480_000);
+  const u = await probeUser("lockout"); // locked for an hour by this test, then deleted
+  const page = await probePage(browser);
+  expect(await probeSignIn(page, u)).toEqual(ACTIVE);
+  const { start, prepare, attempt } = reverification(fapi, page);
+
+  // Reverification. Positive control: the right code with a new password is accepted. Before it, the right code
+  // without a password shows that the code only counts together with one.
   u.password = ascii(32);
-  const reverifyControl = { start: outcome(await start()), prepare: outcome(await prepare()), right: outcome(await attempt(TEST_CODE, u.password)) };
+  const reverifyControl = {
+    start: outcome(await start()),
+    prepare: outcome(await prepare()),
+    noPassword: outcome(await attempt(TEST_CODE, null)),
+    right: outcome(await attempt(TEST_CODE, u.password)),
+  };
   await start();
   await prepare();
   // Eleven checked wrong codes: one more than the lockout's ten.
-  const reverifyWrong = await wrongCodes(async (c) => String(outcome(await attempt(c))), async () => {
+  const reverifyWrong = await wrongCodes(async (c) => String(outcome(await attempt(c, ascii(32)))), async () => {
     await start();
     await prepare();
   }, 11);
@@ -381,7 +422,7 @@ test("6.6.3: a code takes three wrong tries; wrong sign-in codes lock the accoun
   const afterSignIn = { locked: (await clerkApi().users.getUser(u.id)).locked, signIn: outcome(await passwordSignIn(last, u.email, u.password)) };
   record("6.6.3", { reverifyControl, reverifyWrong, afterReverify, signInControl, signInWrong, afterSignIn });
 
-  expect(reverifyControl).toEqual({ start: "needs_first_factor", prepare: "needs_first_factor", right: "complete" });
+  expect(reverifyControl).toEqual({ start: "needs_first_factor", prepare: "needs_first_factor", noPassword: NO_PASSWORD, right: "complete" });
   expect(signInControl).toEqual({ identify: "needs_first_factor", prepare: { status: "unverified", expiresInS: expect.any(Number) }, right: "needs_new_password" });
   const checked = (seen: string[]) => seen.filter((r) => r.startsWith("refused:form_code_incorrect")).length;
   // Reverification: each code takes three wrong tries, then answers verification_failed and a new code must be sent.
@@ -390,13 +431,74 @@ test("6.6.3: a code takes three wrong tries; wrong sign-in codes lock the accoun
   expect(checked(reverifyWrong)).toBe(11);
   expect(reverifyWrong.filter((r) => r.includes("account_lockout_warning"))).toEqual([]);
   expect(afterReverify).toEqual({ locked: false, signIn: "needs_second_factor" });
-  // Sign-in: ten checked wrong codes, the last ones with a lockout warning, then the account is locked and even the
-  // right password is refused.
+  // Sign-in: the first two codes take three wrong tries each; ten checked wrong codes in all, the last ones with a
+  // lockout warning, then the account is locked and even the right password is refused.
+  expect(runs(signInWrong).slice(0, 2)).toEqual([3, 3]);
   expect(checked(signInWrong)).toBe(10);
   expect(signInWrong.filter((r) => r.includes("account_lockout_warning")).length).toBeGreaterThan(0);
   expect(signInWrong.at(-1)).toBe("refused:user_locked");
   expect(afterSignIn).toEqual({ locked: true, signIn: "refused:user_locked" });
   for (const p of [page, other, signInPage, last]) await p.context().close();
+});
+
+// Opt-in: every run shares this machine's IP with Clerk, so this one runs alone (no other Playwright or integration run
+// active), with LENDLOOP_PROBE_BURST=1. It looks for a time-based limit on reverification codes, which the paced test
+// above can't see: wrong codes and the new codes they need, sent back to back, until the first 429 or 30 requests.
+// Run once, alone, on 2026-12-04: start, prepare and three wrong codes went through, and the fourth attempt drew a 429,
+// 6 s in (sessions.md, Clerk probes (C9)).
+test("6.6.3 burst (opt-in, run alone): unpaced wrong reverification codes and resends, to the first 429 or 30 requests", async ({ browser }) => {
+  test.skip(process.env.LENDLOOP_PROBE_BURST !== "1", "opt-in: set LENDLOOP_PROBE_BURST=1 and run it alone");
+  test.setTimeout(180_000);
+  const u = await probeUser("burst"); // its own user, deleted afterwards
+  const page = await probePage(browser);
+  expect(await probeSignIn(page, u)).toEqual(ACTIVE);
+  const fast = reverification(unpaced, page);
+  const requests: string[] = [];
+  const send = async (label: string, call: () => Promise<Tried<unknown>>) => {
+    const r = await call();
+    requests.push(`${label} ${r.ok ? "ok" : r.status === 429 ? "429" : `refused:${r.codes.join(",")}`}`);
+    return r;
+  };
+  const limited = (r: Tried<unknown>) => !r.ok && r.status === 429;
+  const started = Date.now();
+  let needCode = true;
+  let i = 0;
+  while (requests.length < 30) {
+    if (needCode) {
+      const begun = await send("start", fast.start);
+      if (limited(begun) || !begun.ok) break; // a 429, or a refusal for another reason: either is in the record
+      const sent = await send("prepare", fast.prepare);
+      if (limited(sent) || !sent.ok) break;
+      needCode = false;
+    } else {
+      const r = await send("attempt", () => fast.attempt(WRONG_CODES[i++ % WRONG_CODES.length], ascii(32)));
+      if (limited(r) || r.ok) break;
+      if (r.codes.includes("verification_failed")) needCode = true;
+      else if (!r.codes.includes("form_code_incorrect")) break;
+    }
+  }
+  const at429 = requests.findIndex((x) => x.endsWith(" 429"));
+  const first429 = at429 === -1 ? null : at429 + 1;
+  const burst = {
+    requests: requests.length,
+    checkedWrongCodes: requests.filter((x) => x === "attempt refused:form_code_incorrect").length,
+    elapsedMs: Date.now() - started,
+    first429,
+  };
+  // Positive control, paced and after Clerk's window: the right code with a new password still completes.
+  if (first429 !== null) await new Promise((r) => setTimeout(r, 11_000));
+  const ctl = reverification(fapi, page);
+  u.password = ascii(32);
+  const control = { start: outcome(await ctl.start()), prepare: outcome(await ctl.prepare()), right: outcome(await ctl.attempt(TEST_CODE, u.password)) };
+  const locked = (await clerkApi().users.getUser(u.id)).locked;
+  record("6.6.3 burst", { burst, requests, control, locked });
+  // Every answer is a refused wrong code, a used-up code, a new code sent, or the 429 that ends the burst.
+  const known = /^(attempt refused:form_code_incorrect|attempt refused:verification_failed|start ok|prepare ok|(start|prepare|attempt) 429)$/;
+  expect(requests.filter((x) => !known.test(x))).toEqual([]);
+  if (first429 === null) expect(burst.requests).toBe(30);
+  expect(control).toEqual({ start: "needs_first_factor", prepare: "needs_first_factor", right: "complete" });
+  expect(locked).toBe(false);
+  await page.context().close();
 });
 
 test("6.3.8: what Bulk enumeration protection reveals about an address", async ({ browser }) => {
@@ -441,7 +543,6 @@ test("7.2.4: each sign-in makes a new session, but reverification keeps the same
   expect(await probeSignIn(page, u)).toEqual(ACTIVE);
   const devAfter = await devBrowser();
   const sid1 = await page.evaluate(() => window.Clerk.session!.id);
-  const before = await tokenOf(page);
 
   // Re-authentication: Clerk's reverification with the password (positive control: it completes).
   const started = outcome(await fapi(page, () => window.__try(async () => (await window.Clerk.session!.startVerification({ level: "first_factor" })).status), null));
@@ -453,10 +554,10 @@ test("7.2.4: each sign-in makes a new session, but reverification keeps the same
     ),
   );
   const after = await tokenOf(page);
+  // The session id, from the client and from a token minted after the reverification. Read as "the session token" of
+  // ASVS 7.2.4: the JWTs themselves are re-minted about every 50 s anyway, and Convex checks each one statelessly until
+  // its exp (the 60 s residual of 7.4.1), so a JWT minted before tells nothing about re-authentication.
   const sameSessionAfterReverification = (await page.evaluate(() => window.Clerk.session!.id)) === sid1 && jwtClaims(after).sid === sid1;
-  // The token from before re-authentication still reaches Convex: NOT_PROVISIONED means it authenticated (the probe user
-  // has no users row); a refused token gets UNAUTHENTICATED.
-  const tokenBeforeStillAccepted = (await deniedCode(convexAs(before).query(api.users.me, {}))) === "NOT_PROVISIONED";
 
   // Sign out and in again in the same browser: a new session, and the old one is gone.
   const signedOut = page.waitForResponse((r) => r.request().isNavigationRequest() && new URL(r.url()).pathname === "/signed-out");
@@ -470,7 +571,6 @@ test("7.2.4: each sign-in makes a new session, but reverification keeps the same
     started,
     reverified,
     sameSessionAfterReverification,
-    tokenBeforeStillAccepted,
     devBrowserChangedAtSignIn: devBefore !== devAfter,
     newSessionAtSignIn: sid2 !== sid1,
     oldSessionStatus: (await clerkApi().sessions.getSession(sid1)).status,
@@ -479,9 +579,8 @@ test("7.2.4: each sign-in makes a new session, but reverification keeps the same
   expect(seen).toEqual({
     started: "needs_first_factor",
     reverified: "complete",
-    // Observed shortfall (7.2.4): re-authentication keeps the session, and the token minted before it stays valid.
+    // Observed shortfall (7.2.4): re-authentication keeps the same session.
     sameSessionAfterReverification: true,
-    tokenBeforeStillAccepted: true,
     devBrowserChangedAtSignIn: false,
     newSessionAtSignIn: true,
     oldSessionStatus: "removed",
@@ -490,34 +589,63 @@ test("7.2.4: each sign-in makes a new session, but reverification keeps the same
 });
 
 test("3.3.5: Clerk's cookies stay under 4096 bytes with the name and email claims at their longest", async ({ browser }) => {
-  test.setTimeout(120_000);
-  // Clerk's caps, observed through the Backend API on 2026-12-04: first_name 256 bytes, email address 254 characters.
-  // '<' and '&' are the worst case for size: Clerk's JSON writes each as a six-byte \u escape.
+  test.setTimeout(180_000);
   const tag = Date.now().toString(36);
-  const local = `${PROBE_PREFIX}${tag}`.padEnd(64 - "+clerk_test".length, "&") + "+clerk_test";
-  const labels = 254 - local.length - 1 - ".example.com".length;
-  const domain = [...Array(Math.ceil(labels / 64))].map((_, i, all) => "d".repeat(i < all.length - 1 ? 63 : labels - 64 * (all.length - 1))).join(".");
-  const email = `${local}@${domain}.example.com`;
-  const firstName = "<".repeat(256);
-  expect([email.length, Buffer.byteLength(firstName)]).toEqual([254, 256]);
-  await expect(clerkApi().users.createUser({ emailAddress: [`${PROBE_PREFIX}over-${tag}+clerk_test@example.com`], firstName: firstName + "<" })).rejects.toMatchObject({
-    errors: [{ code: "form_param_max_length_exceeded" }],
+  // A +clerk_test address of exactly `length` characters: a 64-character local part padded with '&', then 63-character
+  // labels under example.com.
+  const address = (label: string, length: number) => {
+    const local = `${PROBE_PREFIX}${label}-${tag}`.padEnd(64 - "+clerk_test".length, "&") + "+clerk_test";
+    const labels: string[] = [];
+    for (let left = length - local.length - "@".length - ".example.com".length; left > 0; left -= 64) labels.push("d".repeat(Math.min(63, left)));
+    const email = `${local}@${labels.join(".")}.example.com`;
+    expect(email.length).toBe(length);
+    return email;
+  };
+  // Clerk's caps, read from its Backend API. A request it ever accepts is tracked, so its user is deleted too.
+  const create = async (params: { emailAddress: string[]; firstName: string }) => {
+    try {
+      trackProbeUser((await clerkApi().users.createUser({ password: ascii(32), ...params })).id);
+      return "created";
+    } catch (e) {
+      return `refused:${((e as { errors?: { code?: string }[] }).errors ?? []).map((x) => x.code).join(",")}`;
+    }
+  };
+  const caps = {
+    name257Ascii: await create({ emailAddress: [`${PROBE_PREFIX}cap1-${tag}+clerk_test@example.com`], firstName: "<".repeat(257) }),
+    // 65 four-byte characters: 260 bytes, though only 65 code points or 130 UTF-16 units. 64 of them are used below.
+    name65FourByte: await create({ emailAddress: [`${PROBE_PREFIX}cap2-${tag}+clerk_test@example.com`], firstName: "\u{1D538}".repeat(65) }),
+    email255: await create({ emailAddress: [address("cap3", 255)], firstName: "x" }),
+  };
+  expect(caps).toEqual({
+    name257Ascii: "refused:form_param_max_length_exceeded",
+    name65FourByte: "refused:form_param_max_length_exceeded", // so the name cap counts UTF-8 bytes: 256
+    email255: "refused:form_param_format_invalid", // the address cap: 254 characters
   });
-  const u = await probeUser("cookie", { firstName, email });
-  const page = await probePage(browser);
-  expect(await probeSignIn(page, u)).toEqual(ACTIVE);
-  // Positive control: the cookie the app reads carries both claims at full length.
-  await expect
-    .poll(async () => {
-      const s = (await page.context().cookies()).find((c) => c.name === "__session")?.value;
-      return s ? jwtClaims(s).name === firstName && jwtClaims(s).email === email : false;
-    })
-    .toBe(true);
-  const sizes = (await page.context().cookies("http://localhost:3000")).map((c) => ({ name: c.name, bytes: Buffer.byteLength(c.name) + Buffer.byteLength(c.value) }));
-  const largest = sizes.reduce((a, b) => (b.bytes > a.bytes ? b : a));
-  record("3.3.5", { largest, cookies: sizes.length });
-  expect(largest.bytes).toBeLessThanOrEqual(4096);
-  await page.context().close();
+
+  // Two users at both caps, in the characters a JSON encoder writes longest: '<' and '&' if it escapes HTML characters
+  // (six bytes each), four-byte characters if it escapes non-ASCII (twelve bytes each, a surrogate pair).
+  const largest: Record<string, { name: string; bytes: number }> = {};
+  for (const [label, firstName] of [
+    ["lt", "<".repeat(256)],
+    ["astral", "\u{1D538}".repeat(64)],
+  ]) {
+    const email = address(label, 254);
+    const u = await probeUser(label, { firstName, email });
+    const page = await probePage(browser);
+    expect(await probeSignIn(page, u)).toEqual(ACTIVE);
+    // Positive control: the cookie the app reads carries both claims in full.
+    await expect
+      .poll(async () => {
+        const s = (await page.context().cookies()).find((c) => c.name === "__session")?.value;
+        return s ? jwtClaims(s).name === firstName && jwtClaims(s).email === email : false;
+      })
+      .toBe(true);
+    const sizes = (await page.context().cookies("http://localhost:3000")).map((c) => ({ name: c.name, bytes: Buffer.byteLength(c.name) + Buffer.byteLength(c.value) }));
+    largest[label] = sizes.reduce((x, y) => (y.bytes > x.bytes ? y : x));
+    await page.context().close();
+  }
+  record("3.3.5", { caps, largest });
+  for (const l of Object.values(largest)) expect(l.bytes).toBeLessThanOrEqual(4096);
 });
 
 test("6.4.4: the operator's MFA reset removes the factors, ends the sessions and makes the user enrol again", async ({ browser }) => {
@@ -615,34 +743,99 @@ test("6.2.6 and 6.2.7: the hosted password field is masked, can be shown, takes 
   await page.context().close();
 });
 
-test("10.1.2 and 10.2.1: Google sign-in starts with a fresh state, but with no PKCE challenge and no nonce", async ({ browser }) => {
-  test.setTimeout(120_000);
-  const starts: URLSearchParams[] = [];
-  for (let i = 0; i < 2; i++) {
-    const page = await probePage(browser);
-    // Caught and aborted: the request never reaches Google, and nothing signs in there.
-    let google: URL | null = null;
-    await page.context().route(/^https:\/\/accounts\.google\.com\//, async (route) => {
-      google = new URL(route.request().url());
-      await route.abort();
-    });
-    await hostedSignIn(page);
-    await page.locator(".cl-socialButtons").getByRole("button", { name: /google/i }).click();
-    await expect.poll(() => google !== null).toBe(true);
-    starts.push((google as unknown as URL).searchParams);
-    await page.context().close();
-  }
-  // Parameter names and lengths only: the state is a live sign-in's.
-  const shape = starts.map((p) => ({
+test("6.2.6: the hosted sign-up password field is masked too, and can be shown", async ({ browser }) => {
+  test.setTimeout(60_000);
+  const page = await probePage(browser);
+  await page.evaluate(() => void window.Clerk.redirectToSignUp({ signUpForceRedirectUrl: "/" }));
+  await page.waitForURL((url) => url.hostname.endsWith(".accounts.dev") && url.pathname.includes("sign-up"));
+  const field = page.locator("input[name=password]");
+  await expect(field).toBeVisible();
+  const seen: Record<string, unknown> = { type: await field.getAttribute("type") };
+  await page.getByRole("button", { name: /show password/i }).click();
+  seen.shown = await field.getAttribute("type");
+  await page.getByRole("button", { name: /hide password/i }).click();
+  seen.hiddenAgain = await field.getAttribute("type");
+  record("6.2.6 sign-up", seen);
+  // Nothing is submitted, so no sign-up is created.
+  expect(seen).toEqual({ type: "password", shown: "text", hiddenAgain: "password" });
+  await page.context().close();
+});
+
+// Starts Google sign-in from the hosted page and returns the authorization request's parameters. The request to Google
+// is caught and aborted: it never reaches Google, and nothing signs in there.
+async function startGoogle(page: Page): Promise<URLSearchParams> {
+  let google: URL | null = null;
+  await page.context().route(/^https:\/\/accounts\.google\.com\//, async (route) => {
+    google = new URL(route.request().url());
+    await route.abort();
+  });
+  await hostedSignIn(page);
+  await page.locator(".cl-socialButtons").getByRole("button", { name: /google/i }).click();
+  await expect.poll(() => google !== null).toBe(true);
+  return (google as unknown as URL).searchParams;
+}
+
+// Presents a state and a junk code at Clerk's callback, as Google's redirect would, from `page`'s browser. Records each
+// hop's status and Clerk's err_code, then stops before Clerk's hosted sso-callback page, which would reset the sign-in.
+async function presentCallback(page: Page, auth: URLSearchParams, state: string): Promise<string[]> {
+  const hops: string[] = [];
+  await page.context().route(/^https:\/\/accounts\.google\.com\//, (route) => route.abort());
+  await page.context().route(/\/sso-callback/, (route) => route.abort());
+  const onResponse = (r: Response) => {
+    const u = new URL(r.url());
+    if (r.request().isNavigationRequest() && u.pathname.endsWith("/oauth_callback")) hops.push(`${r.status()} ${u.searchParams.get("err_code") ?? ""}`.trim());
+  };
+  page.on("response", onResponse);
+  const callback = new URL(auth.get("redirect_uri")!);
+  callback.search = new URLSearchParams({ state, code: "4/junk-code-for-a-probe", scope: auth.get("scope") ?? "" }).toString();
+  await page.goto(callback.toString()).catch(() => null); // the aborted sso-callback hop ends the navigation
+  page.off("response", onResponse);
+  return hops;
+}
+
+// The browser's own Clerk sign-in, read from the app: its first-factor strategy and that verification's error code.
+async function clientSignIn(page: Page) {
+  await openApp(page);
+  return page.evaluate(async () => {
+    const c = window.Clerk.client!;
+    if (!c.signIn.id) return { signIn: "none", session: window.Clerk.session?.status ?? null };
+    await c.signIn.reload();
+    const v = c.signIn.firstFactorVerification;
+    return { strategy: v.strategy, error: v.error?.code ?? null, session: window.Clerk.session?.status ?? null };
+  });
+}
+
+test("10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and lands only in the browser that started it; no PKCE or nonce", async ({
+  browser,
+}) => {
+  test.setTimeout(180_000);
+  const [starter, control, other] = [await probePage(browser), await probePage(browser), await probePage(browser)];
+  const started = await startGoogle(starter);
+  const controlStart = await startGoogle(control);
+
+  // The authorization request: names and lengths only, as the state belongs to a live sign-in.
+  const shape = [started, controlStart].map((p) => ({
     params: [...p.keys()].sort(),
     stateLength: p.get("state")?.length ?? 0,
     responseType: p.get("response_type"),
     redirectHost: new URL(p.get("redirect_uri") ?? "http://none").host,
   }));
-  const freshState = sha256(starts[0].get("state") ?? "") !== sha256(starts[1].get("state") ?? "");
-  record("10.1.2 10.2.1", { shape, freshState });
-  // Observed on Clerk's shared development credentials: a 40-character state, new each time, and a code flow; no
-  // code_challenge (PKCE) and no nonce. Whether Clerk's callback checks the state can't be seen without a Google sign-in.
+  const freshState = sha256(started.get("state") ?? "") !== sha256(controlStart.get("state") ?? "");
+
+  // Control: a browser presents its own state with a junk code. Clerk exchanges the code for that sign-in, and the
+  // exchange error lands there.
+  const own = { hops: await presentCallback(control, controlStart, controlStart.get("state")!), signIn: await clientSignIn(control) };
+  // Forged: another browser presents the starter's state. That browser gets no sign-in; the starter's sign-in gets the
+  // exchange error, so the state is tied to the sign-in of the browser that started it. Observed shortfall (10.1.2): the
+  // callback doesn't check which browser presents the state, so a code from another browser is exchanged for that sign-in.
+  const forged = { hops: await presentCallback(other, started, started.get("state")!), presenter: await clientSignIn(other), starter: await clientSignIn(starter) };
+  // A used state and an unknown one are refused at the callback.
+  const reused = await presentCallback(starter, started, started.get("state")!);
+  const unknown = await presentCallback(other, started, randomBytes(30).toString("base64url").slice(0, 40));
+  record("10.1.2 10.2.1", { shape, freshState, own, forged, reused, unknown });
+
+  // Observed on Clerk's shared development credentials: a 40-character state, new each time, in a code flow, with no
+  // code_challenge (PKCE) and no nonce. ASVS asks for PKCE only where the state isn't checked.
   for (const s of shape) {
     expect(s).toMatchObject({ stateLength: 40, responseType: "code", redirectHost: "clerk.shared.lcl.dev" });
     expect(s.params).toContain("state");
@@ -650,4 +843,14 @@ test("10.1.2 and 10.2.1: Google sign-in starts with a fresh state, but with no P
     expect(s.params).not.toContain("nonce");
   }
   expect(freshState).toBe(true);
+  expect(own).toEqual({ hops: ["303"], signIn: { strategy: "oauth_google", error: "oauth_token_exchange_error", session: null } });
+  expect(forged).toEqual({
+    hops: ["303"],
+    presenter: { signIn: "none", session: null },
+    starter: { strategy: "oauth_google", error: "oauth_token_exchange_error", session: null },
+  });
+  // Clerk's shared callback first redirects to itself, then refuses.
+  expect(reused).toEqual(["301", "403 authorization_invalid"]);
+  expect(unknown).toEqual(["301", "403 authorization_invalid"]);
+  for (const p of [starter, control, other]) await p.context().close();
 });

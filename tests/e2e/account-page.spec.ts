@@ -15,6 +15,18 @@ const newPassword = () => randomBytes(24).toString("base64url");
 const outcome = <V>(r: Tried<V>) => (r.ok ? r.v : `refused:${r.codes.join(",")}`);
 const record = (probe: string, seen: unknown) => console.log(`clerk-probe ${probe} ${JSON.stringify(seen)}`);
 const sessionStatus = async (sid: string) => (await clerkApi().sessions.getSession(sid)).status;
+// Whether the Backend API still mints a token for the session: "minted", or the HTTP status of the refusal. The token
+// itself is never returned, so no assertion can print it.
+const tokenFor = async (sid: string) => {
+  try {
+    await clerkApi().sessions.getToken(sid);
+    return "minted";
+  } catch (e) {
+    return (e as { status?: number }).status ?? "error";
+  }
+};
+// The offer to end other sessions, by its text. The password-change test shows it matches Clerk's wording.
+const OFFER = /sign out of (all )?other (devices|sessions)/i;
 const passwordSignIn = (page: Page, identifier: string, password: string) =>
   fapi(page, (a) => window.__try(async () => (window.__si = await window.Clerk.client!.signIn.create(a)).status), { identifier, password });
 
@@ -57,8 +69,7 @@ test("7.5.2: the account page lists the user's active sessions, and signing one 
   record("7.5.2", seen);
   expect(seen).toEqual({ other: "revoked", current: "active" });
   // The ended session gets no new token; the current one still does (control).
-  await expect(clerkApi().sessions.getToken(thereSid)).rejects.toMatchObject({ status: 404 });
-  expect((await clerkApi().sessions.getToken(hereSid)).jwt).toBeTruthy();
+  expect({ other: await tokenFor(thereSid), current: await tokenFor(hereSid) }).toEqual({ other: 404, current: "minted" });
   expect(await flushedCspViolations(here)).toEqual([]);
   await here.context().close();
   await there.context().close();
@@ -78,6 +89,7 @@ test("7.4.3: changing the password offers to sign out of other devices, checked 
     // 6.2.3: Clerk shows a current-password field only while reverification is off (PasswordForm source).
     currentPasswordShown: await field("currentPassword").count(),
     signOutOthersChecked: await field("signOutOfOtherSessions").isChecked(),
+    offerText: (await form.getByText(OFFER).count()) > 0, // the detector the MFA test relies on, on Clerk's real wording
   };
   const password = newPassword();
   await field("newPassword").fill(password);
@@ -89,7 +101,7 @@ test("7.4.3: changing the password offers to sign out of other devices, checked 
   const fresh = await probePage(browser);
   const signIns = { newPassword: outcome(await passwordSignIn(fresh, u.email, password)), oldPassword: outcome(await passwordSignIn(fresh, u.email, u.password)) };
   record("7.4.3 password change", { fields, sessions, signIns });
-  expect(fields).toEqual({ newPassword: "password", confirmPassword: "password", currentPasswordShown: 0, signOutOthersChecked: true });
+  expect(fields).toEqual({ newPassword: "password", confirmPassword: "password", currentPasswordShown: 0, signOutOthersChecked: true, offerText: true });
   expect(sessions).toEqual({ other: "ended", current: "active" });
   expect(signIns).toEqual({ newPassword: "needs_second_factor", oldPassword: "refused:form_password_incorrect" });
   expect(await flushedCspViolations(here)).toEqual([]);
@@ -155,7 +167,8 @@ test("7.4.3: adding backup codes (an MFA change) offers no sign-out of other dev
   await here.getByRole("menuitem", { name: /backup code/i }).click();
   const finish = here.locator(".cl-userProfile-root").getByRole("button", { name: /finish/i });
   await expect(finish).toBeVisible();
-  const offer = () => here.getByText(/sign out of (all )?other (devices|sessions)/i).count();
+  // Both detectors: the offer's text, and the checkbox the password forms use.
+  const offer = async () => ({ text: await here.getByText(OFFER).count(), checkbox: await here.locator("input[name=signOutOfOtherSessions]").count() });
   const offered = { withCodes: await offer() };
   await finish.click();
   await expect(finish).toHaveCount(0);
@@ -163,7 +176,8 @@ test("7.4.3: adding backup codes (an MFA change) offers no sign-out of other dev
   const seen = { offered: { ...offered, afterFinish: await offer() }, other: await sessionStatus(thereSid) };
   record("7.4.3 mfa change", seen);
   // Observed shortfall (7.4.3): no offer to end other sessions after an MFA change; the other device stays signed in.
-  expect(seen).toEqual({ offered: { withCodes: 0, afterFinish: 0 }, other: "active" });
+  const none = { text: 0, checkbox: 0 };
+  expect(seen).toEqual({ offered: { withCodes: none, afterFinish: none }, other: "active" });
   expect(await flushedCspViolations(here)).toEqual([]);
   await here.context().close();
   await there.context().close();

@@ -464,7 +464,7 @@ export const MATRIX: Record<string, Row> = {
   "3.3.5": {
     status: "inherited",
     reason:
-      "LendLoop writes no cookie; Clerk's largest on its origin, __session, measured 3,548 bytes (name plus value) with the name and email claims at Clerk's caps, in the characters its JSON encodes longest (E2E probe, 2026-12-04), so under 4096.",
+      "LendLoop writes no cookie; with the name and email claims at Clerk's caps (256 bytes, 254 characters, both asserted), in the characters JSON escapes longest, Clerk's largest cookie on its origin, __session, measured 3,528 bytes (E2E probe, 2026-12-04), under 4096.",
     evidence: [`${PROBES}#3.3.5: Clerk's cookies stay under 4096 bytes`, C9],
   },
   "3.4.1": {
@@ -842,10 +842,12 @@ export const MATRIX: Record<string, Row> = {
   "6.2.6": {
     status: "inherited",
     reason:
-      "Clerk's hosted sign-in password field is type=password and its Show button turns it to text and back (E2E probe of the running build, 2026-12-04); the account page's new-password and confirm fields are type=password too.",
+      "Clerk's hosted sign-in and sign-up password fields are type=password with a Show button that turns them to text and back, and the account page's and reset's password fields are type=password (E2E probes, 2026-12-04); the reverification field is inferred.",
     evidence: [
       `${PROBES}#6.2.6 and 6.2.7: the hosted password field is masked`,
+      `${PROBES}#6.2.6: the hosted sign-up password field is masked too`,
       `${ACCOUNT_PAGE}#newPassword: "password"`,
+      `${ACCOUNT_PAGE}#fields: { password: "password", confirmPassword: "password"`,
       C9,
     ],
   },
@@ -963,7 +965,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "At Bulk, Clerk answers known and unknown addresses differently at sign-in, after a wrong password and at sign-up, so reset too (E2E probe, 2026-12-04); keeping Bulk is accepted by owner decision 2026-12-03 (D8); timing was not measured; production note.",
+      "At Bulk, Clerk answers known and unknown addresses differently at sign-in, after a wrong password and at sign-up, so reset too (inferred) (E2E probe, 2026-12-04); keeping Bulk is accepted by owner decision 2026-12-03 (D8); timing was not measured; production note.",
     evidence: [
       `${PROBES}#6.3.8: what Bulk enumeration protection reveals about an address`,
       CLERK_ENUMERATION,
@@ -1019,7 +1021,7 @@ export const MATRIX: Record<string, Row> = {
   "6.5.1": {
     status: "inherited",
     reason:
-      "Each is usable once (E2E probes, 2026-12-04): a used TOTP code is refused in its own step and the next, a used backup code is refused while another still works, and a used email code is refused by its verification.",
+      "Each is usable once (E2E probes, 2026-12-04): a used TOTP code is refused in its own step and the next, a used backup code is refused while another works, and a used email code is refused by its verification; reuse on a later request is 6.6.2's blind spot.",
     evidence: [
       `${PROBES}#6.5.1: a TOTP code is accepted once`,
       `${PROBES}#6.5.1 and 6.5.4: backup codes are single-use`,
@@ -1044,7 +1046,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Clerk's backup codes are 8 lower-case letters and digits, about 41 bits if drawn uniformly (inferred), and its email codes 6 digits, but test addresses get a fixed code and neither generator can be observed from this repo; production note.",
+      "Clerk's backup codes are 8 lower-case letters and digits, about 41 bits if drawn uniformly (inferred), and its email codes 6 digits (inferred from the test code), but test addresses get a fixed code and neither generator can be observed from this repo; production note.",
     evidence: [
       `${PROBES}#6.5.1 and 6.5.4: backup codes are single-use`,
       C9,
@@ -1055,7 +1057,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Clerk accepts TOTP codes from the steps before and after the current one, so a code works for up to 90 s, not 30 s (E2E probe, 2026-12-04); email codes are issued for 600 s, within the 10-minute limit; tracked in the production note.",
+      "Clerk accepts TOTP codes from the steps before and after the current one, each sent well inside its step with clocks within 3 s, so a code works for up to 90 s, not 30 s (E2E probe, 2026-12-04); email codes are issued for 600 s; production note.",
     evidence: [
       `${PROBES}#6.5.5: Clerk accepts TOTP codes from neighbouring 30 s steps`,
       `${PROBES}#email codes are issued for 10 minutes`,
@@ -1085,21 +1087,21 @@ export const MATRIX: Record<string, Row> = {
   },
   "6.6.2": {
     status: "gap",
-    cause: "vendor",
+    cause: "unverified",
     reason:
-      "A reset code is refused by a sign-in that hasn't sent one (E2E probe, 2026-12-04), but test addresses get the same fixed code for every request, so whether a real code works only for its own request can't be seen from this repo; production note.",
+      "A reset code is refused by a sign-in that hasn't sent one (E2E probe, 2026-12-04); whether a real code works only for its own request needs a real mailbox, which this project's +clerk_test-only rule rules out here; a pre-launch check in the production note.",
     evidence: [
       `${PROBES}#email codes are issued for 10 minutes, and a used code is not accepted again`,
       C9,
     ],
   },
   "6.6.3": {
-    status: "gap",
-    cause: "vendor",
+    status: "inherited",
     reason:
-      "Each email code takes three wrong tries, and ten wrong sign-in codes lock the account for an hour, but wrong reverification codes don't count: eleven neither warned nor locked (E2E probe, 2026-12-04), so new codes allow more tries; production note.",
+      "Ten wrong sign-in codes lock the account for an hour; reverification codes don't count toward the lock, but each takes three wrong tries, and an unpaced burst of them drew a 429 at its fourth attempt, about 6 s in (E2E probes, 2026-12-04).",
     evidence: [
       `${PROBES}#6.6.3: a code takes three wrong tries`,
+      `${PROBES}#6.6.3 burst (opt-in, run alone)`,
       CLERK_LOCKOUT,
       C9,
     ],
@@ -1193,7 +1195,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Each sign-in makes a new Clerk session and sign-out removes the old one, but Clerk's reverification (re-authentication) keeps the same session, and a token minted before it still reaches Convex (E2E probe, 2026-12-04); production note.",
+      "Each sign-in makes a new Clerk session and sign-out removes the old one, but reverification (re-authentication) keeps the same session id, read here as the session token since JWTs re-mint every 50 s anyway (E2E probe, 2026-12-04); production note.",
     evidence: [
       `${PROBES}#7.2.4: each sign-in makes a new session, but reverification keeps the same one`,
       CLERK_FIXATION,
@@ -1488,22 +1490,21 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "On Clerk's shared dev credentials, Google sign-in sends a 40-character state, new each time, but no PKCE challenge or nonce (E2E probe, 2026-12-04), and whether Clerk binds the state to the browser can't be seen without a Google sign-in; production note.",
+      "PKCE and nonce absent, which ASVS doesn't require when state is checked; Clerk's 40-character state is fresh, single-use and checked, but on the shared dev credentials a state presented from another browser is still exchanged for the sign-in that made it (E2E probe, 2026-12-04); production note.",
     evidence: [
-      `${PROBES}#10.1.2 and 10.2.1: Google sign-in starts with a fresh state`,
-      CLERK_SOCIAL,
+      `${PROBES}#10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and lands only in the browser that started it`,
       C9,
+      CLERK_SOCIAL,
     ],
   },
   "10.2.1": {
-    status: "gap",
-    cause: "vendor",
+    status: "inherited",
     reason:
-      "Clerk's Google request carries a fresh 40-character state but no PKCE challenge (E2E probe, 2026-12-04, shared dev credentials), and that Clerk checks the state on return can't be seen without a Google sign-in; tracked in the production note.",
+      "PKCE and nonce absent, which ASVS doesn't require when state is checked; Clerk checks it: an unknown or used state is refused (403 authorization_invalid), and one presented from another browser acts only on the sign-in that made it (E2E probe, 2026-12-04, shared dev credentials).",
     evidence: [
-      `${PROBES}#10.1.2 and 10.2.1: Google sign-in starts with a fresh state`,
-      CLERK_SOCIAL,
+      `${PROBES}#10.1.2 and 10.2.1: Google sign-in's state is fresh, single-use and lands only in the browser that started it`,
       C9,
+      CLERK_SOCIAL,
     ],
   },
   "10.2.2": {
