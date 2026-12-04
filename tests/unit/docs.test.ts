@@ -66,6 +66,24 @@ describe("docs", () => {
     expect(hits).toEqual([]);
   });
 
+  it("(d) the README's Environment variables section names every variable the repo reads", () => {
+    const section = read("README.md").split(/^## /m).find((s) => s.startsWith("Environment variables"));
+    expect(section).toBeDefined();
+    const names = new Set<string>();
+    for (const f of [".env.example", ".env.local.example"]) for (const m of read(f).matchAll(/^([A-Z0-9_]+)=/gm)) names.add(m[1]);
+    for (const m of read("docker-compose.yml").matchAll(/\$\{([A-Z0-9_]+)/g)) names.add(m[1]);
+    const sources = ["app", "components", "lib", "convex"].flatMap((d) =>
+      readdirSync(new URL(`${d}/`, ROOT), { recursive: true, encoding: "utf8" })
+        .filter((f) => /\.(ts|tsx)$/.test(f))
+        .map((f) => `${d}/${f}`),
+    );
+    for (const f of [...sources, "proxy.ts", "next.config.ts"].filter(exists))
+      for (const m of read(f).matchAll(/process\.env\.([A-Z0-9_]+)/g)) names.add(m[1]);
+    names.delete("NODE_ENV");
+    expect(names.size).toBeGreaterThan(15);
+    expect([...names].filter((n) => !section!.includes(`\`${n}\``))).toEqual([]);
+  });
+
   // Controls: the checker's own rules, so a check that passes is not vacuous.
   it.each([
     ["convex/lib/validation.ts:12", "cite a symbol, not a line"],
