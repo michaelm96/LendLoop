@@ -6,7 +6,7 @@
 import { test as base, errors, expect, type Page } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
-import { NOREPLY, addressesIn, clearMail, compose, convexImport, convexRun, mailStays, mailTo, message, n8nReady, outboxFor, restore, runOverdue, until, waitForMail } from "../integration/helpers";
+import { NOREPLY, addressesIn, clearMail, compose, convexData, convexImport, convexRun, mailStays, mailTo, message, n8nReady, outboxFor, restore, runOverdue, until, waitForMail, type Reminder } from "../integration/helpers";
 import { testStackProblem } from "../test-stack";
 import { convexAs, cspViolations, openApp, readRun, runUser, statePath, tokenOf, type Role } from "./harness";
 
@@ -216,15 +216,18 @@ test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests
   if (lenderId === undefined || borrowerId === undefined) throw new Error("global-setup recorded no Convex id for the notify users");
   const tool = await lenderTool(await as(LENDER), "Notify Overdue Jack");
   const borrowerPage = await as(BORROWER);
-  // Overdue the way tests/integration/automation.int.test.ts makes it (seedOverdueLoan): an approved loan that ended two
-  // days ago (Convex's today), imported with the test stack's admin key; here between this run's real users, so the
-  // borrower can see it.
-  convexImport("loans", [
-    { toolId: tool.id, lenderId, borrowerId, startDate: addDays(tool.today, -4), endDate: addDays(tool.today, -2), status: "approved", decidedAt: Date.now(), version: 2 },
-  ]);
-  const [loan] = await myLoans(borrowerPage, tool);
-  if (loan === undefined) throw new Error("the imported loan is not in the borrower's requests");
+  // Everything from the import on is inside the try, so the loan is closed on any failure (intermittent failure: a failure
+  // between the import and the try left an open overdue loan, reminded daily). The finally finds it by tool, as the
+  // failure may be the read that would have named it.
   try {
+    // Overdue the way tests/integration/automation.int.test.ts makes it (seedOverdueLoan): an approved loan that ended two
+    // days ago (Convex's today), imported with the test stack's admin key; here between this run's real users, so the
+    // borrower can see it.
+    convexImport("loans", [
+      { toolId: tool.id, lenderId, borrowerId, startDate: addDays(tool.today, -4), endDate: addDays(tool.today, -2), status: "approved", decidedAt: Date.now(), version: 2 },
+    ]);
+    const [loan] = await myLoans(borrowerPage, tool);
+    if (loan === undefined) throw new Error("the imported loan is not in the borrower's requests");
     // Control: the row is there and has no reminder line until the run below.
     await borrowerPage.goto("/requests");
     const row = borrowerPage.getByRole("main").getByRole("listitem").filter({ hasText: tool.name });
@@ -233,8 +236,15 @@ test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests
     const run = runOverdue(); // the real lendloopOverdue1, through its Manual Trigger
     expect([run.exitCode, run.status, run.execution, run.errorRuns]).toEqual([0, "success", undefined, []]);
     expect(run.list?.loans.map((l) => l.loanId)).toContain(loan.id);
+    // The send reached Convex as sent before the page is asked (intermittent failure: a failed send only timed out the
+    // UI wait below). A failed or stuck one fails here, naming its status.
+    const forDate = run.list!.forDate;
+    const reminders = convexData<Reminder>("reminders").filter((r) => r.loanId === loan.id && r.forDate === forDate);
+    expect(reminders.map((r) => r.status), `the reminders row for the loan on ${forDate}`).toEqual(["sent"]);
     await rowShows(borrowerPage, "/requests", tool, "Reminder sent to borrower");
   } finally {
-    convexRun("internal/admin:closeLoan", { loanId: loan.id, outcome: "returned" }); // left open, this stack would remind it daily
+    // Left open, this stack would remind it daily.
+    for (const l of convexData<{ _id: string; toolId: string; status: string }>("loans").filter((l) => l.toolId === tool.id && l.status === "approved"))
+      convexRun("internal/admin:closeLoan", { loanId: l._id, outcome: "returned" });
   }
 });

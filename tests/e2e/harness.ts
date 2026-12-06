@@ -3,7 +3,7 @@
 // Secrets live only in memory and in playwright/.auth/ (gitignored). Nothing here logs a secret, code or token.
 import assert from "node:assert/strict";
 import { createHmac, randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createClerkClient } from "@clerk/nextjs/server";
 import { clerk, setupClerkTestingToken } from "@clerk/testing/playwright";
 import { test, type Browser, type BrowserContext, type BrowserContextOptions, type Page } from "@playwright/test";
@@ -33,7 +33,7 @@ export const ROLES = [
   "signout",
 ] as const;
 export type Role = (typeof ROLES)[number];
-export type RunUser = { email: string; firstName: string; clerkId: string; secret?: string; lastStep?: number; convexId?: string };
+export type RunUser = { email: string; firstName: string; clerkId: string; secret?: string; convexId?: string };
 export type Run = { runId: string; users: Partial<Record<Role, RunUser>> };
 
 export const clerkApi = () => createClerkClient({ secretKey: process.env.CLERK_SECRET_KEY! });
@@ -82,14 +82,19 @@ assert.equal(hotp(Buffer.from("12345678901234567890"), step(1111111109_000), 8),
 assert.equal(totp(base32(Buffer.from("12345678901234567890")), 59_000), "287082");
 
 // A code is never reused for a user: setup and the test workers are separate processes, so the last-used 30 s window
-// is persisted in the run file and the caller waits for a later one.
+// is persisted and the caller waits for a later one. In a file per role, written whole by rename (intermittent failure:
+// workers signing in different roles read-modify-wrote the shared run.json, and one wrote back another role's stale
+// window, so a code was reused). No role signs in from two processes at once: each belongs to one spec file, whose tests
+// run in order, or to setup.
+const stepFile = (role: Role) => `${AUTH_DIR}/${role}.totp-step`;
 async function freshCode(role: Role): Promise<string> {
-  const run = readRun();
-  const u = run.users[role]!;
-  while (u.lastStep !== undefined && step() <= u.lastStep) await new Promise((r) => setTimeout(r, 1000));
-  u.lastStep = step();
-  writeRun(run);
-  return totp(u.secret!);
+  const u = runUser(role);
+  const last = existsSync(stepFile(role)) ? Number(readFileSync(stepFile(role), "utf8")) : undefined;
+  while (last !== undefined && step() <= last) await new Promise((r) => setTimeout(r, 1000));
+  const now = step();
+  writeFileSync(`${stepFile(role)}.tmp`, String(now), { mode: 0o600 });
+  renameSync(`${stepFile(role)}.tmp`, stepFile(role));
+  return totp(u.secret!, now * 30_000);
 }
 
 // ---- Browser sign-in (P9). Never clerk.signIn({ emailAddress }) (throws under MFA) or its password path. ----

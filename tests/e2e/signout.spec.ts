@@ -9,7 +9,9 @@ import { clerkApi, flushedCspViolations, openApp, runUser, signIn, statePath } f
 
 type Marked = { __heapMarker?: number };
 
-// The full page loads of /signed-out. Next's router first fetches it as RSC, which is not a navigation request.
+// Every navigation response for /signed-out. Next's router first fetches it as RSC, which is not a navigation request.
+// A redirect hop is a response too: expectSignedOutThrough counts only the final ones (intermittent failure: a hop
+// through /signed-out was counted as a second load).
 function signedOutLoads(page: Page): Response[] {
   const loads: Response[] = [];
   page.on("response", (r) => {
@@ -22,8 +24,10 @@ function signedOutLoads(page: Page): Response[] {
 async function expectSignedOutThrough(page: Page, loads: Response[]): Promise<void> {
   await page.waitForURL((u) => u.pathname === "/");
   await clerk.loaded({ page });
-  expect(loads).toHaveLength(1);
-  const [res] = loads;
+  // Filtered now, not in the listener: a redirect's redirectedTo() is set only once the next request starts.
+  const finals = loads.filter((r) => r.request().redirectedTo() === null);
+  expect(finals, `/signed-out navigation responses: ${loads.map((r) => `${r.status()} ${r.url()}`).join(", ")}`).toHaveLength(1);
+  const [res] = finals;
   expect(res.status()).toBe(200);
   expect(await res.headerValue("clear-site-data")).toBe('"cache", "storage"');
   expect(await res.headerValue("cache-control")).toBe("no-store");
