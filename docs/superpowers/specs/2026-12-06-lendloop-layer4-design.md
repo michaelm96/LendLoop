@@ -49,7 +49,7 @@ Layer 3 was submittable, with the Level 1 work cut short by owner decision. Laye
   - Unit and convex-test on every change.
   - The full Playwright suite for any change under `app/`, `components/`, `proxy.ts` or `next.config.ts`.
   - `npm run test:integration` for any change to Convex HTTP routes, n8n workflows or compose.
-  - E2E re-runs after every deploy.
+  - E2E re-runs after every deploy: on the test stack while a PR is open, and again on `moonjelly` after it is applied there.
   - A browser E2E test for every user-visible backend flow.
 - **Matrix discipline:**
   - Each task updates its own rows: status, reason, evidence and cause.
@@ -79,6 +79,20 @@ Layer 3 was submittable, with the Level 1 work cut short by owner decision. Laye
 - **D9 reopened:** the untrusted-certificate probe for 12.3.2 comes back.
 - **D14 reopened:** n8n stops saving failed runs' payloads, which closes 14.2.6. The error workflow still records every failure.
 - **UI part 2 is in,** right after the L1 PR. That PR adds sign-out and the session watcher to the header first, so the restyle isn't redone.
+
+**Made on 2026-12-06, after the builder check:**
+- **Image advisories: a ledger plus image bumps.**
+  - A committed first-seen record (`security/advisories-first-seen.json`, or similar) makes the 3/7/30/90-day deadlines real. Without it, every CI run detects every advisory afresh, and the gate can never fail.
+  - When an image goes red, bump it to a patched digest, on the test stack first.
+  - An advisory with no fixed version gets a dated exception that names the vendor.
+- **I apply each merged PR to `moonjelly`.**
+  - Until a PR merges, it runs only on the test stack.
+  - After the owner merges, I apply it to `moonjelly` (deploy, Convex env, workflows) only with the owner's yes at that moment.
+  - I take a `pg_dump` first whenever compose or secrets change.
+  - The owner's :3001 server runs from the `master` checkout, not the Layer 4 worktree.
+- **Try rotating `INSTANCE_SECRET`, on the test stack only.**
+  - If it works, it joins the rotation scheme, and the live run needs the owner's yes.
+  - `N8N_ENCRYPTION_KEY` changes only by migration, so it becomes a documented vendor exception. 13.3.4 therefore narrows to that key.
 
 **Standing, unchanged:**
 - **D6:** a 1 s minimum interval between state-changing mutations. Approved on 2026-12-03 but never built; it is built here.
@@ -120,9 +134,24 @@ PR 3's heartbeat limits (D7) reuse the same table: first-seen and last-active ti
   - One rotation script generates the next generation, installs it on both sides, waits out the overlap and retires the old one.
   - Each key records when it was issued.
   - A check refuses keys older than a maximum age, so secrets expire (13.3.4).
-  - It covers both HMAC directions, the admin-assertion key, the Postgres role password and the runner token.
-  - The Clerk secret key and the Convex admin key are rotated in their vendors' consoles. 13.2.1 narrows to them.
+  - It covers:
+    - both HMAC directions and the admin-assertion key;
+    - the Postgres role and superuser passwords, and the runner token;
+    - Mailpit's login and the n8n owner password;
+    - `INSTANCE_SECRET` (and with it every admin key), if the test-stack trial works.
+  - Two keys are documented exceptions:
+    - the Clerk secret key, rolled in Clerk's dashboard;
+    - `N8N_ENCRYPTION_KEY`, which changes only by migration.
+  - 13.2.1 and 13.3.4 narrow to those two. Self-hosted Convex has no vendor console: its admin key derives from `INSTANCE_SECRET`, which `gen-secrets.sh` makes.
 - **The same envelope signs every 2xx `/n8n/*` reply,** with `inReplyTo` set to the request's nonce. n8n verifies the reply before using it (4.1.5, closure C4b).
+
+### Which way of running is judged (my call)
+- **One standard for every row: the production path is the build-output image.** `docs/production-note.md` already says so.
+- `npm run build && npm run start` stays the local path for reviewers, and the README says which is which.
+- This closes 13.4.1 through the image. 13.2.4 narrows only on the Convex backend's open egress to Clerk.
+
+### Clerk's browser scripts (my call)
+`@clerk/clerk-js` and Clerk's UI package aren't in `package-lock.json`. CI therefore fetches the npm tarballs of the exact pinned versions, Syft adds them to the SBOM, and Grype scans them with the rest.
 
 ## Work breakdown
 ### PR 1: test stack, secrets split, the five L1 rows
@@ -136,9 +165,11 @@ PR 3's heartbeat limits (D7) reuse the same table: first-seen and last-active ti
 - **C7b:** the build-output image serves the app; its `/` answers 500 today (13.4.1).
 - **The ended-session list and `SignOut`** (7.4.1).
 - **`users.ensure` refuses to reactivate an operator-anonymized row** (carry 38, `anonymizedBy`), plus the signed admin assertion (7.4.2).
+  - `removeListing` and `setTrustedLender` are still called straight from the browser. They move behind server actions, so every admin mutation takes the assertion.
 - **C11:** the session-end watcher, the MFA-setup sign-out link, a second tab and a ban, in Chromium, Firefox and WebKit (14.3.1, D11).
 - **C13 and the SBOM:**
-  - Syft and Grype in CI, for the lockfile and every compose image, failing on the 15.1.1 deadlines (15.2.1, 15.1.2, 15.2.4).
+  - Syft and Grype in CI, for the lockfile, every compose image and the pinned Clerk scripts. CI fails on the 15.1.1 deadlines, counted from the committed first-seen ledger (15.2.1, 15.1.2, 15.2.4).
+  - A test shows the gate fails once an advisory is past its deadline.
   - Clerk's browser scripts pinned to exact versions (`NEXT_PUBLIC_CLERK_JS_VERSION`, `NEXT_PUBLIC_CLERK_UI_VERSION`).
   - A `convex codegen` drift check in the same workflow.
 - **After PR 1 merges: U2, the wipe.** Re-confirm first. Print the counts before and after; every count after must be zero. Deployed functions and env names stay.
@@ -203,7 +234,7 @@ Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-
   - CR, LF and control characters in the n8n and Next log paths (16.4.1 narrows to Convex's echo);
   - fairness: one user floods while another's p95 stays under 2× its baseline (15.4.4).
 - **D9 reopened:** a throwaway Convex whose JWKS issuer serves a bad certificate must be refused, with a valid issuer accepted in the same run (12.3.2).
-- **Egress (13.2.4):** probe whether the Convex backend honours a proxy. If it does, put it behind an allow-list proxy. Next on the host keeps open egress, so the row narrows unless the app image becomes the documented way to run.
+- **Egress (13.2.4):** probe whether the Convex backend honours a proxy, and record the answer. No forward-proxy image is added: stock Caddy has none, and the row narrows either way (my call).
 - **Carried minors:**
   - pace Clerk sign-ins across Playwright workers;
   - present the Google-state probe's callback without a page;
@@ -215,10 +246,10 @@ Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-
 | Level | Expected to close | Expected to narrow (and why) |
 |---|---|---|
 | L1 (5) | 7.4.1, 7.4.2, 13.4.1, 14.3.1, 15.2.1 | none |
-| L2 (27) | 4.2.1 (probe), 6.3.4 and 10.3.4 (if the claim works), 7.1.1, 7.3.1, 7.3.2, 11.1.1, 11.1.2, 11.2.2, 12.3.2 (probe), 13.3.2, 15.1.2, 15.1.3, 16.3.3, 16.3.4 | 6.3.3 (hardware factor), 6.6.2, 6.6.3 and 10.2.1 (need a real mailbox or real Google code, which the `+clerk_test` rule forbids; pre-launch checks), 13.2.1 (vendor-held keys), 13.2.4 (host egress), 13.4.2 (hosting modes), 14.2.4 (encryption at rest and on hops), 15.2.2 (edge limits), 15.2.3 (Mailpit), 16.2.5 and 16.4.1 (Convex echo, D10) |
-| L3 (18) | 2.4.2, 3.4.7, 4.1.5, 4.2.2 (probe), 7.5.3, 11.1.3, 13.1.2, 13.1.3, 13.2.6, 13.3.4, 14.2.6, 15.2.4, 15.2.5, 15.4.2, 15.4.4 (probe), 16.5.4 | 8.4.2 (spec §6.3), 14.2.7 (D17) |
+| L2 (27) | 4.2.1 (probe), 6.3.4 and 10.3.4 (if the claim works), 7.1.1, 7.3.1, 7.3.2, 11.1.1, 11.1.2, 11.2.2, 12.3.2 (probe), 13.3.2, 15.1.2, 15.1.3, 16.3.3, 16.3.4 | 6.3.3 (hardware factor), 6.6.2, 6.6.3 and 10.2.1 (need a real mailbox or real Google code, which the `+clerk_test` rule forbids; pre-launch checks), 13.2.1 (Clerk secret key and `N8N_ENCRYPTION_KEY` don't rotate on a schedule), 13.2.4 (Convex backend egress), 13.4.2 (hosting modes), 14.2.4 (encryption at rest and on hops), 15.2.2 (edge limits), 15.2.3 (Mailpit), 16.2.5 and 16.4.1 (Convex echo, D10) |
+| L3 (18) | 2.4.2, 3.4.7, 4.1.5, 4.2.2 (probe), 7.5.3, 11.1.3, 13.1.2, 13.1.3, 13.2.6, 14.2.6, 15.2.4, 15.2.5, 15.4.2, 15.4.4 (probe), 16.5.4 | 8.4.2 (spec §6.3), 13.3.4 (`N8N_ENCRYPTION_KEY`, Clerk secret key), 14.2.7 (D17) |
 
-In total, about 36 rows are expected to close and 14 to narrow. Rows marked "probe", or "if the claim works", may instead end as verified vendor gaps. 11.1.1, 11.1.3, 13.1.2 and 15.2.5 are the least certain closes; each narrows if its check falls short.
+In total, about 35 rows are expected to close and 15 to narrow. Rows marked "probe", or "if the claim works", may instead end as verified vendor gaps. 11.1.1, 11.1.3, 13.1.2 and 15.2.5 are the least certain closes; each narrows if its check falls short.
 
 ## Risks and probes that come first
 - **The second-factor claim may not be expressible** in Clerk's session-token customization. It's probed at the start of PR 3, and the fallback is already decided.
@@ -227,6 +258,8 @@ In total, about 36 rows are expected to close and 14 to narrow. Rows marked "pro
 - **D7 could sign out active users** if the clock or the `sid` handling is wrong. The boundary tests above pin it.
 - **Signed replies could break a live workflow.** An unsigned or tampered reply must stop the workflow loudly and reach the error workflow (integration test).
 - **Turning off n8n's failed-run data could silence the error workflow.** It's probed before the change.
+- **The image gate will likely go red within days of PR 1** (inferred, not scanned yet). Bumping images changes the live stack, so each bump runs integration on the test stack, then needs the owner's yes before `moonjelly` gets it.
+- **Rotating `INSTANCE_SECRET` may lose Convex data or lock out the backend.** It runs on the throwaway test stack only, and a failure ends as documented evidence.
 
 ## Left to the builder
 - Each PR's internal task order and file list, and whether PRs 4–6 run in parallel lanes. Merges stay sequential.
