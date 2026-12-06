@@ -400,7 +400,7 @@ These are already on the roadmap (`tasks/todo.md#Layer 4: L3 hardening`).
 - **CSP violation reporting** (3.4.7).
 - **Key rotation and signing v2** (11.2.2, 13.2.1, 13.3.4): a previous-key window, with the route inside the signed envelope.
 - **Compose's secrets out of Next's environment** (13.3.2): compose's values in a file Next.js never loads, or only in `secrets/` and a vault.
-- **The rest of supply-chain CI** (15.1.2, 15.2.4): osv-scanner, an SBOM and a `convex codegen` drift check.
+- **The rest of supply-chain CI** (15.1.2, 15.2.4): done in Layer 4. CI's `supply-chain` job SBOMs the lockfile, the images and the Clerk scripts and gates their advisories (Syft and Grype, not osv-scanner), and the `convex codegen` drift check runs on the test stack before merging (README, Tests), because codegen needs a deployment.
 - **The `fva` probe** (6.3.4, 10.3.4): try a scalar second-factor claim through Clerk's session-token customization (`tasks/todo.md#Left: try a scalar second-factor claim`).
 - **Optional:** TLS between services inside compose, with a Caddy internal CA (`tasks/todo.md#Optional: TLS between services inside compose (Caddy internal CA)`).
 
@@ -413,7 +413,6 @@ The owner moved these on 2026-12-04, to submit sooner; the decision is final. Ea
 - 7.4.1: the ended-session list (part of C5b).
 - 14.3.1: clearing client storage at every session end (C11).
 - 7.4.2: refusing to reactivate an operator-anonymized account, and a suspension path that can't skip the Clerk ban (part of C5a).
-- 15.2.1: image scanning (C13).
 
 **Level 2 work:**
 - Client error reporting (C3; 16.3.4, 16.5.4).

@@ -2156,7 +2156,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Next.js gives every page its version (16.4.6) as window.next.version, which no setting removes, and n8n's editor page names n8n@3.4.1 (localhost only); Mailpit's version now needs its login (seen on a C6 stack); production note (a vendor shortfall for Next; keep n8n off public networks).",
+      "Next.js gives every page its version (16.4.6) as window.next.version, which no setting removes, and n8n's editor page names its version (localhost only); Mailpit's version now needs its login (seen on a C6 stack); production note (a vendor shortfall for Next; keep n8n off public networks).",
     evidence: [
       "node_modules/next/dist/client/app-bootstrap.js#const version = \"16.4.6\"",
       "next.config.ts#poweredByHeader: false",
