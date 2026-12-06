@@ -219,6 +219,7 @@ test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests
   // Everything from the import on is inside the try, so the loan is closed on any failure (intermittent failure: a failure
   // between the import and the try left an open overdue loan, reminded daily). The finally finds it by tool, as the
   // failure may be the read that would have named it.
+  let failed = false;
   try {
     // Overdue the way tests/integration/automation.int.test.ts makes it (seedOverdueLoan): an approved loan that ended two
     // days ago (Convex's today), imported with the test stack's admin key; here between this run's real users, so the
@@ -242,9 +243,18 @@ test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests
     const reminders = convexData<Reminder>("reminders").filter((r) => r.loanId === loan.id && r.forDate === forDate);
     expect(reminders.map((r) => r.status), `the reminders row for the loan on ${forDate}`).toEqual(["sent"]);
     await rowShows(borrowerPage, "/requests", tool, "Reminder sent to borrower");
+  } catch (e) {
+    failed = true;
+    throw e;
   } finally {
-    // Left open, this stack would remind it daily.
-    for (const l of convexData<{ _id: string; toolId: string; status: string }>("loans").filter((l) => l.toolId === tool.id && l.status === "approved"))
-      convexRun("internal/admin:closeLoan", { loanId: l._id, outcome: "returned" });
+    // Left open, this stack would remind it daily. A cleanup failure never replaces the test's own: it is reported only
+    // when the test passed.
+    try {
+      for (const l of convexData<{ _id: string; toolId: string; status: string }>("loans").filter((l) => l.toolId === tool.id && l.status === "approved"))
+        convexRun("internal/admin:closeLoan", { loanId: l._id, outcome: "returned" });
+    } catch (e) {
+      if (!failed) throw e;
+      console.warn(`closing the overdue loan of ${tool.name} failed after the test failed: ${(e as Error).message}`);
+    }
   }
 });

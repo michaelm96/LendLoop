@@ -79,9 +79,10 @@ describe("executionsHolding", () => {
 });
 
 describe("the helpers refuse to run without the test stack's env", () => {
-  it.each(Object.keys(STACK.env))("importing them with %s unset throws, naming it and scripts/test-stack.sh up", async (name) => {
+  it.each(Object.keys(STACK.env).flatMap((name) => [[name, "unset"], [name, "empty"]]))("importing them with %s %s throws, naming it and scripts/test-stack.sh up", async (name, how) => {
     const saved = process.env[name];
-    delete process.env[name];
+    if (how === "unset") delete process.env[name];
+    else process.env[name] = "";
     vi.resetModules();
     try {
       await expect(import("../integration/helpers")).rejects.toThrow(new RegExp(`^${name} is not set: .*scripts/test-stack\\.sh up$`));

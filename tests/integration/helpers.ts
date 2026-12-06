@@ -187,9 +187,9 @@ export async function restore(...services: string[]): Promise<void> {
   if (services.includes("convex-backend")) await convexUp();
   if (services.includes("n8n"))
     await answers("n8n /healthz", async () => {
-      if (!(await fetch(`${N8N}/healthz`)).ok) throw new Error("not yet");
+      if (!(await fetch(`${N8N}/healthz`, { signal: AbortSignal.timeout(5_000) })).ok) throw new Error("not yet");
     });
-  if (services.includes("mailpit")) await answers("Mailpit's API", () => mailpit("/info"));
+  if (services.includes("mailpit")) await answers("Mailpit's API", () => mailpit("/info", { signal: AbortSignal.timeout(5_000) }));
 }
 
 // ---- Convex CLI: scripts/convex.sh, with the test Convex's admin key from secrets-test/convex-admin.env ----
