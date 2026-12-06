@@ -50,7 +50,9 @@ up() {
   fi
 
   # 2. The stack. Containers whose configuration is unchanged are left running as they are.
-  docker compose up -d --wait 2>&1 | grep -vE ' (Running|Healthy|Waiting)$' || true
+  local up_out
+  up_out=$(docker compose up -d --wait 2>&1) || { printf '%s\n' "$up_out" >&2; fail "docker compose up --wait failed (a service is unhealthy or did not start): docker compose ps (with the variables at the top of this script)"; }
+  printf '%s\n' "$up_out" | grep -vE ' (Running|Healthy|Waiting)$' || true
   [ "$(docker compose ps --status running --services | grep -c .)" -ge 8 ] || fail "not every service is running: docker compose ps (with the variables at the top of this script)"
 
   # 3. The n8n owner, once. Until it exists, n8n's first visitor would become its admin.

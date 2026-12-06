@@ -1,5 +1,5 @@
 import { defineConfig } from "@playwright/test";
-import { loadTestStack } from "./tests/test-stack";
+import { loadTestStack, TEST_STACK } from "./tests/test-stack";
 
 // The test stack only (U1): .env.test.local's URLs over .env.local's Clerk keys, or a refusal naming
 // scripts/test-stack.sh up. Playwright doesn't read env files itself.
@@ -20,6 +20,6 @@ export default defineConfig({
     reuseExistingServer: false,
     timeout: 240_000,
     // Built into .next-e2e with the test stack's NEXT_PUBLIC_CONVEX_URL, so .next (the owner's build) is left alone.
-    env: { ...(process.env as Record<string, string>), NEXT_DIST_DIR: ".next-e2e" },
+    env: { ...(process.env as Record<string, string>), NEXT_DIST_DIR: TEST_STACK.distDir },
   },
 });

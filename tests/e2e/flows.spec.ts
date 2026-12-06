@@ -10,6 +10,7 @@ import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
 import { convexImport } from "../integration/helpers";
+import { TEST_STACK } from "../test-stack";
 import { clerkApi, convexAs, cspViolations, deniedCode, openApp, readRun, runUser, signIn, statePath, tokenOf, totp, type Role } from "./harness";
 
 // `as(role, path)` opens the app in that user's saved session (`null`: signed out); every context closes after the test.
@@ -196,7 +197,7 @@ test("suspension locks the user out", async ({ as }) => {
 
 test("non-admin cannot use the suspend server action", async ({ as }) => {
   // The action id changes per build: read it from the build's own manifest.
-  const manifest = JSON.parse(readFileSync(".next/server/server-reference-manifest.json", "utf8")) as {
+  const manifest = JSON.parse(readFileSync(`${TEST_STACK.distDir}/server/server-reference-manifest.json`, "utf8")) as {
     node: Record<string, { exportedName: string; filename: string }>;
   };
   const [actionId] = Object.entries(manifest.node).find(([, a]) => a.exportedName === "suspendUserAction" && a.filename.endsWith("admin/actions.ts"))!;

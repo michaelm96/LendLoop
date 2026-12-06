@@ -7,6 +7,7 @@ export const TEST_STACK = {
   project: "lendloop-test",
   envLocal: ".env.test.local", // written by scripts/test-stack.sh up: the URLs below and the test Convex's admin key
   composeFile: "docker-compose.yml:docker-compose.test.yml",
+  distDir: ".next-e2e", // Playwright's webServer builds into it; the specs read the build's manifest from it
   envFile: ".env.test", // the test stack's compose secrets; secrets-test/ holds their files
 };
 const UP = "run scripts/test-stack.sh up";

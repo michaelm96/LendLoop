@@ -2,7 +2,7 @@
 // U1: E2E and integration runs go to their own compose project, lendloop-test (docker-compose.test.yml,
 // scripts/test-stack.sh), never to the dev stack: its own ports, volumes and secret files, and a guard that refuses a run
 // aimed at the dev Convex or a missing test stack, naming the fix.
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { TEST_STACK, testStackProblem } from "../test-stack";
 
@@ -131,8 +131,20 @@ describe("the guard: a run goes to the test stack or nowhere", () => {
 describe("E2E builds into its own directory, so the owner's next build keeps the dev Convex", () => {
   it("Playwright's webServer builds with NEXT_DIST_DIR=.next-e2e and never reuses a server already on port 3000", () => {
     const config = read("playwright.config.ts");
-    expect(config).toMatch(/NEXT_DIST_DIR: "\.next-e2e"/);
+    expect(config).toContain("NEXT_DIST_DIR: TEST_STACK.distDir");
+    expect(TEST_STACK.distDir).toBe(".next-e2e");
     expect(config).toMatch(/reuseExistingServer: false/);
+  });
+
+  it("the specs read the build's manifest from TEST_STACK.distDir, never a literal .next/", () => {
+    expect(read("tests/e2e/flows.spec.ts")).toContain("${TEST_STACK.distDir}/server/server-reference-manifest.json");
+    for (const f of readdirSync(new URL("../e2e", import.meta.url))) expect(read(`tests/e2e/${f}`), f).not.toMatch(/["'`]\.next\//);
+  });
+
+  it("scripts/test-stack.sh fails when `docker compose up --wait` fails, instead of piping its status away", () => {
+    const sh = read("scripts/test-stack.sh");
+    expect(sh).toMatch(/up_out=\$\(docker compose up -d --wait 2>&1\) \|\| \{/);
+    expect(sh).not.toMatch(/docker compose up -d --wait[^\n]*\| grep/);
   });
 
   it("next.config.ts maps NEXT_DIST_DIR to distDir, defaulting to .next", async () => {
