@@ -188,6 +188,22 @@ describe("the guard refuses a checkout with a root .env (15.2.5)", () => {
       rmSync(d, { recursive: true, force: true });
     }
   });
+
+  // Checked before the test stack's own file: without .env.test.local the guard would refuse anyway, but naming the
+  // wrong fix, and with it the E2E server would still load the dev admin key from .env.local.
+  it("loadTestStack refuses a .env.local naming the Convex admin key, pointing at the migration and printing no value", () => {
+    const cwd = process.cwd();
+    const d = mkdtempSync(join(tmpdir(), "lendloop-env-local-"));
+    try {
+      writeFileSync(join(d, ".env.local"), "CLERK_SECRET_KEY=sk_test_x\nCONVEX_SELF_HOSTED_ADMIN_KEY=value-do-not-print\n");
+      process.chdir(d);
+      expect(() => loadTestStack()).toThrow(/^refusing to run: \.env\.local names CONVEX_SELF_HOSTED_ADMIN_KEY: .*scripts\/migrate-env-split\.sh --yes/);
+      expect(() => loadTestStack()).not.toThrow(/value-do-not-print/);
+    } finally {
+      process.chdir(cwd);
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("E2E builds into its own directory, so the owner's next build keeps the dev Convex", () => {
@@ -201,12 +217,6 @@ describe("E2E builds into its own directory, so the owner's next build keeps the
   it("the specs read the build's manifest from TEST_STACK.distDir, never a literal .next/", () => {
     expect(read("tests/e2e/flows.spec.ts")).toContain("${TEST_STACK.distDir}/server/server-reference-manifest.json");
     for (const f of readdirSync(new URL("../e2e", import.meta.url))) expect(read(`tests/e2e/${f}`), f).not.toMatch(/["'`]\.next\//);
-  });
-
-  it("scripts/test-stack.sh fails when `docker compose up --wait` fails, instead of piping its status away", () => {
-    const sh = read("scripts/test-stack.sh");
-    expect(sh).toMatch(/up_out=\$\(docker compose up -d --wait 2>&1\) \|\| \{/);
-    expect(sh).not.toMatch(/docker compose up -d --wait[^\n]*\| grep/);
   });
 
   it("next.config.ts maps NEXT_DIST_DIR to distDir, defaulting to .next", async () => {

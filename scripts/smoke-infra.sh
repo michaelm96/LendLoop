@@ -30,7 +30,7 @@ code=$(status "$(url convex-backend 3211)/")
 check convex-dashboard curl -fsS "$(url convex-dashboard 6791)"
 check n8n-healthz curl -fsS "$n8n/healthz"
 
-# 13.4.5, 15.2.3: n8n's proxy answers 404 for all of its public API, the OpenAPI file n8n 3.4.1 serves to anyone included.
+# 13.4.5, 15.2.3: n8n's proxy answers 404 for all of its public API, the OpenAPI file n8n 3.4.4 serves to anyone included.
 [ "$(status "$n8n/api/v1/openapi.yml")" = 404 ] && pass n8n-openapi-404 || fail n8n-openapi-404
 [ "$(status "$n8n/api/v1/workflows")" = 404 ] && pass n8n-public-api-404 || fail n8n-public-api-404
 # Caddy's own matching and path cleaning, sent as written (--path-as-is): another case, an encoded letter, a dot segment.

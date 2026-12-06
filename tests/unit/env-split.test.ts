@@ -6,12 +6,14 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
+import { parseEnv } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { TEST_STACK, testStackProblem } from "../test-stack";
 
 const REPO = new URL("../../", import.meta.url);
 const read = (path: string) => readFileSync(new URL(path, REPO), "utf8");
-const SCRIPTS = ["gen-secrets.sh", "gen-automation-keys.sh", "setup-automation.sh", "convex.sh", "migrate-env-split.sh", "compose"];
+const SCRIPTS = ["gen-secrets.sh", "gen-automation-keys.sh", "setup-automation.sh", "convex.sh", "migrate-env-split.sh", "compose", "test-stack.sh"];
 
 // Every name whose value is a compose secret, an HMAC key or the Convex admin key.
 const COMPOSE_NAMES = ["INSTANCE_NAME", "INSTANCE_SECRET", "N8N_ENCRYPTION_KEY", "N8N_RUNNERS_AUTH_TOKEN", "POSTGRES_PASSWORD", "POSTGRES_SUPERUSER_PASSWORD", "MAILPIT_UI_PASSWORD", "MAILPIT_UI_AUTH"];
@@ -28,14 +30,21 @@ const settings = JSON.stringify({ data: { userManagement: { showSetupOnFirstLoad
 const STUBS: Record<string, string> = {
   // Mailpit's hash for gen-secrets.sh; n8n running; each credentials file setup copies in, kept for the test to read;
   // `compose config` prints the env file it would read, so a migration that changes a value changes the fingerprint.
+  // Each call's compose target goes to its own record ($COMPOSEENV), so the calls list keeps one line per call. Knobs:
+  // UP_EXIT (`compose up -d --wait` fails), CONFIG_DIFF (the new file resolves another configuration). A plain
+  // `compose config` reads COMPOSE_ENV_FILES when it is set, as compose does.
   docker: `#!/bin/bash
 echo "docker $*" >> "$REC"
+echo "$COMPOSE_PROJECT_NAME $COMPOSE_FILE $COMPOSE_ENV_FILES" >> "$COMPOSEENV"
 case "$*" in
   "run --rm -i --network none caddy@sha256:"*) cat >/dev/null; printf '$2a$10$%s\\n' "$(printf 'x%.0s' {1..53})" ;;
-  "compose ps --status running --services") echo n8n ;;
+  "compose up -d --wait") echo " Container lendloop-test-n8n-1 Healthy "; exit "$UP_EXIT" ;;
+  "compose ps --status running --services") printf '%s\\n' convex-backend convex-dashboard n8n-postgres n8n n8n-runners n8n-proxy mailpit mailpit-proxy ;;
+  "volume inspect -f {{.CreatedAt}} "*) echo "2026-12-06T00:00:00Z" ;;
+  "compose exec -T convex-backend ./generate_admin_key.sh") printf 'Admin key:\\nmade-up-test-admin-key\\n' ;;
   "compose cp "*" n8n:/tmp/lendloop-credentials.json") cat "$3" >> "$CREDS" ;;
-  "compose --env-file "*" config") [ -z "$SLEEP_MARK" ] || { : > "$SLEEP_MARK"; sleep 5; }; [ "$CONFIG_EXIT" = 0 ] || exit 1; cat "$3" ;;
-  "compose config") cat .env ;;
+  "compose --env-file "*" config") [ -z "$SLEEP_MARK" ] || { : > "$SLEEP_MARK"; sleep 5; }; [ "$CONFIG_EXIT" = 0 ] || exit 1; cat "$3"; [ -z "$CONFIG_DIFF" ] || echo changed ;;
+  "compose config") cat "\${COMPOSE_ENV_FILES:-.env}" ;;
 esac
 `,
   // The real grep, unless SLEEP_GREP is set: then the copy of .env.local without the admin key (mktemp's
@@ -48,7 +57,7 @@ PATH=/usr/bin:/bin exec grep "$@"
 echo "curl $*" >> "$REC"
 case "$*" in
   *"/rest/settings"*) [ "$OWNER" = 1 ] && printf '%s' '${settings}' ;;
-  *"%{http_code}"*) printf 401 ;;
+  *"%{http_code}"*) printf '%s' "$HTTP_CODE" ;;
 esac
 `,
   // \`npx convex env set NAME\` records NAME=<stdin>; every call records which admin key and URL it was handed.
@@ -56,6 +65,16 @@ esac
 echo "npx $*" >> "$REC"
 echo "url=$CONVEX_SELF_HOSTED_URL key=$CONVEX_SELF_HOSTED_ADMIN_KEY" >> "$NPXENV"
 if [ "$1 $2 $3" = "convex env set" ]; then printf '%s=%s\\n' "$4" "$(cat)" >> "$CONVEX_ENV"; fi
+exit "$NPX_EXIT"
+`,
+  // The real tools unless a knob is set: NO_SLEEP skips setup-automation's waits, MV_EXIT fails every mv.
+  sleep: `#!/bin/bash
+[ -z "$NO_SLEEP" ] || exit 0
+PATH=/usr/bin:/bin exec sleep "$@"
+`,
+  mv: `#!/bin/bash
+[ -z "$MV_EXIT" ] || exit "$MV_EXIT"
+PATH=/usr/bin:/bin exec mv "$@"
 `,
 };
 
@@ -83,7 +102,7 @@ function repo(files: Record<string, [body: string, mode: number]> = {}) {
   }
   return d;
 }
-const RECORDS = ["calls.txt", "creds.json", "convex-env.txt", "npx-env.txt"]; // what the stubs write, per run
+const RECORDS = ["calls.txt", "creds.json", "convex-env.txt", "npx-env.txt", "compose-env.txt"]; // what the stubs write, per run
 const lines = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []);
 const runEnv = (d: string, env: Record<string, string>): NodeJS.ProcessEnv => ({
   NODE_ENV: "test",
@@ -93,8 +112,12 @@ const runEnv = (d: string, env: Record<string, string>): NodeJS.ProcessEnv => ({
   CREDS: join(d, "creds.json"),
   CONVEX_ENV: join(d, "convex-env.txt"),
   NPXENV: join(d, "npx-env.txt"),
+  COMPOSEENV: join(d, "compose-env.txt"),
   OWNER: "1",
   CONFIG_EXIT: "0",
+  UP_EXIT: "0",
+  HTTP_CODE: "401",
+  NPX_EXIT: "0",
   ...env,
 });
 function run(d: string, script: string, args: string[] = [], env: Record<string, string> = {}) {
@@ -184,6 +207,25 @@ describe("scripts/gen-secrets.sh on the split layout", () => {
     expect(r.out).not.toMatch(/[0-9a-f]{32}/);
   });
 
+  // A root .env is a stack set up before the split: a fresh secrets/ beside it would give the stack two sets of keys, and
+  // the old ones would stay where Next.js loads them.
+  it.each([
+    ["no secrets/", {}],
+    ["an empty secrets/", { "secrets/.keep": ["", 0o600] as [string, number] }],
+  ])("refuses a fresh run while a root .env exists (%s): writes nothing under secrets/, prints no value, names the migration", (_what, extra) => {
+    const old = `INSTANCE_NAME=lendloop\nINSTANCE_SECRET=${HEX("1")}\n`;
+    const d = repo({ ".env": [old, 0o600], ...extra });
+    const before = existsSync(join(d, "secrets")) ? readdirSync(join(d, "secrets")) : null;
+    const r = run(d, "gen-secrets.sh");
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("a root .env exists: this stack predates the secrets split; run scripts/migrate-env-split.sh --yes (README §1)");
+    expect(existsSync(join(d, "secrets")) ? readdirSync(join(d, "secrets")) : null).toEqual(before);
+    expect(readFileSync(join(d, ".env"), "utf8")).toBe(old);
+    expect(existsSync(join(d, ".env.local"))).toBe(false);
+    expect(r.out).not.toContain(HEX("1"));
+    expect(r.out).not.toMatch(/[0-9a-f]{32}/);
+  });
+
   it("still takes --add-missing on an existing pre-split .env (the upgrade path)", () => {
     const old = ["INSTANCE_NAME=lendloop", `INSTANCE_SECRET=${HEX("1")}`, `N8N_ENCRYPTION_KEY=${HEX("2")}`, `N8N_RUNNERS_AUTH_TOKEN=${HEX("3")}`, `POSTGRES_PASSWORD=${HEX("4")}`, `POSTGRES_SUPERUSER_PASSWORD=${HEX("5")}`, "LENDLOOP_C6_LAYOUT=c6"];
     const d = repo({ ".env": [`${old.join("\n")}\n`, 0o600] });
@@ -200,7 +242,7 @@ describe("scripts/gen-secrets.sh on the split layout", () => {
     const d = repo();
     const r = run(d, "gen-secrets.sh", [], env);
     expect(r.status).toBe(2);
-    expect(readdirSync(d).sort()).toEqual(["bin", "calls.txt", "convex-env.txt", "creds.json", "docker-compose.yml", ".env.local.example", "npx-env.txt", "scripts"].sort());
+    expect(readdirSync(d).sort()).toEqual(["bin", "calls.txt", "compose-env.txt", "convex-env.txt", "creds.json", "docker-compose.yml", ".env.local.example", "npx-env.txt", "scripts"].sort());
   });
 });
 
@@ -251,6 +293,21 @@ describe("the HMAC keys leave the host once setup has installed them (11.1.1)", 
     expect(r.stderr).toContain("n8n has no owner account yet");
     expect(readFileSync(join(d, "secrets/compose.env"), "utf8")).toBe(`${COMPOSE_ENV}\n`);
     expect(r.calls.filter((c) => c.startsWith("npx"))).toEqual([]);
+  });
+
+  // A failed run keeps the keys on the host, byte for byte, so the next run installs the same pair: n8n or Convex may
+  // already hold them.
+  it.each<[string, Record<string, string>, number, string]>([
+    ["the webhook never answers 401 (404 for 60 s)", { HTTP_CODE: "404", NO_SLEEP: "1" }, 1, "did not answer an unsigned POST with 401"],
+    ["the Convex CLI fails (npx exits 97)", { NPX_EXIT: "97" }, 97, ""],
+  ])("a failed run keeps the keys in secrets/compose.env: %s", (_what, knobs, status, message) => {
+    const d = dev();
+    const r = run(d, "setup-automation.sh", [], knobs);
+    expect(r.status).toBe(status);
+    expect(r.stderr).toContain(message);
+    expect(readFileSync(join(d, "secrets/compose.env"), "utf8")).toBe(`${COMPOSE_ENV}\n${KEYS}\n`);
+    expect(mode(join(d, "secrets/compose.env"))).toBe(0o600);
+    expect(r.out).not.toContain(HEX("a"));
   });
 
   it("refuses an env file that isn't a secrets*/compose.env, before any call", () => {
@@ -389,10 +446,13 @@ describe("scripts/migrate-env-split.sh: the owner's stack onto the split layout"
   // A Ctrl-C (or a closed terminal) after .env is gone must not leave the stack with neither file: the signal goes to the
   // whole foreground process group, so the script and the stub `docker compose config` it waits on both get it.
   const tempCopies = (d: string) => readdirSync(d).filter((f) => f.startsWith(".env.local.") && f !== ".env.local.example"); // mktemp's
-  it.each<[string, string, (d: string) => void]>([
+  const windows: [string, string, (d: string) => void][] = [
     ["while compose checks the new file", "SLEEP_MARK", (d) => expect(existsSync(join(d, ".env"))).toBe(false)], // .env is gone
     ["while .env.local's temp copy exists", "SLEEP_GREP", (d) => expect(tempCopies(d)).toHaveLength(1)],
-  ])("puts everything back when interrupted %s, leaving no temp file", async (_when, hook, window) => {
+  ];
+  // Ctrl-C, kill, a closed terminal: each one the trap names.
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  it.each(windows.flatMap(([when, hook, window]) => signals.map((signal) => [when, signal, hook, window] as const)))("puts everything back when interrupted %s by %s, leaving no temp file", async (_when, signal, hook, window) => {
     const d = owner();
     for (const f of RECORDS) writeFileSync(join(d, f), "");
     const mark = join(d, "stub-waiting");
@@ -403,7 +463,7 @@ describe("scripts/migrate-env-split.sh: the owner's stack onto the split layout"
     for (let i = 0; i < 200 && !existsSync(mark); i++) await new Promise((r) => setTimeout(r, 50));
     expect(existsSync(mark)).toBe(true);
     window(d);
-    process.kill(-child.pid!, "SIGTERM");
+    process.kill(-child.pid!, signal);
     expect(await exited).toBe(1);
     expect(stderr).toContain("put back");
     expect(readFileSync(join(d, ".env"), "utf8")).toBe(OLD_ENV);
@@ -412,6 +472,40 @@ describe("scripts/migrate-env-split.sh: the owner's stack onto the split layout"
     expect(existsSync(join(d, "secrets/convex-admin.env"))).toBe(false);
     expect(tempCopies(d)).toEqual([]);
   }, 20_000);
+
+  const putBack = (d: string) => {
+    expect(readFileSync(join(d, ".env"), "utf8")).toBe(OLD_ENV);
+    expect(readFileSync(join(d, ".env.local"), "utf8")).toBe(OLD_LOCAL);
+    expect(existsSync(join(d, "secrets/compose.env"))).toBe(false);
+    expect(existsSync(join(d, "secrets/convex-admin.env"))).toBe(false);
+    expect(tempCopies(d)).toEqual([]);
+  };
+
+  it("puts everything back when compose resolves another configuration from the new file, and says so", () => {
+    const d = owner();
+    const r = run(d, "migrate-env-split.sh", ["--yes"], { CONFIG_DIFF: "1" });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("compose resolves another configuration from secrets/compose.env; every file is put back");
+    putBack(d);
+    expect(changers(r.calls)).toEqual([]);
+  });
+
+  it("puts everything back when a step fails midway (mv exits 2), naming the line it stopped at", () => {
+    const d = owner();
+    const r = run(d, "migrate-env-split.sh", ["--yes"], { MV_EXIT: "2" });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/stopped at line \d+; every file is put back/);
+    putBack(d);
+  });
+
+  // An exported COMPOSE_ENV_FILES replaces .env for compose: the "before" fingerprint must still be .env's, or a stack
+  // whose shell exports one would compare against the wrong file.
+  it("fingerprints .env alone, ignoring an exported COMPOSE_ENV_FILES", () => {
+    const d = owner(OLD_ENV, { "other.env": ["INSTANCE_NAME=other\n", 0o600] });
+    const r = run(d, "migrate-env-split.sh", ["--yes"], { COMPOSE_ENV_FILES: "other.env" });
+    expect(r.status).toBe(0);
+    expect(readFileSync(join(d, "secrets/compose.env"), "utf8")).toBe(OLD_ENV);
+  });
 
   it.each<[string, () => string, string]>([
     ["no .env", () => repo({ "secrets/compose.env": [OLD_ENV, 0o600] }), "no .env"],
@@ -432,5 +526,79 @@ describe("scripts/migrate-env-split.sh: the owner's stack onto the split layout"
     expect(r.stderr).toContain(message);
     expect(files()).toEqual(before);
     expect(changers(r.calls)).toEqual([]);
+  });
+});
+
+describe("scripts/test-stack.sh up (U1): every call goes to the test stack, and a second up changes nothing", () => {
+  // The Clerk keys the dev stack's .env.local shares (README §2): a publishable key encoding the Frontend API host.
+  const HOST = "example.clerk.accounts.dev";
+  const LOCAL = `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_${Buffer.from(`${HOST}$`).toString("base64")}\nCLERK_SECRET_KEY=sk_test_x\n`;
+  // A fresh checkout: what up hashes (convex/, the lockfile, the workflows) and .env.local; no secrets-test/ yet.
+  const checkout = () => repo({ ".env.local": [LOCAL, 0o600], "convex/x.ts": ["export {};\n", 0o644], "package-lock.json": ["{}\n", 0o644], "n8n/workflows/w.json": ["{}\n", 0o644] });
+  // Every file up could write, with its text and modification time.
+  const snapshot = (d: string) => {
+    const out: Record<string, [string, number]> = {};
+    const walk = (dir: string) => {
+      for (const f of readdirSync(dir, { withFileTypes: true })) {
+        const p = join(dir, f.name);
+        const rel = relative(d, p);
+        if (rel === "bin" || RECORDS.includes(rel)) continue;
+        if (f.isDirectory()) walk(p);
+        else out[rel] = [readFileSync(p, "utf8"), statSync(p).mtimeMs];
+      }
+    };
+    walk(d);
+    return out;
+  };
+
+  it("aims compose and the Convex CLI at lendloop-test, writes a .env.test.local the guard passes, keeps the HMAC keys, and a second up changes nothing", () => {
+    const d = checkout();
+    const r = run(d, "test-stack.sh", ["up"]);
+    expect(r.status, r.stderr).toBe(0);
+    // Every docker call (gen-secrets' Mailpit hash, up, ps, exec, setup's copies) went to the test project and its files.
+    const targets = lines(join(d, "compose-env.txt"));
+    expect(targets.length).toBeGreaterThan(5);
+    expect(new Set(targets)).toEqual(new Set([`${TEST_STACK.project} ${TEST_STACK.composeFile} ${TEST_STACK.envFile}`]));
+    // Every Convex CLI call (the issuer, the deploy, setup's five values) to the test Convex, with its own admin key.
+    const handed = lines(join(d, "npx-env.txt"));
+    expect(handed.length).toBe(7);
+    expect(new Set(handed)).toEqual(new Set(["url=http://127.0.0.1:13210 key=made-up-test-admin-key"]));
+    expect(r.calls.filter((c) => c.startsWith("npx"))).toEqual([
+      "npx convex env set CLERK_JWT_ISSUER_DOMAIN",
+      "npx convex deploy -y",
+      ...["N8N_WEBHOOK_BASE_URL", "LENDLOOP_C2N_KEY", "LENDLOOP_N2C_KEY", "LENDLOOP_C2N_KEY_ID", "LENDLOOP_N2C_KEY_ID"].map((n) => `npx convex env set ${n}`),
+    ]);
+    expect(lines(join(d, "convex-env.txt"))[0]).toBe(`CLERK_JWT_ISSUER_DOMAIN=https://${HOST}`);
+    // What every test process loads: the guard passes it (test ports, project lendloop-test, LENDLOOP_SECRETS_DIR=secrets-test).
+    const envTest = parseEnv(readFileSync(join(d, TEST_STACK.envLocal), "utf8"));
+    expect(testStackProblem(envTest, true)).toBeNull();
+    expect(envTest.LENDLOOP_SECRETS_DIR).toBe("secrets-test");
+    expect(mode(join(d, TEST_STACK.envLocal))).toBe(0o600);
+    expect(readFileSync(join(d, "secrets-test/convex-admin.env"), "utf8")).toBe("CONVEX_SELF_HOSTED_URL=http://127.0.0.1:13210\nCONVEX_SELF_HOSTED_ADMIN_KEY=made-up-test-admin-key\n");
+    // LENDLOOP_KEEP_HMAC_KEYS reached setup: the keys it installed are still in secrets-test/compose.env.
+    const env = readFileSync(join(d, TEST_STACK.envFile), "utf8");
+    const { c2n, n2c } = installed(d);
+    expect(c2n).toMatch(/^[0-9a-f]{64}$/);
+    expect(env).toContain(`LENDLOOP_C2N_KEY=${c2n}\n`);
+    expect(env).toContain(`LENDLOOP_N2C_KEY=${n2c}\n`);
+    expect(existsSync(join(d, "secrets"))).toBe(false); // never the dev stack's
+    expect(r.out).not.toContain("made-up-test-admin-key");
+    expect(r.out).not.toMatch(/[0-9a-f]{32}/);
+
+    const before = snapshot(d);
+    const again = run(d, "test-stack.sh", ["up"]);
+    expect(again.status, again.stderr).toBe(0);
+    expect(again.out).toContain("test-stack: up to date, nothing changed");
+    expect(again.calls.filter((c) => c.startsWith("npx"))).toEqual([]);
+    expect(snapshot(d)).toEqual(before);
+  });
+
+  it("fails when `docker compose up --wait` fails, before writing the test env or calling Convex", () => {
+    const d = checkout();
+    const r = run(d, "test-stack.sh", ["up"], { UP_EXIT: "1" });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("docker compose up --wait failed");
+    expect(existsSync(join(d, TEST_STACK.envLocal))).toBe(false);
+    expect(r.calls.filter((c) => c.startsWith("npx"))).toEqual([]);
   });
 });

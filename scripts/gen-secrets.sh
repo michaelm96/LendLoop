@@ -50,6 +50,8 @@ check_files() { # every value the env file holds is plain hex and matches any fi
 
 case "${1:-}" in
   "")
+    # A root .env is a stack set up before the split: a fresh install beside it would leave its secrets where Next.js loads them.
+    [ ! -e .env ] || { echo "refusing: a root .env exists: this stack predates the secrets split; run scripts/migrate-env-split.sh --yes (README §1), or the C6/C6b steps first" >&2; exit 1; }
     [ ! -e "$env" ] || { echo "refusing to overwrite $env" >&2; exit 1; }
     [ -z "$(ls -A "$secrets" 2>/dev/null)" ] || { echo "refusing to overwrite $secrets/: it holds files from an earlier install" >&2; exit 1; } ;;
   --add-missing)

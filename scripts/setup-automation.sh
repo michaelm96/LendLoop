@@ -76,7 +76,7 @@ docker compose exec -T -u root n8n rm -f "$in_creds"
 docker compose exec -T -u root n8n rm -rf "$in_workflows"
 docker compose cp n8n/workflows "n8n:$in_workflows"
 docker compose exec -T n8n n8n import:workflow --separate --input="$in_workflows"
-# The error reporter first, so the other two can report from their first run (it must be published on 3.4.1).
+# The error reporter first, so the other two can report from their first run (it must be published on 3.4.4).
 for id in lendloopErrorWf1 lendloopNotify01 lendloopOverdue1; do
   docker compose exec -T n8n n8n publish:workflow --id="$id"
 done
