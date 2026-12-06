@@ -1,0 +1,9 @@
+# Grype's whole configuration in CI (.github/workflows/ci.yml passes -c, so no .grype.yaml in the checkout can add
+# ignore rules). No ignore list of its own: Grype's defaults apply. The database settings are Grype's defaults, pinned so
+# a scan refuses a database it can't validate or that is over 5 days old.
+check-for-app-update: false
+db:
+  auto-update: true
+  validate-by-hash-on-start: true
+  validate-age: true
+  max-allowed-built-age: 120h

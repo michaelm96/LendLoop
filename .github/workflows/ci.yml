@@ -133,13 +133,13 @@ jobs:
           echo "${GRYPE_SHA256}  grype.tar.gz" | sha256sum -c -
           tar -xzf grype.tar.gz grype
           rm grype.tar.gz
-      # Dev dependencies too, as npm audit: the build and test tooling runs on developers' machines and here.
+      # Every Syft and Grype run takes -c with the committed config (security/syft.yaml, security/grype.yaml), which also
+      # stops either tool reading a .syft.yaml or .grype.yaml from the checkout that could drop findings.
+      # The lockfile's dev dependencies too, as npm audit (security/syft.yaml): the build and test tooling runs here.
       - name: SBOM of the lockfile
-        env:
-          SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES: "true"
         run: |
           mkdir sbom
-          ./syft scan file:package-lock.json -o cyclonedx-json=sbom/npm.cdx.json
+          ./syft -c security/syft.yaml scan file:package-lock.json -o cyclonedx-json=sbom/npm.cdx.json
       # From the registry, not a Docker daemon, always linux/amd64, so every run (and the ledger's purls) sees one platform.
       # docker.n8n.io mirrors Docker Hub's n8nio/n8n but refuses anonymous pulls from CI (TOOMANYREQUESTS), so n8n is read
       # from Docker Hub: the digest names the same bytes there, and a pull of any other content fails.
@@ -147,10 +147,10 @@ jobs:
         run: |
           for image in $IMAGES; do
             name=$(printf '%s' "${image%@*}" | tr -c 'A-Za-z0-9._-' '_')
-            ./syft scan --platform linux/amd64 "registry:${image#docker.n8n.io/}" -o "cyclonedx-json=sbom/image-$name.cdx.json"
+            ./syft -c security/syft.yaml scan --platform linux/amd64 "registry:${image#docker.n8n.io/}" -o "cyclonedx-json=sbom/image-$name.cdx.json"
           done
-      # The tarballs of the exact versions every build loads (security/clerk-scripts.json, set by next.config.ts). Syft finds each package itself, not the
-      # code bundled inside it: only advisories filed against @clerk/clerk-js and @clerk/ui match.
+      # The tarballs of the exact versions every build loads (security/clerk-scripts.json, set by next.config.ts). Syft
+      # finds each package itself, not the code bundled inside it: only advisories filed against @clerk/clerk-js and @clerk/ui match.
       - name: SBOM of the pinned Clerk scripts
         run: |
           versions=$(node scripts/clerk-script-versions.mjs)
@@ -161,13 +161,19 @@ jobs:
             dir=${tarball%.tgz}
             mkdir "$dir"
             tar -xzf "$tarball" -C "$dir"
-            ./syft scan "dir:$dir" --select-catalogers +javascript-package-cataloger -o "cyclonedx-json=sbom/$(basename "$dir").cdx.json"
+            ./syft -c security/syft.yaml scan "dir:$dir" --select-catalogers +javascript-package-cataloger -o "cyclonedx-json=sbom/$(basename "$dir").cdx.json"
           done
+      # Its own failing step: no scan runs on a database that failed to download, load or validate. The gate checks each
+      # report's database again (descriptor.db: valid, providers, built within 7 days).
+      - name: Update Grype's vulnerability database
+        run: |
+          ./grype -c security/grype.yaml db update
+          ./grype -c security/grype.yaml db status
       - name: Match advisories
         run: |
           mkdir reports
           for sbom in sbom/*.cdx.json; do
-            ./grype "sbom:$sbom" -o "json=reports/$(basename "$sbom" .cdx.json).json"
+            ./grype -c security/grype.yaml "sbom:$sbom" -o "json=reports/$(basename "$sbom" .cdx.json).json"
           done
       # Each SBOM must list packages and have its report: an empty scan would otherwise turn its ledger entries into
       # "removable" lines and pass.

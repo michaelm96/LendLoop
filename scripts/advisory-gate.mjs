@@ -1,7 +1,8 @@
 // ASVS 15.2.1: holds every advisory Grype matches (CI job supply-chain) to the remediation time frames in
 // docs/security/risky-components.md, counted from the day LendLoop first saw it, which security/advisories.json records.
 //   node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json [--today YYYY-MM-DD]
-// Exits 1, printing one line per problem: an SBOM that lists no package or has no Grype report beside it, an advisory
+// Exits 1, printing one line per problem: an SBOM that lists no package or has no Grype report beside it, a report made
+// without a current, valid vulnerability database, an advisory
 // not in the ledger, one past its deadline, an expired exception, or a malformed ledger. Ledger entries no longer found
 // pass, and are listed as removable, so an empty scan would pass vacuously without the SBOM check. Node built-ins only.
 import { readFileSync } from "node:fs";
@@ -29,6 +30,27 @@ export function sbomProblem(sbom, source = "SBOM") {
   if (!sbom || sbom.bomFormat !== "CycloneDX") return `${source}: not a CycloneDX SBOM`;
   const packages = (Array.isArray(sbom.components) ? sbom.components : []).filter((c) => text(c?.purl));
   return packages.length === 0 ? `${source}: lists no package, so the scan found nothing and its advisories can't be checked` : null;
+}
+
+// 7 days: one weekly CI period. Grype's own 5-day check (validate-age, required below; security/grype.yaml) is the tighter
+// bound when it scans; this one also holds a report fed to the gate later, against --today.
+export const MAX_DB_AGE_DAYS = 7;
+
+// Why a Grype report can't vouch for its matches, or null: without a loaded, valid, current database (descriptor.db, as
+// Grype 0.122.1 writes it) every image would read as clean. today: YYYY-MM-DD.
+export function dbProblem(report, source = "Grype report", today) {
+  const d = report?.descriptor;
+  const status = d?.db?.status;
+  if (!status || typeof status !== "object") return `${source}: no vulnerability database in its descriptor (descriptor.db.status)`;
+  if (status.valid !== true) return `${source}: Grype's vulnerability database is not valid`;
+  if (Object.keys(d.db.providers ?? {}).length === 0) return `${source}: the vulnerability database lists no providers`;
+  if (d.configuration?.db?.["validate-age"] !== true) return `${source}: Grype ran with validate-age off, so it never checked the database's age`;
+  const built = typeof status.built === "string" ? Date.parse(status.built) : NaN;
+  if (Number.isNaN(built)) return `${source}: the vulnerability database has no built time`;
+  const now = parseDay(today);
+  if (built >= now + DAY) return `${source}: the vulnerability database was built ${status.built}, after today (${today})`;
+  if (now - built > MAX_DB_AGE_DAYS * DAY) return `${source}: the vulnerability database was built ${status.built}, more than ${MAX_DB_AGE_DAYS} days before ${today}`;
+  return null;
 }
 
 // Grype's JSON report: one finding per match, keyed by the advisory and the package's purl.
@@ -107,12 +129,20 @@ function main(argv) {
   }
   let findings, ledger;
   const scanProblems = [];
+  const dbs = new Set(); // the databases the reports were matched against, named in the result line
   try {
     for (const f of sboms) {
       const problem = sbomProblem(JSON.parse(readFileSync(f, "utf8")), f);
       if (problem) scanProblems.push(problem);
     }
-    findings = files.flatMap((f) => findingsFromGrype(JSON.parse(readFileSync(f, "utf8")), f));
+    if (Number.isNaN(parseDay(today))) throw new Error(`--today must be a YYYY-MM-DD date, not ${today}`);
+    findings = files.flatMap((f) => {
+      const report = JSON.parse(readFileSync(f, "utf8"));
+      const problem = dbProblem(report, f, today);
+      if (problem) scanProblems.push(problem);
+      else dbs.add(`Grype DB ${report.descriptor.db.status.schemaVersion} built ${report.descriptor.db.status.built}`);
+      return findingsFromGrype(report, f);
+    });
     ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
   } catch (e) {
     console.error(`advisory-gate: ${e.message}`);
@@ -130,7 +160,7 @@ function main(argv) {
   console.log(
     problems.length > 0
       ? `advisory-gate: ${problems.length} problem(s) in ${count} advisories found (${sboms.length} SBOMs)`
-      : `advisory-gate: ${count} advisories found (${sboms.length} SBOMs, each listing packages), each in the ledger and within its deadline or exception`,
+      : `advisory-gate: ${count} advisories found (${sboms.length} SBOMs, each listing packages; ${[...dbs].join(", ")}), each in the ledger and within its deadline or exception`,
   );
   return problems.length > 0 ? 1 : 0;
 }

@@ -2,7 +2,7 @@
 // the pinned Clerk scripts, matches them with Grype and holds every advisory to the remediation time frames in
 // docs/security/risky-components.md through the ledger, security/advisories.json (scripts/advisory-gate.mjs).
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -26,6 +26,22 @@ const entry = (severity: string, firstSeen: string, exception: Exception = null,
   firstSeen,
   exception,
 });
+// A Grype JSON report with its descriptor; db defaults to a healthy one built the day before TODAY.
+function grypeReport(matches: object[], db?: object) {
+  const built = `${daysAgo(1)}T06:20:04Z`;
+  return {
+    matches,
+    descriptor: {
+      name: "grype",
+      version: "0.122.1",
+      configuration: { db: { "validate-age": true, "max-allowed-built-age": 432000000000000 } as Record<string, unknown> },
+      db: db ?? {
+        status: { schemaVersion: "v6.1.10", from: "https://grype.anchore.io/databases/v6/x.tar.zst", built, path: "/db/6/vulnerability.db", valid: true },
+        providers: { alpine: { captured: built, input: "xxh64:0953ee09bb06cafe" } },
+      },
+    },
+  };
+}
 const run = (findings: ReturnType<typeof finding>[], advisories: ReturnType<typeof entry>[], today = TODAY) =>
   gate(findings, { advisories }, today);
 
@@ -178,6 +194,8 @@ describe("an empty scan can't pass", () => {
     }
   };
   const ledgered = [entry("High", TODAY, { reason: "no fix", vendor: "Alpine", until: TODAY })];
+  const sbom = { bomFormat: "CycloneDX", components: [busybox] };
+  const match = { vulnerability: { id: "CVE-2026-0001", severity: "High" }, artifact: { name: "busybox", version: "1.37.0-r18", type: "apk", purl: COMPONENT } };
 
   it("an image whose SBOM came back empty fails the run, rather than turning its ledger entries into removable ones", () => {
     const { code, out } = runCli({ bomFormat: "CycloneDX" }, { matches: [] }, ledgered);
@@ -187,16 +205,66 @@ describe("an empty scan can't pass", () => {
   });
 
   it("an SBOM with no Grype report beside it fails; without any SBOM the CLI refuses to run", () => {
-    expect(runCli({ bomFormat: "CycloneDX", components: [busybox] }, null, ledgered).code).toBe(1);
-    expect(runCli({ bomFormat: "CycloneDX", components: [busybox] }, null, ledgered).out).toContain("no Grype report beside it");
-    expect(runCli(null, { matches: [] }, ledgered).code).toBe(1);
+    expect(runCli(sbom, null, ledgered).code).toBe(1);
+    expect(runCli(sbom, null, ledgered).out).toContain("no Grype report beside it");
+    expect(runCli(null, grypeReport([]), ledgered).code).toBe(1);
   });
 
   it("control: a scan with packages and the ledger's advisory passes", () => {
-    const report = { matches: [{ vulnerability: { id: "CVE-2026-0001", severity: "High" }, artifact: { name: "busybox", version: "1.37.0-r18", type: "apk", purl: COMPONENT } }] };
-    const { code, out } = runCli({ bomFormat: "CycloneDX", components: [busybox] }, report, ledgered);
+    const { code, out } = runCli(sbom, grypeReport([match]), ledgered);
     expect(out).toContain("1 SBOMs, each listing packages");
     expect(code).toBe(0);
+  });
+
+  describe("a scan made without a current vulnerability database can't pass", () => {
+    // descriptor.db as Grype 0.122.1 writes it (a real report from the CI artifact of run 47632648132): status, providers.
+    const db = (built: string, over: object = {}) => ({
+      status: { schemaVersion: "v6.1.10", from: "https://grype.anchore.io/databases/v6/x.tar.zst", built, path: "/db/6/vulnerability.db", valid: true, ...over },
+      providers: { alpine: { captured: built, input: "xxh64:0953ee09bb06cafe" }, nvd: { captured: built, input: "xxh64:dcdfb744c02e0c9d" } },
+    });
+    const at = (day: string) => `${day}T06:20:04Z`;
+    const failsNaming = (report: object, message: RegExp) => {
+      const { code, out } = runCli(sbom, report, ledgered);
+      expect(code).toBe(1);
+      expect(out).toMatch(/reports\/image-x\.json: /);
+      expect(out).toMatch(message);
+    };
+
+    it("a healthy report passes, and the gate line names the database it checked", () => {
+      const { code, out } = runCli(sbom, grypeReport([match], db(at(daysAgo(1)))), ledgered);
+      expect(code).toBe(0);
+      expect(out).toContain(`Grype DB v6.1.10 built ${at(daysAgo(1))}`);
+    });
+
+    it("a report with no descriptor.db fails, naming the report", () => {
+      failsNaming({ matches: [] }, /no vulnerability database/);
+      failsNaming({ matches: [], descriptor: { name: "grype", version: "0.122.1" } }, /no vulnerability database/);
+      failsNaming({ matches: [], descriptor: { name: "grype", db: { providers: {} } } }, /no vulnerability database/);
+    });
+
+    it("a report whose database was built more than 7 days before today fails; 7 days passes", () => {
+      expect(runCli(sbom, grypeReport([match], db(`${daysAgo(7)}T00:00:00Z`)), ledgered).code).toBe(0);
+      failsNaming(grypeReport([match], db(`${daysAgo(8)}T00:00:00Z`)), /more than 7 days before/);
+      failsNaming(grypeReport([], db("not a date")), /built time/);
+      failsNaming(grypeReport([], db(at(daysOn(2)))), /after today/);
+    });
+
+    it("a database Grype marked invalid, or one with no providers, fails", () => {
+      failsNaming(grypeReport([match], db(at(TODAY), { valid: false })), /not valid/);
+      failsNaming(grypeReport([match], { ...db(at(TODAY)), providers: {} }), /no providers/);
+    });
+
+    it("a report made with Grype's own age check off fails", () => {
+      const report = grypeReport([match], db(at(TODAY)));
+      report.descriptor.configuration.db["validate-age"] = false;
+      failsNaming(report, /validate-age/);
+    });
+
+    it('no "can be removed" line while a database problem stands', () => {
+      const { code, out } = runCli(sbom, grypeReport([], db(at(TODAY), { valid: false })), ledgered);
+      expect(code).toBe(1);
+      expect(out).not.toContain("can be removed");
+    });
   });
 });
 
@@ -212,6 +280,29 @@ describe("the supply-chain job", () => {
     expect(from.length).toBeGreaterThan(0);
     expect(new Set(listed).size).toBe(listed.length);
     expect([...listed].sort()).toEqual([...new Set([...compose, ...from])].sort());
+  });
+
+  it("the gate step can't be softened: no continue-on-error and no || true anywhere in the job", () => {
+    expect(job).not.toMatch(/continue-on-error/);
+    expect(job).not.toMatch(/\|\|\s*(true|:)\b/);
+  });
+
+  it("Syft and Grype run only with the committed configs, after a database update that must succeed", () => {
+    const calls = job.split("\n").filter((l) => /(^|\s)\.\/(syft|grype) /.test(l));
+    expect(calls.length).toBeGreaterThan(4);
+    for (const l of calls) expect(l, l).toMatch(/\.\/syft -c security\/syft\.yaml |\.\/grype -c security\/grype\.yaml /);
+    // -c replaces the search for .syft.yaml / .grype.yaml, and no job variable reconfigures either tool
+    expect(job).not.toMatch(/\b(SYFT|GRYPE)_(?!SHA256:)[A-Z0-9_]+:/); // the install steps' checksums aside
+    const update = job.indexOf("./grype -c security/grype.yaml db update");
+    expect(update).toBeGreaterThan(-1);
+    expect(update).toBeLessThan(job.indexOf('./grype -c security/grype.yaml "sbom:'));
+    expect(read("security/grype.yaml")).toMatch(/^ {2}validate-age: true$/m);
+    expect(read("security/grype.yaml")).toMatch(/^ {2}max-allowed-built-age: 120h$/m);
+    expect(read("security/syft.yaml")).toMatch(/^ {2}include-dev-dependencies: true$/m);
+  });
+
+  it("no repo file could reconfigure Syft or Grype", () => {
+    for (const f of [".syft.yaml", ".syft.yml", ".syft", ".grype.yaml", ".grype.yml", ".grype"]) expect(existsSync(new URL(f, ROOT)), f).toBe(false);
   });
 
   it("gates on the ledger, and runs on the same triggers as the audit job (the weekly run included)", () => {

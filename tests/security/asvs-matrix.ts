@@ -2359,6 +2359,7 @@ export const MATRIX: Record<string, Row> = {
       "tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails",
       "tests/unit/advisory-gate.test.ts#an expired exception fails; an unexpired one passes",
       "tests/unit/advisory-gate.test.ts#an image whose SBOM came back empty fails the run",
+      "tests/unit/advisory-gate.test.ts#a report whose database was built more than 7 days before today fails",
       "tests/unit/advisory-gate.test.ts#next.config.ts sets both names from that file",
       `${RISKY}#Detection, on every CI run`,
       `${RISKY}#Observed (2026-12-06)`,
