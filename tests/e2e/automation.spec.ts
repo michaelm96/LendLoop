@@ -27,7 +27,9 @@ const test = base.extend<{ as: (role: Role, path?: string) => Promise<Page> }>({
 });
 
 // A failed test keeps its trace in test-results/ (gitignored): the reminder-line flake has no known cause yet. Only this
-// spec, which types dates and tool names, never a password or a code (the global config sets no trace).
+// spec, which types dates and tool names, never a password or a code (the global config sets no trace). The trace still
+// holds the run users' Clerk session cookies, the Clerk testing token and Convex auth JWTs: global setup makes
+// test-results/ 0700 (privateOutputDirs), and teardown deletes the users.
 test.use({ trace: "retain-on-failure" });
 
 const LENDER = "notify-lender";
@@ -258,9 +260,12 @@ test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests
         convexRun("internal/admin:closeLoan", { loanId: l._id, outcome: "returned" });
     } catch (e) {
       const leftover = `could not close the overdue loan of "${tool.name}" (close it by hand: internal/admin:closeLoan): ${(e as Error).message}`;
-      if (!(failure instanceof Error)) throw new Error(leftover, { cause: e });
+      if (failure === undefined) throw new Error(leftover, { cause: e });
+      if (!(failure instanceof Error)) throw new AggregateError([failure, e], leftover);
+      // Once, in the message, and in the stack's copy of it, which is what the report prints.
+      const head = `${failure.name}: ${failure.message}`;
       failure.message += `\nAlso: ${leftover}`;
-      failure.stack += `\nAlso: ${leftover}`;
+      if (failure.stack?.startsWith(head)) failure.stack = `${failure.name}: ${failure.message}${failure.stack.slice(head.length)}`;
     }
   }
 });

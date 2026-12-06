@@ -2,7 +2,8 @@
 // (docker-compose.test.yml, brought up by scripts/test-stack.sh), or nowhere. Never to the dev stack: its Convex at
 // 127.0.0.1:3210 fills with fixtures, and the outage tests stop its n8n. Prints URLs only, never a key.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseEnv } from "node:util";
 
 export const TEST_STACK = {
@@ -117,12 +118,14 @@ export async function assertTestStackUp(suite: string): Promise<void> {
   );
 }
 
-// Playwright's output directories, private: a kept trace (automation.spec.ts) is a 0644 zip holding the run users'
-// session cookies, which a 0700 directory keeps from other local users. Created, or tightened if it exists. Global setup
-// calls it: Playwright removes these directories just before global setup, so any earlier call would be undone.
+// Playwright's output directories and playwright/.auth, private: a kept trace (automation.spec.ts) is a 0644 zip holding
+// the run users' session cookies, and storageState writes the saved sessions 0644 too. A 0700 directory keeps them from
+// other local users. Created, or tightened if it exists, with every file already in it set to 0600. Global setup calls
+// it: Playwright removes the output directories just before global setup, so any earlier call would be undone.
 export function privateOutputDirs(dirs: Iterable<string>): void {
   for (const dir of new Set(dirs)) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
+    for (const f of readdirSync(dir, { withFileTypes: true })) if (f.isFile()) chmodSync(join(dir, f.name), 0o600);
   }
 }

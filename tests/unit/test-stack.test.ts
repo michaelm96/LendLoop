@@ -209,29 +209,40 @@ describe("the guard refuses a checkout with a root .env (15.2.5)", () => {
 describe("E2E builds into its own directory, so the owner's next build keeps the dev Convex", () => {
   // A trace keeps every typed value (account-page.spec.ts types passwords, the sign-in helpers TOTP codes) and the
   // session cookies, in a world-readable zip: only a spec that types no secret opts in.
+  // Screenshots and videos show typed values too. Every way to turn any of them on: a trace, video or screenshot option
+  // (global or project `use`, test.use), tracing.start, or a CLI flag in an npm script.
   it("the global config records no trace; only automation.spec.ts opts in", () => {
     const use = /^ {2}use: (\{[^\n]*\}),$/m.exec(read("playwright.config.ts"))?.[1];
     expect(use).toBe('{ baseURL: "http://localhost:3000" }');
-    const tracing = readdirSync(new URL("../e2e", import.meta.url)).filter((f) => /\btrace\s*:/.test(read(`tests/e2e/${f}`)));
-    expect(tracing).toEqual(["automation.spec.ts"]);
+    const RECORDING = /\b(trace|video|screenshot)\s*:|\btracing\.start\b|--(trace|video|screenshot)\b/;
+    const files = ["playwright.config.ts", "package.json", ...readdirSync(new URL("../e2e", import.meta.url)).map((f) => `tests/e2e/${f}`)];
+    const found = files.flatMap((f) => read(f).split("\n").filter((l) => RECORDING.test(l)).map((l) => `${f}: ${l.trim()}`));
+    expect(found).toEqual(['tests/e2e/automation.spec.ts: test.use({ trace: "retain-on-failure" });']);
+    expect(RECORDING.test("  projects: [{ name: 'x', use: { video: 'on' } }],")).toBe(true); // control: a project-level option counts
   });
 
   // A kept trace is a 0644 zip holding session cookies: its directory is 0700, made so after Playwright clears it.
-  it("global setup makes Playwright's output directories private (0700), creating them or tightening them", () => {
+  // playwright/.auth holds the saved sessions (storageState writes them 0644) and TOTP secrets: private too, files included,
+  // however an earlier run or checkout left them.
+  it("global setup makes Playwright's output directories and playwright/.auth private (0700, files 0600), creating or tightening them", () => {
     const d = mkdtempSync(join(tmpdir(), "lendloop-output-"));
     try {
       const loose = join(d, "test-results");
       mkdirSync(loose, { mode: 0o755 });
       chmodSync(loose, 0o755);
+      writeFileSync(join(loose, "lender.json"), "{}", { mode: 0o644 });
+      chmodSync(join(loose, "lender.json"), 0o644);
       const fresh = join(d, "other", "test-results");
       privateOutputDirs([loose, fresh, loose]);
       expect([loose, fresh].map((p) => statSync(p).mode & 0o777)).toEqual([0o700, 0o700]);
+      expect(statSync(join(loose, "lender.json")).mode & 0o777).toBe(0o600);
     } finally {
       rmSync(d, { recursive: true, force: true });
     }
     const setup = read("tests/e2e/global-setup.ts");
     // First thing in global setup, which runs after Playwright removes the output directories and before any test.
-    expect(setup).toMatch(/^export default async function globalSetup\(config: FullConfig\): Promise<void> \{\n {2}privateOutputDirs\(config\.projects\.map\(\(p\) => p\.outputDir\)\);/m);
+    expect(setup).toMatch(/^export default async function globalSetup\(config: FullConfig\): Promise<void> \{\n {2}privateOutputDirs\(\[\.\.\.config\.projects\.map\(\(p\) => p\.outputDir\), AUTH_DIR\]\);/m);
+    expect(setup).not.toMatch(/mkdirSync\(AUTH_DIR/);
   });
 
   it("Playwright's webServer builds with NEXT_DIST_DIR=.next-e2e and never reuses a server already on port 3000", () => {
