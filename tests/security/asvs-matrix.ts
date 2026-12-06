@@ -2352,9 +2352,10 @@ export const MATRIX: Record<string, Row> = {
     evidence: [`${RISKY}#Dangerous functionality`],
   },
   "15.2.1": {
-    status: "owned",
+    status: "gap",
+    cause: "app",
     reason:
-      "CI (weekly too) scans lockfile, images, Clerk scripts; an empty scan or an unledgered or overdue advisory fails it. Policy exceptions: 882 of 1,103 (7 Critical, 288 High, 400 Medium, 68 Low, 119 Negligible; 189 Critical/High fixed upstream, not in our pins), all until 2027-01-05. CI isn't enforced.",
+      "Gate, ledger, 30-day caps in place. Policy exceptions: 882 of 1,103 (7 Critical, 288 High, 400 Medium, 68 Low, 119 Negligible; 189 Critical/High fixed upstream, not in our pins), all until 2027-01-05. Open: node image's npm (ours, Layer 4 PR 1b); ws until n8n 3.5.3 (beta, owner). CI isn't enforced.",
     evidence: [
       ".github/workflows/ci.yml#node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json",
       "tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails",
