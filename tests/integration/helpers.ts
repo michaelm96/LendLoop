@@ -13,12 +13,18 @@ import { SIGNATURE_HEADER, buildBody, hmacHex } from "../../convex/lib/signing";
 import { clerkApi, convexAs, newPassword, newSecret } from "../e2e/harness";
 import { addressesInRaw } from "./raw-mail";
 
-// The stack's published ports. The env overrides exist only to run against a second compose project on other ports.
-export const N8N = process.env.LENDLOOP_N8N_URL ?? "http://127.0.0.1:5678";
+// The test stack's URLs and env file, from .env.test.local (loadTestStack in tests/test-stack.ts). No default: every
+// default would be the dev stack's (127.0.0.1:5678, secrets/compose.env), so an unset one stops the run here.
+function stackEnv(name: string): string {
+  const v = process.env[name];
+  if (v === undefined || v === "") throw new Error(`${name} is not set: these helpers run on the test stack only (tests/test-stack.ts loads .env.test.local); run scripts/test-stack.sh up`);
+  return v;
+}
+export const N8N = stackEnv("LENDLOOP_N8N_URL");
 export const NOTIFY_URL = `${N8N}/webhook/lendloop-notify`;
-export const SITE = process.env.LENDLOOP_CONVEX_SITE_URL ?? "http://127.0.0.1:3211"; // Convex HTTP actions
-const CONVEX = process.env.CONVEX_SELF_HOSTED_URL ?? "http://127.0.0.1:3210";
-const MAILPIT = `${process.env.LENDLOOP_MAILPIT_URL ?? "http://127.0.0.1:8025"}/api/v1`;
+export const SITE = stackEnv("LENDLOOP_CONVEX_SITE_URL"); // Convex HTTP actions
+const CONVEX = stackEnv("CONVEX_SELF_HOSTED_URL");
+const MAILPIT = `${stackEnv("LENDLOOP_MAILPIT_URL")}/api/v1`;
 export const C2N_ID = "c2n-1"; // fixed: setup-automation.sh refuses any other key id
 export const N2C_ID = "n2c-1";
 export const OPS = "ops@lendloop.test";
@@ -45,7 +51,7 @@ let keys: Map<string, string> | undefined;
 // The HMAC keys and Mailpit's password from the stack's env file, all hex: secrets-test/compose.env, which the guard
 // (tests/test-stack.ts) requires, and where scripts/test-stack.sh keeps the keys. The last line wins, as in
 // setup-automation.sh.
-const ENV_FILE = process.env.LENDLOOP_ENV_FILE ?? "secrets/compose.env";
+const ENV_FILE = stackEnv("LENDLOOP_ENV_FILE");
 function fromEnvFile(name: KeyName | "MAILPIT_UI_PASSWORD"): string | undefined {
   keys ??= new Map(
     readFileSync(ENV_FILE, "utf8")
@@ -170,10 +176,20 @@ export const healthy = (service: string) =>
   until(`${service} to be healthy`, 120_000, () => (compose("ps", "--format", "{{.Health}}", service).trim() === "healthy" ? true : undefined));
 
 export const ALL_SERVICES = ["convex-backend", "n8n", "n8n-runners", "mailpit"];
-// Starts what is stopped and waits for health (a no-op for running services); Convex also until /version answers.
+// The host's way in answers again: a container's own health check passes before its proxy reaches it.
+const answers = (what: string, probe: () => Promise<unknown>) =>
+  until(`${what} to answer`, 120_000, () => probe().then(() => true, () => undefined));
+// Starts what is stopped and waits for health (a no-op for running services), then until each restored service answers
+// from the host: Convex on /version, n8n on /healthz and Mailpit's API, both through their proxies (intermittent failure:
+// the overdue reminder test ran right after the outage test's restore, before n8n and Mailpit answered).
 export async function restore(...services: string[]): Promise<void> {
   compose("up", "-d", "--wait", ...services);
   if (services.includes("convex-backend")) await convexUp();
+  if (services.includes("n8n"))
+    await answers("n8n /healthz", async () => {
+      if (!(await fetch(`${N8N}/healthz`)).ok) throw new Error("not yet");
+    });
+  if (services.includes("mailpit")) await answers("Mailpit's API", () => mailpit("/info"));
 }
 
 // ---- Convex CLI: scripts/convex.sh, with the test Convex's admin key from secrets-test/convex-admin.env ----

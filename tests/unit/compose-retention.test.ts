@@ -247,7 +247,7 @@ describe("n8n behind a proxy, with no route out (13.4.5, 14.3.2, 13.2.4, 15.2.5)
       .filter(Boolean);
     // smoke-infra checks the 404 itself; helpers.ts calls Mailpit's API, not n8n's.
     expect(callers.sort()).toEqual(["scripts/smoke-infra.sh", "tests/integration/helpers.ts"]);
-    expect(readFileSync(new URL("../../tests/integration/helpers.ts", import.meta.url), "utf8")).toMatch(/const MAILPIT = `\$\{process\.env\.LENDLOOP_MAILPIT_URL \?\? "http:\/\/127\.0\.0\.1:8025"\}\/api\/v1`;/);
+    expect(readFileSync(new URL("../../tests/integration/helpers.ts", import.meta.url), "utf8")).toContain('const MAILPIT = `${stackEnv("LENDLOOP_MAILPIT_URL")}/api/v1`;');
   });
 });
 
