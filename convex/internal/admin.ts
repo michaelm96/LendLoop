@@ -1,6 +1,6 @@
 // Operator commands (spec §4.8, §4.9, §6.8). Internal, so no client can call them; the operator runs them with the
 // deployment admin key, for example:
-//   npx convex run internal/admin:setRole '{"email":"ada@example.com","role":"admin"}'
+//   bash scripts/convex.sh run internal/admin:setRole '{"email":"ada@example.com","role":"admin"}'
 // Users are addressed by email, which is not unique (by_email is a plain index), so any ambiguity fails loudly.
 import { v } from "convex/values";
 import type { DatabaseReader } from "../_generated/server";

@@ -14,10 +14,10 @@ services:
     # default: its published ports and its route out, to Clerk's signing keys; automation: n8n, both ways
     networks: [default, automation]
     environment:
-      INSTANCE_NAME: ${INSTANCE_NAME:?run scripts/gen-secrets.sh}
+      INSTANCE_NAME: ${INSTANCE_NAME:?use scripts/compose (README §1) or run scripts/gen-secrets.sh}
       # 13.3.2: an env var, not a file: the image has no file variant (its read_credentials.sh reads this, else a file on
       # convex-data, else makes one), and run_backend.sh passes it on the backend's command line anyway
-      INSTANCE_SECRET: ${INSTANCE_SECRET:?run scripts/gen-secrets.sh}
+      INSTANCE_SECRET: ${INSTANCE_SECRET:?use scripts/compose (README §1) or run scripts/gen-secrets.sh}
       CONVEX_CLOUD_ORIGIN: http://127.0.0.1:3210
       CONVEX_SITE_ORIGIN: http://127.0.0.1:3211
       DISABLE_BEACON: "true"
@@ -77,8 +77,8 @@ services:
   n8n:
     image: docker.n8n.io/n8nio/n8n@sha256:239af82b5092901ccf086942e1312a535faf6e329053ba653dad310eba119d19 # 3.4.4
     # no port: the host reaches the editor, /rest and /webhook through n8n-proxy, on 127.0.0.1:5678 as before
-    # Not a secret: gen-secrets.sh writes it once the files in secrets/ match .env. Without it, up and config refuse.
-    labels: ["lendloop.secrets=${LENDLOOP_SECRET_FILES:?run scripts/gen-secrets.sh --add-missing}"]
+    # Not a secret: gen-secrets.sh writes it once the files in secrets/ match secrets/compose.env. Without it, up and config refuse.
+    labels: ["lendloop.secrets=${LENDLOOP_SECRET_FILES:?use scripts/compose (README §1) or run scripts/gen-secrets.sh --add-missing}"]
     volumes:
       - n8n-data:/home/node/.n8n
     # 13.3.2: n8n reads each from its file (@n8n/config readEnv, which trims). Never set the plain names beside them: n8n
@@ -165,7 +165,7 @@ services:
     environment: # dev-only, but it keeps every delivered email: bound it by count and by age
       MP_MAX_MESSAGES: "500"
       MP_MAX_AGE: 7d
-      MP_UI_AUTH_FILE: /run/secrets/mailpit-ui-auth # 14.2.6: its UI and API ask for the login in .env (gen-secrets.sh)
+      MP_UI_AUTH_FILE: /run/secrets/mailpit-ui-auth # 14.2.6: its UI and API ask for the login in secrets/compose.env (gen-secrets.sh)
     secrets: [mailpit-ui-auth]
     # no port: the host reaches the UI and API through mailpit-proxy, and n8n reaches SMTP on the mail network
     networks: [mail]

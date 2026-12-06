@@ -85,7 +85,7 @@ function repo(files: Record<string, [body: string, mode: number]> = {}) {
 }
 const RECORDS = ["calls.txt", "creds.json", "convex-env.txt", "npx-env.txt"]; // what the stubs write, per run
 const lines = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []);
-const runEnv = (d: string, env: Record<string, string>) => ({
+const runEnv = (d: string, env: Record<string, string>): NodeJS.ProcessEnv => ({
   NODE_ENV: "test",
   PATH: `${join(d, "bin")}:/usr/bin:/bin`,
   HOME: d,

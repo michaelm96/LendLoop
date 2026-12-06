@@ -2064,9 +2064,10 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Containers get only the secrets they name; compose's values and the admin key sit in secrets/ (600), never a file Next.js loads; but Convex's backend takes INSTANCE_SECRET as an env var (no file variant), Convex's functions read every env var, and one host file holds compose's; production note.",
+      "Containers get only the secrets they name; compose's values and the admin key sit in secrets/ (700; env files 600, 4 secret files 644), not a file Next.js loads; but Convex's backend takes INSTANCE_SECRET as an env var, its functions read all env vars, one host file holds compose's; production note.",
     evidence: [
       "tests/unit/env-split.test.ts#no compose secret name appears in any file Next.js loads",
+      'scripts/gen-secrets.sh#chmod 644 "$file"',
       "tests/unit/env-split.test.ts#gen-secrets writes secrets/compose.env and secrets/convex-admin.env at mode 600",
       "docker-compose.yml#N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n-encryption-key",
       `${C6_PINS}#compose secret files (13.3.2)`,

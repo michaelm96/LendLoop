@@ -304,11 +304,11 @@ describe("compose secret files (13.3.2)", () => {
     for (const name of ["N8N_ENCRYPTION_KEY", "POSTGRES_PASSWORD", "POSTGRES_SUPERUSER_PASSWORD", "N8N_RUNNERS_AUTH_TOKEN"]) {
       expect(COMPOSE, name).not.toContain(`\${${name}`);
     }
-    expect(values(block("convex-backend"), "INSTANCE_SECRET")).toEqual(["${INSTANCE_SECRET:?run"]);
+    expect(values(block("convex-backend"), "INSTANCE_SECRET")).toEqual(["${INSTANCE_SECRET:?use"]);
   });
 
   it("compose refuses to run until gen-secrets.sh has written the files, and says to run it", () => {
-    expect(list("n8n", "labels")).toEqual(["lendloop.secrets=${LENDLOOP_SECRET_FILES:?run scripts/gen-secrets.sh --add-missing}"]);
+    expect(list("n8n", "labels")).toEqual(["lendloop.secrets=${LENDLOOP_SECRET_FILES:?use scripts/compose (README §1) or run scripts/gen-secrets.sh --add-missing}"]);
     expect(COMPOSE.match(/LENDLOOP_SECRET_FILES/g)).toHaveLength(1);
   });
 
