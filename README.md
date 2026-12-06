@@ -350,6 +350,7 @@ Names only; values never go in this file. "Set in": `.env` is read by compose, a
 | `NEXT_PUBLIC_CONVEX_URL` | `.env.local` | no | Convex address used by the browser and by Next on the server | You (section 2) |
 | `CONVEX_SELF_HOSTED_URL` | `.env.local` | no | Convex address used by the Convex CLI | You (section 2) |
 | `CONVEX_SELF_HOSTED_ADMIN_KEY` | `.env.local` | yes | Deployment admin key for the Convex CLI | `docker compose exec convex-backend ./generate_admin_key.sh` |
+| `NEXT_DIST_DIR` | Playwright config | no | Next's build directory. E2E only: `.next-e2e`, so the owner's `.next` is untouched | `playwright.config.ts` |
 
 `docs/security/secrets-and-rotation.md` owns rotation and revocation.
 

@@ -3,7 +3,7 @@
 // scripts/test-stack.sh), never to the dev stack: its own ports, volumes and secret files, and a guard that refuses a run
 // aimed at the dev Convex or a missing test stack, naming the fix.
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TEST_STACK, testStackProblem } from "../test-stack";
 
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
@@ -136,18 +136,18 @@ describe("E2E builds into its own directory, so the owner's next build keeps the
   });
 
   it("next.config.ts maps NEXT_DIST_DIR to distDir, defaulting to .next", async () => {
-    const prev = process.env.NEXT_DIST_DIR;
-    try {
-      process.env.NEXT_DIST_DIR = ".next-e2e";
-      const withVar = (await import(`../../next.config.ts?with=${Date.now()}`)).default;
-      expect(withVar.distDir).toBe(".next-e2e");
-      delete process.env.NEXT_DIST_DIR;
-      const without = (await import(`../../next.config.ts?without=${Date.now()}`)).default;
-      expect(without.distDir).toBe(".next");
-    } finally {
-      if (prev === undefined) delete process.env.NEXT_DIST_DIR;
-      else process.env.NEXT_DIST_DIR = prev;
-    }
+    vi.stubEnv("NEXT_DIST_DIR", ".next-e2e");
+    vi.resetModules();
+    expect((await import("../../next.config")).default.distDir).toBe(".next-e2e");
+    vi.unstubAllEnvs();
+    delete process.env.NEXT_DIST_DIR;
+    vi.resetModules();
+    expect((await import("../../next.config")).default.distDir).toBe(".next");
+  });
+
+  it("build cleans the standalone env copy in whichever dist dir it built", () => {
+    const { scripts } = JSON.parse(read("package.json"));
+    expect(scripts.build).toBe('next build && rm -f "${NEXT_DIST_DIR:-.next}"/standalone/.env*');
   });
 
   it(".next-e2e and secrets-test stay out of git, the app image and lint", () => {

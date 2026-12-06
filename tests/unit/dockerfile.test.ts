@@ -108,7 +108,7 @@ describe("the app image's Dockerfile (13.4.1)", () => {
   // next build copies the root .env, compose's file with every infrastructure secret, into .next/standalone (final
   // review A-I1). The image never gets one (.dockerignore), but a standalone output shipped another way would.
   it("npm run build deletes the .env copies next build puts in the standalone output", () => {
-    expect(PKG.scripts.build).toBe("next build && rm -f .next/standalone/.env*");
+    expect(PKG.scripts.build).toBe('next build && rm -f "${NEXT_DIST_DIR:-.next}"/standalone/.env*');
   });
 
   // Controls: each fixture is the real Dockerfile with one change, so a check that passes is not vacuous.

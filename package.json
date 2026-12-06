@@ -4,7 +4,7 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build && rm -f .next/standalone/.env*",
+    "build": "next build && rm -f \"${NEXT_DIST_DIR:-.next}\"/standalone/.env*",
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
