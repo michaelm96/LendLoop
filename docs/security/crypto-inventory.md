@@ -79,7 +79,7 @@ How LendLoop moves to new cryptographic standards, post-quantum ones included (A
 
 - **No password hashing of LendLoop's own.** Users' passwords are held by Clerk, whose hashing is not documented on the Clerk pages checked (matrix 11.4.2). n8n hashes its owner account's password with bcrypt at cost 10 (the stored hash's `$2a$10$` prefix, observed below), which Appendix C rates approved at cost 10 or more, and Postgres keeps the SCRAM verifier above.
 - **No encryption at rest of LendLoop's own.** Convex's data volume, n8n's Postgres data (apart from the credential encryption above) and Mailpit's stored messages are plain files on the Docker host. Disk encryption is the host's locally and the hosting provider's in production (production note).
-- **No isolated security module.** Keys live in environment variables, `.env` files and process memory, and every cryptographic operation runs inside the Convex, n8n, Node.js or openssl process (matrix 13.3.3 gap and 13.3.1 vault gap; production note).
+- **No isolated security module.** Keys live in environment variables, env files under `secrets/` and process memory, and every cryptographic operation runs inside the Convex, n8n, Node.js or openssl process (matrix 13.3.3 gap and 13.3.1 vault gap; production note).
 - **No certificate, TLS endpoint or key exchange of LendLoop's own**, no LendLoop key derived from a password (Postgres's SCRAM verifier above is the platform's), and no step-up assertion: spec §6.4's signed admin assertion is not built (Layer 4).
 
 ## Observed on the running stack (2026-12-03)
@@ -112,7 +112,7 @@ Read-only reads and probes against the local compose stack and a `next dev` serv
   - On `next start`: TRACE answered 500 `Internal Server Error` and a POST with an unknown `Next-Action` answered 400 `Invalid Server Action request.`, both as `text/plain` with no charset.
   - No `X-Powered-By` header.
   - The installed client bootstrap (`node_modules/next/dist/client/app-bootstrap.js#const version = "16.4.6"`) exposes that version to every page as `window.next.version`, in production builds too.
-- **File modes in this checkout:** `.env` is `-rw-------` (`scripts/gen-secrets.sh#chmod 600 .env`). `.env.local`, made by copying the example as README §2 said before closure task C6, is `-rw-r--r--`, readable by every local user. Since C6, `scripts/gen-secrets.sh` creates it at mode 600, and `scripts/migrate-c6.sh` sets an existing one to 600.
+- **File modes in this checkout:** `.env` is `-rw-------` (`scripts/gen-secrets.sh#chmod 600 "$env"`, which writes `secrets/compose.env` since the secrets split). `.env.local`, made by copying the example as README §2 said before closure task C6, is `-rw-r--r--`, readable by every local user. Since C6, `scripts/gen-secrets.sh` creates it at mode 600, and `scripts/migrate-c6.sh` sets an existing one to 600.
 
 ## Observed on a throwaway stack built from this compose file (2026-12-03)
 

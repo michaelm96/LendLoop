@@ -294,7 +294,7 @@ The Clerk probes could not settle these four (`docs/security/sessions.md#Pre-lau
   - Delete the `secrets/compose.env` copy once provisioning is done.
   - Keep the Clerk secret key on the Next.js host only, and the Convex admin key in the deploy pipeline only: never on the app host.
   - Check file owners and modes on the production host's operating system.
-- **Why.** Today one file holds every compose secret, Next.js loads it, and any package in the Next.js server could read the keys that run anything on Convex.
+- **Why.** Today one host file holds every compose secret and another the Convex admin key, which runs anything on Convex. Next.js loads neither, but anyone who can read the host's `secrets/` holds them all.
 
 **The rotation schedule** (13.2.1)
 - **Today.** Nothing expires. Rotation is a manual cut-over (`docs/security/secrets-and-rotation.md#Rotating the signing keys`), and the HMAC key IDs are fixed, so an old key and a new one can't be valid at once.

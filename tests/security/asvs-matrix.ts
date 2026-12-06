@@ -159,7 +159,7 @@ export const MATRIX: Record<string, Row> = {
   "1.2.5": {
     status: "owned",
     reason:
-      "No LendLoop runtime code runs an OS command (Convex runs in isolates, the Next server spawns nothing), n8n's Code nodes may require only crypto, and the operator scripts take only fixed flags, matched literally, read .env and two env vars, pattern-check the keys and pipe Convex env values on stdin.",
+      "No LendLoop runtime code runs an OS command (Convex runs in isolates, the Next server spawns nothing), n8n's Code nodes may require only crypto, and the operator scripts take only fixed flags, matched literally, read files under secrets/, pattern-check the keys and pipe Convex env values on stdin.",
     evidence: [
       "infra/n8n/n8n-task-runners.json#\"NODE_FUNCTION_ALLOW_BUILTIN\": \"crypto\"",
       "tests/unit/workflow-exports.test.ts#every Code node is JavaScript and requires nothing but crypto",
@@ -1626,7 +1626,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "hosting",
     reason:
-      "secrets-and-rotation.md takes each LendLoop key through NIST SP 800-57's lifecycle and names its holders; the HMAC keys leave the host after setup, so only Convex and n8n hold them, but the host's secrets/compose.env is a third holder of compose's shared secrets, read at each start; production note.",
+      "secrets-and-rotation.md runs each key through SP 800-57's lifecycle and names its holders; the HMAC keys leave the host after setup, so only Convex and n8n hold them, but the host is a third holder of compose's shared secrets (the secrets/ files, plus redundant compose.env copies); production note.",
     evidence: [
       `${SECRETS}#runs its own keys through the key lifecycle of`,
       "tests/unit/env-split.test.ts#setup-automation removes the HMAC keys from the host after installing them on the dev stack, and keeps them on the test stack",
@@ -1979,7 +1979,7 @@ export const MATRIX: Record<string, Row> = {
   "13.1.4": {
     status: "owned",
     reason:
-      "secrets-and-rotation.md names each secret LendLoop's security depends on, with its purpose, store, readers and leak impact, and sets a rotation schedule weighted by that impact (shortest for the HMAC keys, held in three places).",
+      "secrets-and-rotation.md names each secret LendLoop's security depends on, with its purpose, store, readers and leak impact, and sets a rotation schedule weighted by that impact (shortest for the HMAC keys, held in two places).",
     evidence: [`${SECRETS}#Recommended for production; the production note repeats it.`, `${SECRETS}#Each is held in two places`],
   },
   "13.2.1": {
@@ -2052,9 +2052,9 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "hosting",
     reason:
-      "Secrets sit in .env (mode 600), .env.local, the Convex env and n8n's encrypted credentials, never in source (tests and gitleaks check), but no vault or HSM creates, guards or destroys them, on spec §7's known-gaps list for the production note.",
+      "Secrets sit in secrets/ (env files at mode 600 in a 700 directory), .env.local, the Convex env and n8n's encrypted credentials, never in source (tests and gitleaks check), but no vault or HSM creates, guards or destroys them, on spec §7's known-gaps list for the production note.",
     evidence: [
-      "scripts/gen-secrets.sh#chmod 600 .env",
+      'scripts/gen-secrets.sh#chmod 600 "$env"',
       "tests/unit/workflow-exports.test.ts#no hmacSecret or password key holds a value",
       `${SECRETS}#No secrets manager or hardware module creates, guards or destroys them`,
       `${SPEC}#13.3.1 (vault)`,
