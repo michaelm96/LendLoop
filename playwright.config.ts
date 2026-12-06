@@ -12,8 +12,8 @@ export default defineConfig({
   // Tests in a file run in order (flows.spec.ts relies on it: concurrency before suspension); files run in parallel.
   fullyParallel: false,
   retries: 0,
-  // A failed test keeps its trace in test-results/ (gitignored): the reminder-line flake has no known cause yet.
-  use: { baseURL: "http://localhost:3000", trace: "retain-on-failure" },
+  // No trace here: a trace keeps typed values (passwords, TOTP codes) and session cookies. One spec opts in.
+  use: { baseURL: "http://localhost:3000" },
   webServer: {
     command: "npm run build && npm run start",
     url: "http://localhost:3000",

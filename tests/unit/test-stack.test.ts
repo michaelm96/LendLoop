@@ -207,6 +207,15 @@ describe("the guard refuses a checkout with a root .env (15.2.5)", () => {
 });
 
 describe("E2E builds into its own directory, so the owner's next build keeps the dev Convex", () => {
+  // A trace keeps every typed value (account-page.spec.ts types passwords, the sign-in helpers TOTP codes) and the
+  // session cookies, in a world-readable zip: only a spec that types no secret opts in.
+  it("the global config records no trace; only automation.spec.ts opts in", () => {
+    const use = /^ {2}use: (\{[^\n]*\}),$/m.exec(read("playwright.config.ts"))?.[1];
+    expect(use).toBe('{ baseURL: "http://localhost:3000" }');
+    const tracing = readdirSync(new URL("../e2e", import.meta.url)).filter((f) => /\btrace\s*:/.test(read(`tests/e2e/${f}`)));
+    expect(tracing).toEqual(["automation.spec.ts"]);
+  });
+
   it("Playwright's webServer builds with NEXT_DIST_DIR=.next-e2e and never reuses a server already on port 3000", () => {
     const config = read("playwright.config.ts");
     expect(config).toContain("NEXT_DIST_DIR: TEST_STACK.distDir");

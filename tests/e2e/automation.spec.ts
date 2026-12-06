@@ -26,6 +26,10 @@ const test = base.extend<{ as: (role: Role, path?: string) => Promise<Page> }>({
   },
 });
 
+// A failed test keeps its trace in test-results/ (gitignored): the reminder-line flake has no known cause yet. Only this
+// spec, which types dates and tool names, never a password or a code (the global config sets no trace).
+test.use({ trace: "retain-on-failure" });
+
 const LENDER = "notify-lender";
 const BORROWER = "notify-borrower";
 type Tool = { id: string; name: string; today: string };
@@ -219,7 +223,7 @@ test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests
   // Everything from the import on is inside the try, so the loan is closed on any failure (intermittent failure: a failure
   // between the import and the try left an open overdue loan, reminded daily). The finally finds it by tool, as the
   // failure may be the read that would have named it.
-  let failed = false;
+  let failure: unknown;
   try {
     // Overdue the way tests/integration/automation.int.test.ts makes it (seedOverdueLoan): an approved loan that ended two
     // days ago (Convex's today), imported with the test stack's admin key; here between this run's real users, so the
@@ -244,17 +248,19 @@ test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests
     expect(reminders.map((r) => r.status), `the reminders row for the loan on ${forDate}`).toEqual(["sent"]);
     await rowShows(borrowerPage, "/requests", tool, "Reminder sent to borrower");
   } catch (e) {
-    failed = true;
+    failure = e;
     throw e;
   } finally {
-    // Left open, this stack would remind it daily. A cleanup failure never replaces the test's own: it is reported only
-    // when the test passed.
+    // Left open, this stack would remind it daily. A cleanup failure never replaces the test's own error: it is added to
+    // it, naming the tool whose loan is left open, so the leftover is in the report either way.
     try {
       for (const l of convexData<{ _id: string; toolId: string; status: string }>("loans").filter((l) => l.toolId === tool.id && l.status === "approved"))
         convexRun("internal/admin:closeLoan", { loanId: l._id, outcome: "returned" });
     } catch (e) {
-      if (!failed) throw e;
-      console.warn(`closing the overdue loan of ${tool.name} failed after the test failed: ${(e as Error).message}`);
+      const leftover = `could not close the overdue loan of "${tool.name}" (close it by hand: internal/admin:closeLoan): ${(e as Error).message}`;
+      if (!(failure instanceof Error)) throw new Error(leftover, { cause: e });
+      failure.message += `\nAlso: ${leftover}`;
+      failure.stack += `\nAlso: ${leftover}`;
     }
   }
 });
