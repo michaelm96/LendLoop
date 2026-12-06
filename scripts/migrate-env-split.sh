@@ -57,6 +57,8 @@ else
   : > secrets/convex-admin.env
 fi
 chmod 600 secrets/convex-admin.env
+# Next.js's dotenv also reads `export NAME=`, indented, spaced and `NAME: value` lines, which the move above skips.
+! grep -q 'CONVEX_SELF_HOSTED_ADMIN_KEY' .env.local 2>/dev/null || put_back ".env.local still names CONVEX_SELF_HOSTED_ADMIN_KEY on a line that isn't one plain NAME=value line: make it one, then run this again"
 
 # 3 and 4.
 rm .env

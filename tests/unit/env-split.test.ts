@@ -354,6 +354,18 @@ describe("scripts/migrate-env-split.sh: the owner's stack onto the split layout"
     expect(changers(r.calls)).toEqual([]);
   });
 
+  it("puts everything back when .env.local holds the admin key in a form the move skips (export, `NAME: value`), which Next.js would still load", () => {
+    const local = `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_x\nexport CONVEX_SELF_HOSTED_ADMIN_KEY=made-up-admin-key\n`;
+    const d = owner(OLD_ENV, { ".env.local": [local, 0o600] });
+    const r = run(d, "migrate-env-split.sh", ["--yes"]);
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(".env.local still names CONVEX_SELF_HOSTED_ADMIN_KEY");
+    expect(readFileSync(join(d, ".env"), "utf8")).toBe(OLD_ENV);
+    expect(readFileSync(join(d, ".env.local"), "utf8")).toBe(local);
+    expect(existsSync(join(d, "secrets/compose.env"))).toBe(false);
+    expect(r.out).not.toContain("made-up-admin-key");
+  });
+
   it.each<[string, () => string, string]>([
     ["no .env", () => repo({ "secrets/compose.env": [OLD_ENV, 0o600] }), "no .env"],
     ["a stack split already", () => owner(OLD_ENV, { "secrets/compose.env": [OLD_ENV, 0o600] }), "secrets/compose.env exists"],
