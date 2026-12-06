@@ -32,7 +32,7 @@ const STUBS: Record<string, string> = {
   // `compose config` prints the env file it would read, so a migration that changes a value changes the fingerprint.
   // Each call's compose target goes to its own record ($COMPOSEENV), so the calls list keeps one line per call. Knobs:
   // UP_EXIT (`compose up -d --wait` fails), CONFIG_DIFF (the new file resolves another configuration), PS_TAIL (`ps`
-  // prints that many more lines after n8n, past a pipe's buffer). A plain
+  // prints that many more lines after n8n, past a pipe's buffer), PS_NO_N8N (n8n alone is not running). A plain
   // `compose config` reads COMPOSE_ENV_FILES when it is set, as compose does.
   docker: `#!/bin/bash
 echo "docker $*" >> "$REC"
@@ -40,7 +40,7 @@ echo "$COMPOSE_PROJECT_NAME $COMPOSE_FILE $COMPOSE_ENV_FILES" >> "$COMPOSEENV"
 case "$*" in
   "run --rm -i --network none caddy@sha256:"*) cat >/dev/null; printf '$2a$10$%s\\n' "$(printf 'x%.0s' {1..53})" ;;
   "compose up -d --wait") echo " Container lendloop-test-n8n-1 Healthy "; exit "$UP_EXIT" ;;
-  "compose ps --status running --services") printf '%s\\n' convex-backend convex-dashboard n8n-postgres n8n n8n-runners n8n-proxy mailpit mailpit-proxy; [ -z "$PS_TAIL" ] || seq "$PS_TAIL" ;;
+  "compose ps --status running --services") printf '%s\\n' convex-backend convex-dashboard n8n-postgres $([ -n "$PS_NO_N8N" ] || echo n8n) n8n-runners n8n-proxy mailpit mailpit-proxy; [ -z "$PS_TAIL" ] || seq "$PS_TAIL" ;;
   "volume inspect -f {{.CreatedAt}} "*) echo "2026-12-06T00:00:00Z" ;;
   "compose exec -T convex-backend ./generate_admin_key.sh") printf 'Admin key:\\nmade-up-test-admin-key\\n' ;;
   "compose cp "*" n8n:/tmp/lendloop-credentials.json") cat "$3" >> "$CREDS" ;;
@@ -313,6 +313,16 @@ describe("the HMAC keys leave the host once setup has installed them (11.1.1)", 
 
   // `ps | grep -q` under pipefail: grep exits at the first match, and ps, still writing, dies of SIGPIPE, failing the
   // pipeline. With more output than a pipe holds after n8n, that happens every time, not once in a hundred runs.
+  // n8n-postgres and n8n-runners still running are not n8n: the match is the whole line.
+  it("refuses when n8n is not running, though services whose names contain n8n are, before any other call", () => {
+    const d = dev();
+    const r = run(d, "setup-automation.sh", [], { PS_NO_N8N: "1" });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain("n8n is not running");
+    expect(r.calls).toEqual(["docker compose ps --status running --services"]);
+    expect(readFileSync(join(d, "secrets/compose.env"), "utf8")).toBe(`${COMPOSE_ENV}\n${KEYS}\n`);
+  });
+
   it("finds n8n running however much `docker compose ps` prints after it", () => {
     const d = dev();
     const r = run(d, "setup-automation.sh", [], { PS_TAIL: "50000" });

@@ -156,7 +156,7 @@ export const compose = (...args: string[]) => cmd("docker", ["compose", ...args]
 const convexUp = () =>
   until("Convex /version", 120_000, async () => {
     try {
-      return (await fetch(`${CONVEX}/version`)).ok ? true : undefined;
+      return (await fetch(`${CONVEX}/version`, { signal: AbortSignal.timeout(5_000) })).ok ? true : undefined;
     } catch {
       return undefined;
     }

@@ -164,14 +164,17 @@ describe("gate", () => {
     expect(run([finding("Severe")], [entry("High", TODAY)]).problems[0]).toMatch(/severity Severe/);
   });
 
-  // Checked on the later of the newest firstSeen and today (UTC): today alone can still be the day before an entry seeded
-  // today (a UTC+8 machine before 08:00), which the gate rightly calls "after today"; the newest firstSeen alone would
-  // call a renewed exception (until more than 30 days after it) malformed.
+  // Checked on the later of the newest firstSeen and today (UTC), but never past tomorrow: today alone can still be the day
+  // before an entry seeded today (a UTC+8 machine before 08:00), which the gate rightly calls "after today"; the newest
+  // firstSeen alone would call a renewed exception (until more than 30 days after it) malformed; and the cap keeps a
+  // future-dated firstSeen (a typo) failing.
   it("the committed ledger is well formed", () => {
     const ledger = JSON.parse(read("security/advisories.json"));
     const newest = (ledger.advisories as { firstSeen: string }[]).map((a) => a.firstSeen).sort().at(-1)!;
     const today = new Date().toISOString().slice(0, 10);
-    expect(gate([], ledger, newest > today ? newest : today).problems).toEqual([]);
+    const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+    const day = [newest > today ? newest : today, tomorrow].sort()[0];
+    expect(gate([], ledger, day).problems).toEqual([]);
   });
 
   // An owner-deferred exception (docs/security/risky-components.md: the fix is LendLoop's, put off) is a gap of LendLoop's
@@ -184,8 +187,10 @@ describe("gate", () => {
     for (const a of all.filter((a) => a.exception !== null)) {
       expect(/^Owner-deferred\b/.test(a.exception!.reason), `${a.id}: an Owner-deferred reason iff a LendLoop vendor`).toBe(a.exception!.vendor.startsWith("LendLoop"));
     }
-    expect(deferred.length).toBeGreaterThan(0); // today: the node image's npm and ws (n8n 3.5.3)
-    if (deferred.length > 0) expect([MATRIX["15.2.1"].status, MATRIX["15.2.1"].cause]).toEqual(["gap", "app"]);
+    // Deliberate for today (the node image's npm and ws, n8n 3.5.3): remove this line with the last owner-deferred exception,
+    // when 15.2.1 can be reconsidered.
+    expect(deferred.length).toBeGreaterThan(0);
+    expect([MATRIX["15.2.1"].status, MATRIX["15.2.1"].cause]).toEqual(["gap", "app"]);
   });
 
   // The exceptions are what 15.2.1's gate passes on, so the matrix discloses them, recounted from the ledger.
