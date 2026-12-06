@@ -1,6 +1,7 @@
 // The guard for every E2E and integration run (U1): they go to the test stack, compose project lendloop-test
 // (docker-compose.test.yml, brought up by scripts/test-stack.sh), or nowhere. Never to the dev stack: its Convex at
 // 127.0.0.1:3210 fills with fixtures, and the outage tests stop its n8n. Prints URLs only, never a key.
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 
 export const TEST_STACK = {
@@ -58,16 +59,30 @@ export function loadTestStack(): void {
   if (existsSync(".env.local")) process.loadEnvFile(".env.local");
   const problem = testStackProblem(process.env, hasEnvLocal);
   if (problem !== null) throw new Error(`refusing to run: ${problem}`);
+  // Before Playwright starts its webServer (a build, then a 4-minute wait that a stopped stack only times out), and before
+  // --list. Once per run: Playwright's workers load this config too.
+  if (process.env.TEST_WORKER_INDEX === undefined) {
+    const down = testStackDown(process.env);
+    if (down !== null) throw new Error(`refusing to run: ${down}`);
+  }
+}
+
+// Why the test stack's Convex and n8n don't answer, or null. Synchronous (a child node fetches), as config loading can't
+// await. Called only once testStackProblem passed, so the URLs are the test stack's.
+export function testStackDown(env: Env): string | null {
+  const urls = [`${env.CONVEX_SELF_HOSTED_URL}/version`, `${env.LENDLOOP_N8N_URL}/healthz`];
+  const probe = `Promise.all(${JSON.stringify(urls)}.map((u) => fetch(u, { signal: AbortSignal.timeout(5000) }).then((r) => (r.ok ? "" : u), () => u))).then((d) => process.stdout.write(d.filter(Boolean).join(" ")))`;
+  const r = spawnSync(process.execPath, ["-e", probe], { encoding: "utf8", timeout: 15_000 });
+  const down = r.status === 0 ? r.stdout.trim() : urls.join(" ");
+  return down === "" ? null : `the test stack does not answer at ${down}; ${UP}`;
 }
 
 // For the global setups: the test stack answers, and which URLs this run uses (URLs only, for the run log).
 export async function assertTestStackUp(suite: string): Promise<void> {
   const convex = process.env.CONVEX_SELF_HOSTED_URL!;
   const n8n = process.env.LENDLOOP_N8N_URL!;
-  for (const url of [`${convex}/version`, `${n8n}/healthz`]) {
-    const ok = await fetch(url, { signal: AbortSignal.timeout(5_000) }).then((r) => r.ok).catch(() => false);
-    if (!ok) throw new Error(`refusing to run: the test stack does not answer at ${url}; ${UP}`);
-  }
+  const down = testStackDown(process.env); // again: the stack may have stopped while Playwright built the app
+  if (down !== null) throw new Error(`refusing to run: ${down}`);
   console.log(
     `${suite} on the test stack (compose project ${process.env.COMPOSE_PROJECT_NAME}): Convex ${convex}, browser Convex ${process.env.NEXT_PUBLIC_CONVEX_URL}, Convex HTTP actions ${process.env.LENDLOOP_CONVEX_SITE_URL}, n8n ${n8n}, Mailpit ${process.env.LENDLOOP_MAILPIT_URL}`,
   );

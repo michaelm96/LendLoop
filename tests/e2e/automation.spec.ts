@@ -6,7 +6,8 @@
 import { test as base, errors, expect, type Page } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
-import { NOREPLY, addressesIn, clearMail, compose, mailStays, mailTo, message, n8nReady, outboxFor, restore, until, waitForMail } from "../integration/helpers";
+import { NOREPLY, addressesIn, clearMail, compose, convexImport, convexRun, mailStays, mailTo, message, n8nReady, outboxFor, restore, runOverdue, until, waitForMail } from "../integration/helpers";
+import { testStackProblem } from "../test-stack";
 import { convexAs, cspViolations, openApp, readRun, runUser, statePath, tokenOf, type Role } from "./harness";
 
 // `as(role, path)` opens the app in that user's saved session; every context closes after the test (as in flows.spec.ts).
@@ -203,4 +204,37 @@ test("n8n stopped when the request is made: the request succeeds at once, and ex
   const [loan] = await myLoans(borrowerPage, tool);
   expect((await delivered(loan.id, "request_created")).attempts).toBeGreaterThanOrEqual(2);
   await mailStays(lender.email, tool.name, 1, 10_000);
+});
+
+test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests after the overdue workflow runs`, async ({ as }) => {
+  // This test imports a loan and runs n8n: never on the dev stack (playwright.config.ts already refused it; checked again).
+  expect(testStackProblem(process.env, true)).toBeNull();
+  // Poll bounds: runOverdue 240 s (its CLI timeout) + rowShows 47 s = 287 s; plus 50 s for the CLI import and reads, the
+  // UI and the hooks = 337 s.
+  test.setTimeout(340_000);
+  const [lenderId, borrowerId] = [runUser(LENDER).convexId, runUser(BORROWER).convexId];
+  if (lenderId === undefined || borrowerId === undefined) throw new Error("global-setup recorded no Convex id for the notify users");
+  const tool = await lenderTool(await as(LENDER), "Notify Overdue Jack");
+  const borrowerPage = await as(BORROWER);
+  // Overdue the way tests/integration/automation.int.test.ts makes it (seedOverdueLoan): an approved loan that ended two
+  // days ago (Convex's today), imported with the test stack's admin key; here between this run's real users, so the
+  // borrower can see it.
+  convexImport("loans", [
+    { toolId: tool.id, lenderId, borrowerId, startDate: addDays(tool.today, -4), endDate: addDays(tool.today, -2), status: "approved", decidedAt: Date.now(), version: 2 },
+  ]);
+  const [loan] = await myLoans(borrowerPage, tool);
+  if (loan === undefined) throw new Error("the imported loan is not in the borrower's requests");
+  try {
+    // Control: the row is there and has no reminder line until the run below.
+    await borrowerPage.goto("/requests");
+    const row = borrowerPage.getByRole("main").getByRole("listitem").filter({ hasText: tool.name });
+    await expect(row).toHaveCount(1);
+    await expect(row).not.toContainText("Reminder sent to borrower");
+    const run = runOverdue(); // the real lendloopOverdue1, through its Manual Trigger
+    expect([run.exitCode, run.status, run.execution, run.errorRuns]).toEqual([0, "success", undefined, []]);
+    expect(run.list?.loans.map((l) => l.loanId)).toContain(loan.id);
+    await rowShows(borrowerPage, "/requests", tool, "Reminder sent to borrower");
+  } finally {
+    convexRun("internal/admin:closeLoan", { loanId: loan.id, outcome: "returned" }); // left open, this stack would remind it daily
+  }
 });

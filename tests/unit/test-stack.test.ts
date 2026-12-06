@@ -4,7 +4,7 @@
 // aimed at the dev Convex or a missing test stack, naming the fix.
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { TEST_STACK, testStackProblem } from "../test-stack";
+import { TEST_STACK, testStackDown, testStackProblem } from "../test-stack";
 
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const BASE = read("docker-compose.yml");
@@ -166,5 +166,12 @@ describe("E2E builds into its own directory, so the owner's next build keeps the
     expect(read(".gitignore").split("\n")).toEqual(expect.arrayContaining(["/.next-e2e/", "/secrets-test/"]));
     expect(read(".dockerignore").split("\n")).toEqual(expect.arrayContaining([".next-e2e", "secrets-test"]));
     expect(read("eslint.config.mjs")).toContain('".next-e2e/**"');
+  });
+});
+
+describe("testStackDown: the stack must answer, before Playwright builds or lists anything", () => {
+  it("names each URL that does not answer, and scripts/test-stack.sh up", () => {
+    const down = testStackDown({ CONVEX_SELF_HOSTED_URL: "http://127.0.0.1:9", LENDLOOP_N8N_URL: "http://127.0.0.1:9" });
+    expect(down).toBe("the test stack does not answer at http://127.0.0.1:9/version http://127.0.0.1:9/healthz; run scripts/test-stack.sh up");
   });
 });

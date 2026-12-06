@@ -219,3 +219,15 @@ describe("connections.md settings are pinned to their sources", () => {
     expect(retryDelay(5, 1 - Number.EPSILON) / BACKOFF_MS[4]).toBeCloseTo(1.1);
   });
 });
+
+// The test stack's host ports, as "Communication needs" lists them: exactly the ones docker-compose.test.yml publishes,
+// and every one on 127.0.0.1.
+describe("connections.md names the test stack's ports", () => {
+  it("lists exactly the host ports docker-compose.test.yml publishes, all on 127.0.0.1", () => {
+    const published = [...read("docker-compose.test.yml").matchAll(/"([^":]+):(\d+):\d+"/g)];
+    expect(published.map((m) => m[1])).toEqual(published.map(() => "127.0.0.1"));
+    const sentence = capture(/(The test stack, compose project `lendloop-test`[^\n]*?with its own volumes and networks\.)/, DOC, "connections.md");
+    const listed = [...sentence.replace(/`[^`]*`/g, "").matchAll(/\b(\d{5})\b/g)].map((m) => m[1]);
+    expect(listed.sort()).toEqual(published.map((m) => m[2]).sort());
+  });
+});

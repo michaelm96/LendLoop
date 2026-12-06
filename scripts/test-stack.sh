@@ -7,7 +7,7 @@
 #           env README §2 lists and deploys the functions; runs setup-automation.sh. Each step runs only when its input
 #           changed (.env.test.stamp; a new volume counts), so a second up changes nothing.
 #   down    Stops the stack and keeps its volumes.
-#   status  Its containers and URLs.
+#   status  Its containers, and whether Convex, n8n and Mailpit answer on their URLs.
 # The Clerk keys are read from .env.local, which the dev stack shares, and never copied. This script never reads or writes
 # the dev stack's .env, secrets/ or containers. Prints no secret.
 set -euo pipefail
@@ -52,7 +52,7 @@ up() {
   # 2. The stack. Containers whose configuration is unchanged are left running as they are.
   local up_out
   up_out=$(docker compose up -d --wait 2>&1) || { printf '%s\n' "$up_out" >&2; fail "docker compose up --wait failed (a service is unhealthy or did not start): docker compose ps (with the variables at the top of this script)"; }
-  printf '%s\n' "$up_out" | grep -vE ' (Running|Healthy|Waiting)$' || true
+  printf '%s\n' "$up_out" | grep -vE ' (Running|Healthy|Waiting) *$' || true # compose ends each status with a space
   [ "$(docker compose ps --status running --services | grep -c .)" -ge 8 ] || fail "not every service is running: docker compose ps (with the variables at the top of this script)"
 
   # 3. The n8n owner, once. Until it exists, n8n's first visitor would become its admin.
@@ -135,6 +135,9 @@ case "${1:-}" in
   status)
     [ -e .env.test ] || fail "no .env.test: run scripts/test-stack.sh up"
     docker compose ps --format '{{.Service}}: {{.Status}}'
+    for u in "$convex/version" "$n8n/healthz" "$mailpit/readyz"; do
+      echo "test-stack: $u answers HTTP $(curl -s -o /dev/null -m 5 -w '%{http_code}' "$u" || true)" # 000: no answer
+    done
     echo "test-stack: Convex $convex, n8n $n8n, Mailpit $mailpit; $envlocal $([ -e "$envlocal" ] && echo present || echo missing)" ;;
   *) echo "usage: bash scripts/test-stack.sh up|down|status" >&2; exit 2 ;;
 esac
