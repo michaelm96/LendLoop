@@ -2355,7 +2355,7 @@ export const MATRIX: Record<string, Row> = {
     reason:
       "CI (weekly too) matches the lockfile, every pinned image and the pinned Clerk scripts with Grype and fails on any advisory missing from the ledger or past its deadline or exception; the Clerk scan matches advisories against those packages only, not code bundled inside them.",
     evidence: [
-      ".github/workflows/ci.yml#node scripts/advisory-gate.mjs grype/*.json --ledger security/advisories.json",
+      ".github/workflows/ci.yml#node scripts/advisory-gate.mjs reports/*.json --ledger security/advisories.json",
       "tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails",
       "tests/unit/advisory-gate.test.ts#an expired exception fails; an unexpired one passes",
       `${RISKY}#Detection, on every CI run`,

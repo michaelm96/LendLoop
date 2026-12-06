@@ -165,11 +165,11 @@ jobs:
           done
       - name: Match advisories
         run: |
-          mkdir grype
+          mkdir reports
           for sbom in sbom/*.cdx.json; do
-            ./grype "sbom:$sbom" -o "json=grype/$(basename "$sbom" .cdx.json).json"
+            ./grype "sbom:$sbom" -o "json=reports/$(basename "$sbom" .cdx.json).json"
           done
-      - run: node scripts/advisory-gate.mjs grype/*.json --ledger security/advisories.json
+      - run: node scripts/advisory-gate.mjs reports/*.json --ledger security/advisories.json
       # The SBOMs and Grype's reports, kept for triage and for adding new advisories to the ledger.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
@@ -177,5 +177,5 @@ jobs:
           name: sbom-and-advisories
           path: |
             sbom/
-            grype/
+            reports/
           if-no-files-found: error

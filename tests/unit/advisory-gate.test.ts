@@ -156,7 +156,7 @@ describe("the supply-chain job", () => {
   });
 
   it("gates on the ledger, and runs on the same triggers as the audit job (the weekly run included)", () => {
-    expect(job).toContain("node scripts/advisory-gate.mjs grype/*.json --ledger security/advisories.json");
+    expect(job).toContain("node scripts/advisory-gate.mjs reports/*.json --ledger security/advisories.json");
     expect(job).toContain("node scripts/clerk-script-versions.mjs");
     expect(job).not.toMatch(/^ {4}if:/m);
     expect(ci).toMatch(/^on:\n {2}pull_request:[\s\S]*^ {2}schedule:/m);
