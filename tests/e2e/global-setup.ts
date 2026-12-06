@@ -48,9 +48,10 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
       await browser.close();
     }
 
-    // Operator CLI, with the exact stored email; an args array, so no shell. Admins exist only after users.ensure.
+    // Operator CLI (scripts/convex.sh: the test Convex's admin key), with the exact stored email; an args array, so no
+    // shell. Admins exist only after users.ensure.
     const final = readRun(); // signIn persisted each user's last TOTP window
-    execFileSync("npx", ["convex", "run", "internal/admin:setRole", JSON.stringify({ email: final.users.admin!.email, role: "admin" })], {
+    execFileSync("bash", ["scripts/convex.sh", "run", "internal/admin:setRole", JSON.stringify({ email: final.users.admin!.email, role: "admin" })], {
       stdio: ["ignore", "ignore", "inherit"],
     });
 

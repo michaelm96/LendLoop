@@ -32,7 +32,7 @@ async function expectSignedOutThrough(page: Page, loads: Response[]): Promise<vo
 
 // The operator CLI, as global-setup.ts runs it: an args array, so no shell.
 const operator = (fn: string, args: object) =>
-  execFileSync("npx", ["convex", "run", fn, JSON.stringify(args)], { stdio: ["ignore", "ignore", "inherit"] });
+  execFileSync("bash", ["scripts/convex.sh", "run", fn, JSON.stringify(args)], { stdio: ["ignore", "ignore", "inherit"] });
 
 test("signing out from the user menu clears site data and the page can't come back", async ({ browser }) => {
   test.setTimeout(90_000); // may wait for a fresh TOTP window

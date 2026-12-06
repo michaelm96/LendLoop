@@ -1,7 +1,8 @@
 # The test stack (U1): compose project lendloop-test, on top of docker-compose.yml. Every E2E and integration run goes
 # here, never to the dev stack: scripts/test-stack.sh brings it up, and tests/test-stack.ts refuses any other target.
 # Its own host ports (all on 127.0.0.1), its own volumes and networks (lendloop-test_*, by project name) and its own
-# secret files (secrets-test/). Compose interpolates from .env.test, never the dev .env (COMPOSE_ENV_FILES).
+# secret files (secrets-test/). Compose interpolates from secrets-test/compose.env, never the dev stack's
+# (COMPOSE_ENV_FILES).
 # tests/unit/test-stack.test.ts pins all of it.
 name: lendloop-test
 

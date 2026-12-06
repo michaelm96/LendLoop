@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# docker compose for the dev stack, with its interpolation values from secrets/compose.env (ASVS 13.3.2): use
+# `scripts/compose up -d --wait` wherever you would type `docker compose up -d --wait`. The values left the root .env,
+# which Next.js loads too, and docker compose 5.6 ignores COMPOSE_ENV_FILES set in .env (probed 2026-12-06), so this
+# passes the file itself. A plain `docker compose` refuses, changing nothing: INSTANCE_NAME is missing. The scripts set
+# COMPOSE_ENV_FILES themselves, and the test stack's is scripts/test-stack.sh's. Never prints a value.
+set -euo pipefail
+env=$(cd "$(dirname "$0")/.." && pwd -P)/secrets/compose.env
+[ -f "$env" ] || { echo "compose: no $env: bash scripts/gen-secrets.sh, or bash scripts/migrate-env-split.sh --yes on a stack set up before it (README §1)" >&2; exit 1; }
+[ "$(ls -l "$env" | cut -c2-10)" = rw------- ] || { echo "compose: $env must be mode 600: chmod 600 $env" >&2; exit 1; }
+exec docker compose --env-file "$env" "$@"

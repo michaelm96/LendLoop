@@ -14,8 +14,8 @@ const DOCS = ["README.md", ...SECURITY, "docs/automation.md", "docs/production-n
 // An ASVS ID counts only as itself: 3.4.1 is not inside 13.4.1 or 3.4.10, and "12.3.x" names no row.
 const mentionsId = (md: string, id: string) => new RegExp(`(?<![\\d.])${id.replace(/\./g, "\\.")}(?!\\.?\\d)`).test(md);
 
-// Written by the E2E setup, so a fresh checkout doesn't have them.
-const UNTRACKED_OK = ["playwright/.auth/"];
+// Written by the E2E setup and the secret scripts (gitignored), so a fresh checkout doesn't have them.
+const UNTRACKED_OK = ["playwright/.auth/", "secrets/", "secrets-test/"];
 const ROOT_ENTRIES = new Set(readdirSync(ROOT));
 const EXT = /\.(ts|tsx|mjs|js|json|md|yml|yaml|sh|tsv)$/;
 const LINE_CITE = /\.(ts|tsx|mjs|js|json|md|yml|yaml|sh|tsv):\d+/;
@@ -74,7 +74,7 @@ describe("docs", () => {
     const section = read("README.md").split(/^## /m).find((s) => s.startsWith("Environment variables"));
     expect(section).toBeDefined();
     const names = new Set<string>();
-    for (const f of [".env.example", ".env.local.example"]) for (const m of read(f).matchAll(/^([A-Z0-9_]+)=/gm)) names.add(m[1]);
+    for (const f of ["compose.env.example", ".env.local.example"]) for (const m of read(f).matchAll(/^([A-Z0-9_]+)=/gm)) names.add(m[1]);
     for (const m of read("docker-compose.yml").matchAll(/\$\{([A-Z0-9_]+)/g)) names.add(m[1]);
     const sources = ["app", "components", "lib", "convex"].flatMap((d) =>
       readdirSync(new URL(`${d}/`, ROOT), { recursive: true, encoding: "utf8" })

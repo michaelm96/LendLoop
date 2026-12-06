@@ -97,7 +97,8 @@ owner_sql="select count(*) from \"user\" where \"roleSlug\" = 'global:owner' and
 ! docker volume inspect "$new_volume" >/dev/null 2>&1 || refuse "$new_volume exists already, from an earlier attempt: docker volume rm $new_volume (never $old_volume), then run this again"
 
 # 1. The new secrets, then modes (ASVS 13.3.2).
-bash scripts/gen-secrets.sh --add-missing || refuse "gen-secrets.sh --add-missing refused (above); nothing was changed"
+# .env, the layout before the secrets split (gen-secrets.sh's default is secrets/compose.env since then).
+LENDLOOP_ENV_FILE=.env bash scripts/gen-secrets.sh --add-missing || refuse "gen-secrets.sh --add-missing refused (above); nothing was changed"
 chmod 600 .env
 [ ! -e .env.local ] || chmod 600 .env.local
 

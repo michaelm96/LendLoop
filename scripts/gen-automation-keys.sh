@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Appends the two Convex <-> n8n HMAC keys and their key IDs to .env (run gen-secrets.sh first). Never prints a key.
-# LENDLOOP_ENV_FILE points it at another stack's env file (scripts/test-stack.sh: .env.test).
+# Appends the two Convex <-> n8n HMAC keys and their key IDs to secrets/compose.env (run gen-secrets.sh first), where they
+# stay only until scripts/setup-automation.sh has installed them, which runs this itself when the host holds none (ASVS
+# 11.1.1). Never prints a key. LENDLOOP_ENV_FILE points it at another stack's env file (scripts/test-stack.sh:
+# secrets-test/compose.env, whose keys stay: the integration helpers sign with them).
 set -euo pipefail
 command -v openssl >/dev/null || { echo "openssl required" >&2; exit 1; }
 cd "$(dirname "$0")/.."
-env=${LENDLOOP_ENV_FILE:-.env}
-[[ $env =~ ^\.env[A-Za-z0-9._-]*$ ]] || { echo "LENDLOOP_ENV_FILE must name a .env* file in the repo root" >&2; exit 2; }
-[ -f "$env" ] || { echo "$env missing: run scripts/gen-secrets.sh first" >&2; exit 1; }
+env=${LENDLOOP_ENV_FILE:-secrets/compose.env}
+[[ $env =~ ^secrets[A-Za-z0-9._-]*/compose\.env$ ]] || { echo "LENDLOOP_ENV_FILE must name a compose.env in a secrets* directory in the repo root" >&2; exit 2; }
+[ -f "$env" ] || { echo "$env missing: run scripts/gen-secrets.sh first (with LENDLOOP_SECRETS_DIR for another stack's; scripts/test-stack.sh up for the test stack)" >&2; exit 1; }
 ! grep -qE '^LENDLOOP_(C2N|N2C)_' "$env" || { echo "refusing: $env already has LENDLOOP_* keys" >&2; exit 1; } # not the LENDLOOP_ markers gen-secrets.sh writes
 umask 077
 [ -z "$(tail -c 1 "$env")" ] || echo >> "$env" # a last line without a newline would swallow the first key name

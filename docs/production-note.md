@@ -283,16 +283,15 @@ The Clerk probes could not settle these four (`docs/security/sessions.md#Pre-lau
 ## Secrets
 
 **A vault or KMS** (13.3.1, 13.3.3, 13.3.2, 11.1.1, 15.2.5, 13.2.2)
-- **Today.** Secrets sit in `.env` (mode 600), `.env.local`, the Convex env and n8n's encrypted credentials, and never in source.
-  - Compose hands n8n, its runners and Postgres their secrets as files. But `.env` still holds every value those files copy, so each HMAC key has a third holder besides Convex and n8n (11.1.1).
-  - Next.js loads the root `.env` too, the same file compose reads. So locally the Next.js server process holds every secret in `.env`, including `INSTANCE_SECRET`, which is enough to make a Convex admin key, both HMAC keys, `N8N_ENCRYPTION_KEY` and the Postgres passwords. It needs none of them (13.3.2). This holds under `next dev` and `next start` alike. The build deletes the copy of `.env` that Next writes into its standalone output, and the Docker image carries none, since `.dockerignore` drops `.env*` (inferred from that file). Moving compose's values to a file Next.js never loads is planned for Layer 4.
-  - `CONVEX_SELF_HOSTED_ADMIN_KEY` sits in `.env.local`, which the Next.js server process can read.
+- **Today.** Secrets sit in `secrets/compose.env` and `secrets/convex-admin.env` (mode 600, in `secrets/` at 700), `.env.local` (the Clerk secret key), the Convex env and n8n's encrypted credentials, and never in source.
+  - Compose hands n8n, its runners and Postgres their secrets as files, but `secrets/compose.env` still holds every value those files copy, plus `INSTANCE_SECRET` and Mailpit's login (13.3.2).
+  - Next.js loads none of them: compose reads its file through `scripts/compose`, the Convex CLI its admin key through `scripts/convex.sh`, and there is no root `.env` (`tests/unit/env-split.test.ts`). The HMAC keys leave the host once setup has installed them (11.1.1).
   - The Convex admin key and `CLERK_SECRET_KEY` each carry full rights (13.2.2).
   - Every key is used in ordinary process memory, not in a vault or HSM (13.3.3).
   - The secret-file modes were checked on Docker Desktop only. Native Linux hosts are untested.
 - **Change.**
   - Keep every secret in the host's secret manager or a KMS, and inject each one into only the service that uses it.
-  - Delete the `.env` copies once provisioning is done.
+  - Delete the `secrets/compose.env` copy once provisioning is done.
   - Keep the Clerk secret key on the Next.js host only, and the Convex admin key in the deploy pipeline only: never on the app host.
   - Check file owners and modes on the production host's operating system.
 - **Why.** Today one file holds every compose secret, Next.js loads it, and any package in the Next.js server could read the keys that run anything on Convex.

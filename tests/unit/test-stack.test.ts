@@ -4,7 +4,7 @@
 // aimed at the dev Convex or a missing test stack, naming the fix.
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { TEST_STACK, testStackDown, testStackProblem } from "../test-stack";
+import { TEST_STACK, sharedFromEnvLocal, testStackDown, testStackProblem } from "../test-stack";
 
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const BASE = read("docker-compose.yml");
@@ -73,8 +73,9 @@ const GOOD = {
   LENDLOOP_MAILPIT_URL: "http://127.0.0.1:18025",
   COMPOSE_PROJECT_NAME: "lendloop-test",
   COMPOSE_FILE: "docker-compose.yml:docker-compose.test.yml",
-  COMPOSE_ENV_FILES: ".env.test",
-  LENDLOOP_ENV_FILE: ".env.test",
+  COMPOSE_ENV_FILES: "secrets-test/compose.env",
+  LENDLOOP_ENV_FILE: "secrets-test/compose.env",
+  LENDLOOP_SECRETS_DIR: "secrets-test",
 };
 
 describe("the guard: a run goes to the test stack or nowhere", () => {
@@ -107,8 +108,9 @@ describe("the guard: a run goes to the test stack or nowhere", () => {
     ["LENDLOOP_CONVEX_SITE_URL", "http://127.0.0.1:3211"],
     ["COMPOSE_PROJECT_NAME", "moonjelly"], // the tests stop and start services by compose project
     ["COMPOSE_PROJECT_NAME", undefined],
-    ["COMPOSE_ENV_FILES", ".env"], // compose would interpolate the dev stack's values
-    ["LENDLOOP_ENV_FILE", undefined], // the helpers would read the dev .env's keys
+    ["COMPOSE_ENV_FILES", "secrets/compose.env"], // compose would interpolate the dev stack's values
+    ["LENDLOOP_ENV_FILE", undefined], // the helpers would read the dev stack's keys
+    ["LENDLOOP_SECRETS_DIR", "secrets"], // scripts/convex.sh would take the dev stack's admin key
     ["CONVEX_SELF_HOSTED_URL", "not a url"],
   ])("refuses %s=%s", (key, value) => {
     expect(testStackProblem({ ...GOOD, [key]: value }, true)).toContain("scripts/test-stack.sh up");
@@ -122,9 +124,22 @@ describe("the guard: a run goes to the test stack or nowhere", () => {
       expect(text, config).not.toMatch(/loadEnvFile\(/); // only through the guard
     }
     const guard = read("tests/test-stack.ts");
-    // .env.test.local first: process.loadEnvFile never overwrites a variable already set, so its values win.
-    expect(guard.indexOf('process.loadEnvFile(TEST_STACK.envLocal)')).toBeGreaterThan(-1);
-    expect(guard.indexOf('process.loadEnvFile(TEST_STACK.envLocal)')).toBeLessThan(guard.indexOf('process.loadEnvFile(".env.local")'));
+    expect(guard).toContain("process.loadEnvFile(TEST_STACK.envLocal)");
+    expect(guard).not.toContain('process.loadEnvFile(".env.local")'); // only the Clerk keys, below
+  });
+
+  it("refuses an admin key in the environment (15.2.5): every test process and the E2E server would inherit it", () => {
+    expect(testStackProblem({ ...GOOD, CONVEX_SELF_HOSTED_ADMIN_KEY: "a-key-from-the-shell" }, true)).toBe(
+      "CONVEX_SELF_HOSTED_ADMIN_KEY is set in the environment: unset it; the tests take the admin key from secrets-test/convex-admin.env",
+    );
+  });
+
+  // .env.local may still hold the dev stack's admin key (a checkout set up before the secrets split): every test process
+  // and Playwright's webServer would inherit it.
+  it("takes only the shared Clerk keys from .env.local, never the dev stack's Convex URL or admin key", () => {
+    const local = "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_x\nCLERK_SECRET_KEY=sk_test_x\nCONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\nCONVEX_SELF_HOSTED_ADMIN_KEY=dev-key\nNEXT_PUBLIC_CONVEX_URL=http://127.0.0.1:3210\n";
+    expect(sharedFromEnvLocal(local)).toEqual({ NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_x", CLERK_SECRET_KEY: "sk_test_x" });
+    expect(sharedFromEnvLocal("")).toEqual({});
   });
 });
 

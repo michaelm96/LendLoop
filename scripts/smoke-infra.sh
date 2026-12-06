@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# Smoke test for the local infra stack. Run after `docker compose up -d --wait`. It reads each host port from compose,
-# so it checks a second compose project on other ports too (COMPOSE_PROJECT_NAME and COMPOSE_FILE). Never prints a secret.
+# Smoke test for the local infra stack. Run after `scripts/compose up -d --wait`. It reads each host port from compose,
+# so it checks a second compose project on other ports too (COMPOSE_PROJECT_NAME and COMPOSE_FILE, with LENDLOOP_ENV_FILE
+# naming its compose.env). Never prints a secret.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+env=${LENDLOOP_ENV_FILE:-secrets/compose.env}
+[[ $env =~ ^secrets[A-Za-z0-9._-]*/compose\.env$ ]] || { echo "LENDLOOP_ENV_FILE must name a compose.env in a secrets* directory in the repo root" >&2; exit 2; }
+[ -f "$env" ] || { echo "$env missing: run scripts/gen-secrets.sh (scripts/test-stack.sh up for the test stack)" >&2; exit 1; }
+export COMPOSE_ENV_FILES=$env # what scripts/compose passes as --env-file
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; exit 1; }
@@ -42,8 +47,8 @@ check n8n-exec-wget-control docker compose exec -T n8n wget -q -T 5 -O /dev/null
 ! docker compose exec -T n8n wget -q -T 5 -O /dev/null http://example.com/ >/dev/null 2>&1 &&
   ! docker compose exec -T n8n wget -q -T 5 -O /dev/null http://1.1.1.1/ >/dev/null 2>&1 && pass n8n-no-route-out || fail n8n-no-route-out
 
-# Mailpit, through its proxy. The login is the one in .env, handed to curl on stdin so it never reaches a process's argv.
-mailpit_password=$(sed -n 's/^MAILPIT_UI_PASSWORD=//p' "${LENDLOOP_ENV_FILE:-.env}" | tail -n 1) # .env.test on the test stack
+# Mailpit, through its proxy. The login is the one in the env file, handed to curl on stdin so it never reaches argv.
+mailpit_password=$(sed -n 's/^MAILPIT_UI_PASSWORD=//p' "$env" | tail -n 1)
 signed_in() { printf 'user = "lendloop:%s"\n' "$mailpit_password" | curl -K - "$@"; }
 check mailpit-api signed_in -fsS "$mailpit/api/v1/info"
 [ "$(status "$mailpit/api/v1/messages")" = 401 ] && pass mailpit-needs-login || fail mailpit-needs-login

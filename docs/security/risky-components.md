@@ -136,7 +136,7 @@ Operator-written JavaScript that runs on each notification and reminder: it veri
 ### The admin key: `npx convex run`, the dashboard and `npx convex import`
 
 - **Why dangerous:** the Convex admin key runs any function, internal ones included, as no user. Run that way, a service mutation skips the HMAC and freshness checks (`docs/security/authorization.md#skips the HMAC and freshness checks`). With the same key, the Convex dashboard and `npx convex import` can read, edit or delete any row, audit rows included, so the audit table is append-only to LendLoop's code but not to the key's holder.
-- **Protections:** the key is generated inside the backend container and held in `.env.local`, at mode 600 (`scripts/gen-secrets.sh#chmod 600 .env.local`); the backend's ports bind to `127.0.0.1`; the backend's container output records each admin key it accepts. There is no second approver, no step-up and no separate read-only key.
+- **Protections:** the key is generated inside the backend container and held in `secrets/convex-admin.env`, at mode 600 (`scripts/gen-secrets.sh#chmod 600 "$secrets/convex-admin.env"`), which only `scripts/convex.sh` reads, never a file the Next.js server loads (`tests/unit/env-split.test.ts#every script that runs npx convex loads secrets/convex-admin.env`); the backend's ports bind to `127.0.0.1`; the backend's container output records each admin key it accepts. There is no second approver, no step-up and no separate read-only key.
 
 ### Operator mutations
 

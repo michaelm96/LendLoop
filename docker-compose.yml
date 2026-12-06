@@ -1,3 +1,6 @@
+# Interpolation values (${...}) come from secrets/compose.env, never a root .env, which Next.js loads too (ASVS 13.3.2):
+# run compose as scripts/compose (README §1), which passes it with --env-file. A plain `docker compose` refuses, changing
+# nothing. The test stack's are secrets-test/compose.env (docker-compose.test.yml, scripts/test-stack.sh).
 services:
   convex-backend:
     image: ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4 # convex-backend latest as of 2026-12-01, pinned by digest
@@ -199,7 +202,8 @@ services:
 
   # Optional, only with --profile app: the app from an image of build output only, no .git and no sources (ASVS
   # 13.4.1). Its base image is pinned by digest in the Dockerfile. The values come from .env.local, passed with
-  # --env-file .env --env-file .env.local: the two public ones as build arguments, the Clerk secret at run time only.
+  # --env-file secrets/compose.env --env-file .env.local: the two public ones as build arguments, the Clerk secret at run
+  # time only.
   app:
     profiles: ["app"]
     build:
@@ -232,9 +236,9 @@ networks:
   automation:
     internal: true
 
-# 13.3.2: each container gets only the files it names, at /run/secrets/<name>. The four files are copies of .env's
-# values that scripts/gen-secrets.sh writes (no newline, mode 644, in secrets/ at 700, gitignored); Mailpit's is made
-# by compose from .env.
+# 13.3.2: each container gets only the files it names, at /run/secrets/<name>. The four files are copies of
+# secrets/compose.env's values that scripts/gen-secrets.sh writes (no newline, mode 644, in secrets/ at 700,
+# gitignored); Mailpit's is made by compose from that file.
 secrets:
   mailpit-ui-auth:
     environment: MAILPIT_UI_AUTH

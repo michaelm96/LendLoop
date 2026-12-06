@@ -1,5 +1,5 @@
 // Compose-stack plumbing for the integration tests and tests/e2e/automation.spec.ts (Task 8). The HMAC keys are read
-// from .env here and nowhere else, held in memory and never printed: callers name a key, they never see it. Every
+// from the test stack's secrets-test/compose.env here and nowhere else, held in memory and never printed: callers name a key, they never see it. Every
 // external command gets an args array (no shell). Mailpit is shared and noisy (R17), so a test reads its emails only
 // through mailTo, scoped to its own recipient AND a marker it controls (a unique tool name in the subject).
 import { execFileSync, spawnSync } from "node:child_process";
@@ -39,14 +39,16 @@ export async function until<T>(what: string, timeoutMs: number, probe: () => T |
   }
 }
 
-// ---- .env keys and signed requests ----
+// ---- the env file's keys and signed requests ----
 export type KeyName = "LENDLOOP_C2N_KEY" | "LENDLOOP_N2C_KEY";
 let keys: Map<string, string> | undefined;
-// The HMAC keys and Mailpit's password from the stack's env file, all hex: .env.test on the test stack, which the guard
-// (tests/test-stack.ts) requires. The last line wins, as in setup-automation.sh.
+// The HMAC keys and Mailpit's password from the stack's env file, all hex: secrets-test/compose.env, which the guard
+// (tests/test-stack.ts) requires, and where scripts/test-stack.sh keeps the keys. The last line wins, as in
+// setup-automation.sh.
+const ENV_FILE = process.env.LENDLOOP_ENV_FILE ?? "secrets/compose.env";
 function fromEnvFile(name: KeyName | "MAILPIT_UI_PASSWORD"): string | undefined {
   keys ??= new Map(
-    readFileSync(process.env.LENDLOOP_ENV_FILE ?? ".env", "utf8")
+    readFileSync(ENV_FILE, "utf8")
       .split("\n")
       .map((l) => /^(LENDLOOP_[A-Z0-9_]+_KEY|MAILPIT_UI_PASSWORD)=([0-9a-f]+)$/.exec(l.trim()))
       .filter((m) => m !== null)
@@ -56,7 +58,7 @@ function fromEnvFile(name: KeyName | "MAILPIT_UI_PASSWORD"): string | undefined 
 }
 function key(name: KeyName): string {
   const k = fromEnvFile(name);
-  if (k === undefined || !/^[0-9a-f]{64}$/.test(k)) throw new Error(`${name} is not set in ${process.env.LENDLOOP_ENV_FILE ?? ".env"}: run scripts/gen-automation-keys.sh`);
+  if (k === undefined || !/^[0-9a-f]{64}$/.test(k)) throw new Error(`${name} is not set in ${ENV_FILE}: run scripts/test-stack.sh up`);
   return k;
 }
 
@@ -99,7 +101,7 @@ export type Mail = { ID: string; From: Addr; To: Addr[]; Subject: string; Snippe
 export type Message = { From: Addr; To: Addr[]; Cc: Addr[] | null; Bcc: Addr[] | null; ReplyTo: Addr[] | null; Subject: string; Text: string };
 
 // Mailpit asks for a login since C6 (user lendloop, scripts/gen-secrets.sh). A stack set up before it has no password in
-// .env and no login, so nothing is sent.
+// its env file and no login, so nothing is sent.
 async function mailpit(path: string, init?: RequestInit): Promise<Response> {
   const password = fromEnvFile("MAILPIT_UI_PASSWORD");
   const auth: Record<string, string> = password === undefined ? {} : { authorization: `Basic ${Buffer.from(`lendloop:${password}`).toString("base64")}` };
@@ -174,13 +176,14 @@ export async function restore(...services: string[]): Promise<void> {
   if (services.includes("convex-backend")) await convexUp();
 }
 
-// ---- Convex CLI (the deployment admin key from .env.local) ----
+// ---- Convex CLI: scripts/convex.sh, with the test Convex's admin key from secrets-test/convex-admin.env ----
+const convex = (...args: string[]) => cmd("bash", ["scripts/convex.sh", ...args]);
 export function convexRun<T = unknown>(fn: string, args: Record<string, unknown> = {}): T {
-  const out = cmd("npx", ["convex", "run", fn, JSON.stringify(args)]).trim();
+  const out = convex("run", fn, JSON.stringify(args)).trim();
   return (out === "" ? null : JSON.parse(out)) as T;
 }
 export const convexData = <T>(table: string, limit = 300): T[] =>
-  cmd("npx", ["convex", "data", table, "--limit", String(limit), "--format", "jsonLines"])
+  convex("data", table, "--limit", String(limit), "--format", "jsonLines")
     .split("\n")
     .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l) as T);
@@ -190,7 +193,7 @@ export function convexImport(table: string, docs: object[]): void {
   try {
     const file = join(dir, `${table}.jsonl`);
     writeFileSync(file, docs.map((d) => JSON.stringify(d)).join("\n") + "\n");
-    cmd("npx", ["convex", "import", "--table", table, "--append", file]);
+    convex("import", "--table", table, "--append", file);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

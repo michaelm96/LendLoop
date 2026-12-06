@@ -1,7 +1,7 @@
 // @vitest-environment node
-// scripts/setup-automation.sh's n8n-owner gate (R6; ASVS 8.4.2, 13.2.2), run for real by bash. The script reads the
-// keys from .env before the gate, so it runs in a temp copy of the repo layout with a dummy .env, and stub curl, docker
-// and npx come first on PATH and record every call. No real key, n8n, container or Convex deployment is ever touched.
+// scripts/setup-automation.sh's n8n-owner gate (R6; ASVS 8.4.2, 13.2.2), run for real by bash, in a temp copy of the
+// repo layout with a dummy secrets/compose.env and convex-admin.env, and stub curl, docker and npx first on PATH that
+// record every call. No real key, n8n, container or Convex deployment is ever touched.
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -48,9 +48,12 @@ function run(mode: Mode) {
   mkdirSync(join(dir, "scripts"));
   mkdirSync(join(dir, "bin"));
   copyFileSync(SCRIPT, join(dir, "scripts", "setup-automation.sh"));
-  // Keys of the right shape, made up here: the pre-gate checks pass, and no real key is ever read.
+  copyFileSync(new URL("../../scripts/convex.sh", import.meta.url), join(dir, "scripts", "convex.sh"));
+  // Keys and an admin key of the right shape, made up here: no real key is ever read.
   const env = [`LENDLOOP_C2N_KEY=${"a".repeat(64)}`, `LENDLOOP_N2C_KEY=${"b".repeat(64)}`, "LENDLOOP_C2N_KEY_ID=c2n-1", "LENDLOOP_N2C_KEY_ID=n2c-1"];
-  writeFileSync(join(dir, ".env"), `${env.join("\n")}\n`);
+  mkdirSync(join(dir, "secrets"), { mode: 0o700 });
+  writeFileSync(join(dir, "secrets", "compose.env"), `${env.join("\n")}\n`, { mode: 0o600 });
+  writeFileSync(join(dir, "secrets", "convex-admin.env"), "CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\nCONVEX_SELF_HOSTED_ADMIN_KEY=made-up\n", { mode: 0o600 });
   for (const [name, body] of Object.entries(STUBS)) {
     writeFileSync(join(dir, "bin", name), body);
     chmodSync(join(dir, "bin", name), 0o755);

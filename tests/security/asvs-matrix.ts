@@ -1624,12 +1624,13 @@ export const MATRIX: Record<string, Row> = {
   // document backs them, so no inherited row rests on them, and an undocumented platform internal is "inherited, unverified".
   "11.1.1": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "secrets-and-rotation.md's key management policy takes each LendLoop key through NIST SP 800-57's lifecycle, generation to destruction, and names its holders, but the host's .env is a third holder of every shared secret (the HMAC keys after setup, compose's at each start); Layer 4, production note.",
+      "secrets-and-rotation.md takes each LendLoop key through NIST SP 800-57's lifecycle and names its holders; the HMAC keys leave the host after setup, so only Convex and n8n hold them, but the host's secrets/compose.env is a third holder of compose's shared secrets, read at each start; production note.",
     evidence: [
       `${SECRETS}#runs its own keys through the key lifecycle of`,
-      `${SECRETS}#That copy goes past ASVS's limit.`,
+      "tests/unit/env-split.test.ts#setup-automation removes the HMAC keys from the host after installing them on the dev stack, and keeps them on the test stack",
+      "tests/unit/env-split.test.ts#re-running setup on the dev stack with no keys on the host generates a fresh pair and installs it on both sides in the same run",
       `${SECRETS}#four of them as the files compose hands n8n, its runners and Postgres; both are holders`,
       `${SECRETS}#This is the cut-over the scripts allow today`,
       "https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final",
@@ -1979,7 +1980,7 @@ export const MATRIX: Record<string, Row> = {
     status: "owned",
     reason:
       "secrets-and-rotation.md names each secret LendLoop's security depends on, with its purpose, store, readers and leak impact, and sets a rotation schedule weighted by that impact (shortest for the HMAC keys, held in three places).",
-    evidence: [`${SECRETS}#Recommended for production; the production note repeats it.`, `${SECRETS}#Each is held in three places`],
+    evidence: [`${SECRETS}#Recommended for production; the production note repeats it.`, `${SECRETS}#Each is held in two places`],
   },
   "13.2.1": {
     status: "gap",
@@ -2061,15 +2062,17 @@ export const MATRIX: Record<string, Row> = {
   },
   "13.3.2": {
     status: "gap",
-    cause: "app",
+    cause: "vendor",
     reason:
-      "Containers get only the secrets they name (files for n8n, its runners and Postgres), but Next.js loads compose's .env too, so locally its server holds INSTANCE_SECRET, both HMAC keys, N8N_ENCRYPTION_KEY and the Postgres passwords; Convex's functions read every env var; Layer 4, production note.",
+      "Containers get only the secrets they name; compose's values and the admin key sit in secrets/ (600), never a file Next.js loads; but Convex's backend takes INSTANCE_SECRET as an env var (no file variant), Convex's functions read every env var, and one host file holds compose's; production note.",
     evidence: [
+      "tests/unit/env-split.test.ts#no compose secret name appears in any file Next.js loads",
+      "tests/unit/env-split.test.ts#gen-secrets writes secrets/compose.env and secrets/convex-admin.env at mode 600",
       "docker-compose.yml#N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n-encryption-key",
       `${C6_PINS}#compose secret files (13.3.2)`,
       "tests/unit/migrate-c6.test.ts#--add-missing on a C6 stack writes each secret file byte-for-byte from .env",
       "scripts/gen-secrets.sh#chmod 600 .env.local",
-      "tests/unit/migrate-c6.test.ts#on a fresh checkout writes .env, with the layout marker, the secret files and their marker, and .env.local at mode 600",
+      "tests/unit/migrate-c6.test.ts#on a fresh checkout writes secrets/compose.env, with the layout marker, the secret files and their marker, and .env.local at mode 600",
       "docker-compose.yml#N8N_BLOCK_ENV_ACCESS_IN_NODE: \"true\"",
       "tests/unit/compose-retention.test.ts#Code nodes cannot read the container's environment",
       OBSERVED_C6B,
@@ -2387,9 +2390,9 @@ export const MATRIX: Record<string, Row> = {
   },
   "15.2.5": {
     status: "gap",
-    cause: "app",
+    cause: "vendor",
     reason:
-      "Code nodes run in a runner container (no env, only crypto, no eval); it, n8n, Postgres and Mailpit have no route out; n8n's DB role isn't a superuser (pinned; seen on C6b), but the admin key runs anything, and .env.local hands it to the Next.js server, where any package can read it; production note.",
+      "Code nodes run in a runner container (no env, only crypto, no eval); it, n8n, Postgres and Mailpit have no route out; n8n's DB role isn't a superuser; only the Convex CLI gets the admin key (scripts/convex.sh), never Next.js; but that key runs any function, by Convex's design; production note.",
     evidence: [
       "docker-compose.yml#N8N_RUNNERS_MODE: external",
       "infra/n8n/n8n-task-runners.json#--disallow-code-generation-from-strings",
@@ -2399,7 +2402,9 @@ export const MATRIX: Record<string, Row> = {
       OBSERVED_C6,
       OBSERVED_C6B,
       `${RISKY}#so the audit table is append-only to LendLoop's code but not to the key's holder`,
-      ".env.local.example#CONVEX_SELF_HOSTED_ADMIN_KEY=",
+      "tests/unit/env-split.test.ts#every script that runs npx convex loads secrets/convex-admin.env",
+      "tests/unit/env-split.test.ts#no compose secret name appears in any file Next.js loads",
+      "scripts/convex.sh#never from .env.local, which Next.js loads",
     ],
   },
   "15.3.1": {

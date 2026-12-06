@@ -2,14 +2,16 @@
 // (docker-compose.test.yml, brought up by scripts/test-stack.sh), or nowhere. Never to the dev stack: its Convex at
 // 127.0.0.1:3210 fills with fixtures, and the outage tests stop its n8n. Prints URLs only, never a key.
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 
 export const TEST_STACK = {
   project: "lendloop-test",
-  envLocal: ".env.test.local", // written by scripts/test-stack.sh up: the URLs below and the test Convex's admin key
+  envLocal: ".env.test.local", // written by scripts/test-stack.sh up: the URLs below and the compose target, no secret
   composeFile: "docker-compose.yml:docker-compose.test.yml",
   distDir: ".next-e2e", // Playwright's webServer builds into it; the specs read the build's manifest from it
-  envFile: ".env.test", // the test stack's compose secrets; secrets-test/ holds their files
+  envFile: "secrets-test/compose.env", // the test stack's compose secrets and HMAC keys
+  secretsDir: "secrets-test", // its compose secret files and convex-admin.env, which scripts/convex.sh reads
 };
 const UP = "run scripts/test-stack.sh up";
 // Host ports the dev stack publishes (docker-compose.yml): a URL on one of them is the dev stack's.
@@ -44,19 +46,31 @@ export function testStackProblem(env: Env, hasEnvLocal: boolean): string | null 
     COMPOSE_FILE: TEST_STACK.composeFile,
     COMPOSE_ENV_FILES: TEST_STACK.envFile, // compose interpolates from this file, not the dev .env
     LENDLOOP_ENV_FILE: TEST_STACK.envFile, // the helpers read the HMAC keys and Mailpit's password from it
+    LENDLOOP_SECRETS_DIR: TEST_STACK.secretsDir, // scripts/convex.sh takes the test Convex's admin key from it
   };
   for (const [key, want] of Object.entries(expected)) {
     if (env[key] !== want) return `${key} is ${env[key] === undefined ? "not set" : `"${env[key]}"`}, not "${want}"; ${UP}`;
   }
+  // 15.2.5: the admin key reaches only the Convex CLI, through scripts/convex.sh; never every test process and the E2E
+  // server, which inherit this environment.
+  if (env.CONVEX_SELF_HOSTED_ADMIN_KEY !== undefined) return `CONVEX_SELF_HOSTED_ADMIN_KEY is set in the environment: unset it; the tests take the admin key from ${TEST_STACK.secretsDir}/convex-admin.env`;
   return null;
 }
 
-// For playwright.config.ts and vitest.integration.config.ts: .env.test.local, then .env.local for the shared Clerk keys
-// (process.loadEnvFile never overwrites a variable already set, so the test stack's values win), then the guard.
+// The keys the test stack shares with the dev stack's .env.local: the Clerk development instance's, and nothing else.
+// A checkout set up before the secrets split still holds the dev Convex's URL and admin key there.
+const SHARED = ["NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY", "CLERK_SECRET_KEY"];
+export function sharedFromEnvLocal(text: string): Env {
+  const all = parseEnv(text);
+  return Object.fromEntries(SHARED.filter((k) => all[k] !== undefined).map((k) => [k, all[k]]));
+}
+
+// For playwright.config.ts and vitest.integration.config.ts: .env.test.local, then the shared Clerk keys from .env.local
+// (neither overwrites a variable already set, so the test stack's values win), then the guard.
 export function loadTestStack(): void {
   const hasEnvLocal = existsSync(TEST_STACK.envLocal);
   if (hasEnvLocal) process.loadEnvFile(TEST_STACK.envLocal);
-  if (existsSync(".env.local")) process.loadEnvFile(".env.local");
+  if (existsSync(".env.local")) for (const [k, v] of Object.entries(sharedFromEnvLocal(readFileSync(".env.local", "utf8")))) process.env[k] ??= v;
   const problem = testStackProblem(process.env, hasEnvLocal);
   if (problem !== null) throw new Error(`refusing to run: ${problem}`);
   // Before Playwright starts its webServer (a build, then a 4-minute wait that a stopped stack only times out), and before
