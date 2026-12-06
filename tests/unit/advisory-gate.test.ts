@@ -164,9 +164,12 @@ describe("gate", () => {
     expect(run([finding("Severe")], [entry("High", TODAY)]).problems[0]).toMatch(/severity Severe/);
   });
 
+  // Checked on the newest firstSeen, not the wall clock: in UTC that can still be the day before an entry seeded today (a
+  // UTC+8 machine before 08:00), which the gate rightly calls "after today".
   it("the committed ledger is well formed", () => {
     const ledger = JSON.parse(read("security/advisories.json"));
-    expect(gate([], ledger, new Date().toISOString().slice(0, 10)).problems).toEqual([]);
+    const newest = (ledger.advisories as { firstSeen: string }[]).map((a) => a.firstSeen).sort().at(-1)!;
+    expect(gate([], ledger, newest).problems).toEqual([]);
   });
 
   // The exceptions are what 15.2.1's "owned" rests on, so the matrix discloses them, recounted from the ledger.
@@ -221,18 +224,20 @@ describe("an empty scan can't pass", () => {
     expect(sbomProblem({ matches: [] })).toMatch(/not a CycloneDX SBOM/);
   });
 
-  // The CLI as CI runs it, on files: sbom/<name>.cdx.json and reports/<name>.json.
-  const runCli = (sbom: object | null, report: object | null, advisories: object[]) => {
+  // The CLI as CI runs it, on files: sbom/<name>.cdx.json and reports/<name>.json, with CI's IMAGES list (one image, x,
+  // by default; null leaves --images out).
+  const runCli = (sbom: object | null, report: object | null, advisories: object[], name = "image-x", images: string | null = "x@sha256:01") => {
     const dir = mkdtempSync(join(tmpdir(), "advisory-gate-"));
     try {
       mkdirSync(join(dir, "sbom"));
       mkdirSync(join(dir, "reports"));
       const args = [];
-      if (sbom) writeFileSync(join(dir, "sbom/image-x.cdx.json"), JSON.stringify(sbom));
-      if (report) writeFileSync(join(dir, "reports/image-x.json"), JSON.stringify(report));
+      if (sbom) writeFileSync(join(dir, `sbom/${name}.cdx.json`), JSON.stringify(sbom));
+      if (report) writeFileSync(join(dir, `reports/${name}.json`), JSON.stringify(report));
       writeFileSync(join(dir, "ledger.json"), JSON.stringify({ advisories }));
-      if (sbom) args.push(join(dir, "sbom/image-x.cdx.json"));
-      if (report) args.push(join(dir, "reports/image-x.json"));
+      if (sbom) args.push(join(dir, `sbom/${name}.cdx.json`));
+      if (report) args.push(join(dir, `reports/${name}.json`));
+      if (images !== null) args.push("--images", images);
       try {
         const out = execFileSync(process.execPath, [new URL("scripts/advisory-gate.mjs", ROOT).pathname, ...args, "--ledger", join(dir, "ledger.json"), "--today", TODAY], { encoding: "utf8", stdio: "pipe" });
         return { code: 0, out };
@@ -279,6 +284,19 @@ describe("an empty scan can't pass", () => {
     expect(sbomProblem({ bomFormat: "CycloneDX", components: [busybox] }, "sbom/image-x.cdx.json", true)).toMatch(/operating-system/);
   });
 
+  // CI names each image's SBOM image-<repo>-<first 12 of its digest>: two pins of one repo (or two repos one name) would
+  // otherwise write one file, and the image scanned second would hide the first.
+  it("fails unless there is one image SBOM per entry in CI's IMAGES list, and refuses to run without the list", () => {
+    const short = runCli(sbom, grypeReport([match]), ledgered, "image-x", "x@sha256:01\n  y@sha256:02\n");
+    expect(short.code).toBe(1);
+    expect(short.out).toContain("1 image SBOM(s) for 2 pinned images (--images)");
+    expect(short.out).not.toContain("can be removed");
+    expect(runCli(sbom, grypeReport([match]), ledgered, "image-x", "x@sha256:01\nx@sha256:01\n").code).toBe(0); // one image, listed twice
+    const none = runCli(sbom, grypeReport([match]), ledgered, "image-x", null);
+    expect(none.code).toBe(1);
+    expect(none.out).toContain("usage:");
+  });
+
   it("control: a scan with packages and the ledger's advisory passes", () => {
     const { code, out } = runCli(sbom, grypeReport([match]), ledgered);
     expect(out).toContain("1 SBOMs, each listing packages");
@@ -311,6 +329,18 @@ describe("an empty scan can't pass", () => {
       failsNaming({ matches: [], descriptor: { name: "grype", db: { providers: {} } } }, /no vulnerability database/);
     });
 
+    // An image report that names its distro, and any report that isn't an image's (the lockfile, a Clerk script), skip the
+    // distro check: the database problem must still be the line the run prints, not a crash on the missing descriptor.
+    it.each([
+      ["an image report with a distro", "image-x", "x@sha256:01"],
+      ["a report that is not an image's", "npm", ""],
+    ])("%s and no descriptor.db fails with the file named, not a TypeError", (_what, name, images) => {
+      const { code, out } = runCli(sbom, { matches: [], distro: { name: "alpine", version: "3.22.2" } }, ledgered, name, images);
+      expect(code).toBe(1);
+      expect(out).toContain(`reports/${name}.json: no vulnerability database in its descriptor`);
+      expect(out).not.toMatch(/TypeError|Cannot read properties/);
+    });
+
     it("a report whose database was built more than 7 days before today fails; 7 days passes", () => {
       expect(runCli(sbom, grypeReport([match], db(`${daysAgo(7)}T00:00:00Z`)), ledgered).code).toBe(0);
       failsNaming(grypeReport([match], db(`${daysAgo(8)}T00:00:00Z`)), /more than 7 days before/);
@@ -318,8 +348,14 @@ describe("an empty scan can't pass", () => {
       failsNaming(grypeReport([], db(at(daysOn(2)))), /after today/);
     });
 
+    it("a database built at 23:59 today passes; one built at 00:00 tomorrow fails", () => {
+      expect(runCli(sbom, grypeReport([match], db(`${TODAY}T23:59:59Z`)), ledgered).code).toBe(0);
+      failsNaming(grypeReport([match], db(`${daysOn(1)}T00:00:00Z`)), /after today/);
+    });
+
     it("a database Grype marked invalid, or one with no providers, fails", () => {
       failsNaming(grypeReport([match], db(at(TODAY), { valid: false })), /not valid/);
+      failsNaming(grypeReport([match], db(at(TODAY), { valid: undefined })), /not valid/); // only true vouches
       failsNaming(grypeReport([match], { ...db(at(TODAY)), providers: {} }), /no providers/);
     });
 
@@ -373,6 +409,12 @@ describe("the supply-chain job", () => {
       "for sbom in sbom/*.cdx.json; do",
       './grype -c security/grype.yaml "sbom:$sbom" -o "json=reports/$(basename "$sbom" .cdx.json).json"',
     ]);
+    // Each image's file: its repo, then the first 12 hex of its digest, so no two pins write one file (the gate counts them).
+    const naming = job
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => /^(digest|name)=/.test(l));
+    expect(naming).toEqual(["digest=${image##*@sha256:}", `name=$(printf '%s' "\${image%@*}" | tr -c 'A-Za-z0-9._-' '_')-\${digest:0:12}`]);
   });
 
   // The whole files: an added only-fixed, ignore:, exclude: or catalogers line would drop findings without failing.
@@ -416,6 +458,16 @@ describe("the supply-chain job", () => {
 
   it("no repo file could reconfigure Syft or Grype", () => {
     for (const f of [".syft.yaml", ".syft.yml", ".syft", ".grype.yaml", ".grype.yml", ".grype"]) expect(existsSync(new URL(f, ROOT)), f).toBe(false);
+  });
+
+  // The whole step, so nothing can be appended (a --today in the past) or wrapped (`if node …; then :; fi`), and no step is
+  // skipped: the job's one `if:` is the upload's, which runs even after a failure.
+  it("the gate step is exactly as reviewed, and the job's only `if:` is the artifact upload's", () => {
+    const steps = job.split("\n").filter((l) => l.includes("scripts/advisory-gate.mjs"));
+    expect(steps).toEqual(['      - run: node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json --images "$IMAGES"']);
+    const ifs = job.split("\n").filter((l) => /^\s*(- )?if:/.test(l));
+    expect(ifs.map((l) => l.trim())).toEqual(["if: ${{ !cancelled() }}"]);
+    expect(job).toMatch(/^ {6}- uses: actions\/upload-artifact@\S+ # v7\.0\.2\n {8}if: \$\{\{ !cancelled\(\) \}\}\n/m);
   });
 
   it("gates on the ledger, and runs on the same triggers as the audit job (the weekly run included)", () => {

@@ -1,8 +1,9 @@
 // ASVS 15.2.1: holds every advisory Grype matches (CI job supply-chain) to the remediation time frames in
 // docs/security/risky-components.md, counted from the day LendLoop first saw it, which security/advisories.json records.
-//   node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json [--today YYYY-MM-DD]
+//   node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json --images "$IMAGES" [--today YYYY-MM-DD]
 // Exits 1, printing one line per problem: an SBOM that lists no package or has no Grype report beside it, an image's
-// SBOM with no operating system or report with no distro, a report made without a current, valid vulnerability database,
+// SBOM with no operating system or report with no distro, a number of image SBOMs other than the number of images CI
+// pins (--images, its IMAGES list), a report made without a current, valid vulnerability database,
 // an advisory not in the ledger, one past its deadline, an expired exception or one re-rated above its ledger severity, or
 // a malformed ledger (an exception more than 30 days out among it). Ledger entries no longer found pass, and are listed
 // as removable, so an empty scan would pass vacuously without the SBOM check. Node built-ins only.
@@ -130,19 +131,21 @@ function main(argv) {
   const files = [];
   const sboms = [];
   let ledgerPath;
+  let images;
   let today = new Date().toISOString().slice(0, 10);
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--ledger") ledgerPath = argv[++i];
     else if (argv[i] === "--today") today = argv[++i];
+    else if (argv[i] === "--images") images = argv[++i];
     else if (argv[i].endsWith(".cdx.json")) sboms.push(argv[i]);
     else files.push(argv[i]);
   }
-  if (!ledgerPath || sboms.length === 0) {
-    console.error("usage: node scripts/advisory-gate.mjs <sbom.cdx.json…> <grype.json…> --ledger security/advisories.json [--today YYYY-MM-DD]");
+  if (!ledgerPath || sboms.length === 0 || images === undefined) {
+    console.error('usage: node scripts/advisory-gate.mjs <sbom.cdx.json…> <grype.json…> --ledger security/advisories.json --images "$IMAGES" [--today YYYY-MM-DD]');
     return 1;
   }
   let findings, ledger;
-  // CI names each image's files image-<name> (sbom/<name>.cdx.json, reports/<name>.json).
+  // CI names each image's files image-<repo>-<digest prefix> (sbom/<name>.cdx.json, reports/<name>.json).
   const isImage = (f) => f.split("/").pop().startsWith("image-");
   const scanProblems = [];
   const dbs = new Set(); // the databases the reports were matched against, named in the result line
@@ -156,8 +159,8 @@ function main(argv) {
       const report = JSON.parse(readFileSync(f, "utf8"));
       const problem = dbProblem(report, f, today);
       if (problem) scanProblems.push(problem);
-      if (isImage(f) && !text(report?.distro?.name)) scanProblems.push(`${f}: names no distro, so Grype matched none of the image's OS packages`);
       else dbs.add(`Grype DB ${report.descriptor.db.status.schemaVersion} built ${report.descriptor.db.status.built}`);
+      if (isImage(f) && !text(report?.distro?.name)) scanProblems.push(`${f}: names no distro, so Grype matched none of the image's OS packages`);
       return findingsFromGrype(report, f);
     });
     ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
@@ -169,6 +172,10 @@ function main(argv) {
   const base = (f, ext) => f.split("/").pop().slice(0, -ext.length);
   const reported = new Set(files.map((f) => base(f, ".json")));
   for (const f of sboms) if (!reported.has(base(f, ".cdx.json"))) scanProblems.push(`${f}: no Grype report beside it`);
+  // One SBOM per pinned image: two images whose names collided would write one file, and one image would go unscanned.
+  const pinned = new Set(images.split(/\s+/).filter(Boolean)).size;
+  const imageSboms = sboms.filter(isImage).length;
+  if (imageSboms !== pinned) scanProblems.push(`${imageSboms} image SBOM(s) for ${pinned} pinned images (--images): every image needs its own sbom/image-*.cdx.json`);
   const gated = gate(findings, ledger, today);
   const problems = [...scanProblems, ...gated.problems];
   const removable = scanProblems.length > 0 ? [] : gated.removable;
