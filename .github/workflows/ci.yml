@@ -141,11 +141,13 @@ jobs:
           mkdir sbom
           ./syft scan file:package-lock.json -o cyclonedx-json=sbom/npm.cdx.json
       # From the registry, not a Docker daemon, always linux/amd64, so every run (and the ledger's purls) sees one platform.
+      # docker.n8n.io mirrors Docker Hub's n8nio/n8n but refuses anonymous pulls from CI (TOOMANYREQUESTS), so n8n is read
+      # from Docker Hub: the digest names the same bytes there, and a pull of any other content fails.
       - name: SBOM of each pinned image
         run: |
           for image in $IMAGES; do
             name=$(printf '%s' "${image%@*}" | tr -c 'A-Za-z0-9._-' '_')
-            ./syft scan --platform linux/amd64 "registry:$image" -o "cyclonedx-json=sbom/image-$name.cdx.json"
+            ./syft scan --platform linux/amd64 "registry:${image#docker.n8n.io/}" -o "cyclonedx-json=sbom/image-$name.cdx.json"
           done
       # The tarballs of the exact versions the browser loads (.env.local.example). Syft finds each package itself, not the
       # code bundled inside it: only advisories filed against @clerk/clerk-js and @clerk/ui match.
