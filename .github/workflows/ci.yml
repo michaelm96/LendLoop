@@ -1,8 +1,9 @@
 # Fast checks on every pull request, every push to master, by hand and weekly. A weekly run shares the master
 # concurrency group, so it can cancel a push run still in flight; it tests the same commit.
-# No secrets and no services: lint, typecheck, the unit and convex-test suites, the dependency audit and a secret scan.
-# Playwright and the integration suite need the full compose stack, Clerk test keys and a human-created n8n owner, so
-# they stay in the pre-merge live run (README, Tests).
+# No secrets and no services: lint, typecheck, the unit and convex-test suites, the dependency audit, a secret scan and
+# the SBOM and advisory gate. Playwright and the integration suite need the full compose stack, Clerk test keys and a
+# human-created n8n owner, so they stay in the pre-merge live run (README, Tests). So does the convex/_generated drift
+# check: `npx convex codegen` pulls the deployment's state (the rate-limiter component), and CI holds no deployment.
 # Every action is pinned to a commit SHA (tag in the comment); the token is read-only.
 name: CI
 
@@ -35,7 +36,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22.23.4
+          node-version: 22.23.5
           cache: npm
       - run: npm ci
       - run: npm run lint
@@ -55,7 +56,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22.23.4
+          node-version: 22.23.5
           cache: npm
       # Fails on any high or critical advisory in the lockfile, dev dependencies included.
       - run: npm audit --audit-level=high
@@ -85,3 +86,94 @@ jobs:
           rm gitleaks.tar.gz
       # --redact keeps any finding's value out of the job log.
       - run: ./gitleaks git --redact --verbose --no-banner .
+
+  # ASVS 15.1.2, 15.2.1, 15.2.4: an SBOM (CycloneDX) of the lockfile, of every pinned image and of the pinned Clerk
+  # scripts; Grype matches each against its advisory database, and scripts/advisory-gate.mjs holds every advisory to the
+  # time frames in docs/security/risky-components.md through the ledger, security/advisories.json. Fails on an advisory
+  # missing from the ledger, past its deadline or past its exception. Weekly too, so new advisories surface within a week.
+  supply-chain:
+    name: SBOM and advisory gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      # Every image: line in docker-compose.yml and FROM line in the Dockerfile, once each
+      # (tests/unit/advisory-gate.test.ts); the app service's own image is built from the Dockerfile, so its base stands in.
+      IMAGES: |
+        ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4
+        ghcr.io/convex/convex-dashboard@sha256:50be3198ade5c010e4981e3c247645a79d01cfc8b2b386a312ce692b389f80af
+        postgres@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        docker.n8n.io/n8nio/n8n@sha256:239af82b5092901ccf086942e1312a535faf6e329053ba653dad310eba119d19
+        n8nio/runners@sha256:0846ef45c5d45fb24d75cc30d501c50b6d4afbbc1acbb29d3c6ae73e091e1981
+        axllent/mailpit@sha256:1c0beb8db617aa61841cfcbb166529a6c246f606059038e3b0bf08d609fbfb3d
+        caddy@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+        node:22.23.5-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22.23.5
+      # Syft and Grype from their releases, each checked against the SHA-256 GitHub publishes for the asset.
+      - name: Install Syft 1.57.2
+        env:
+          SYFT_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+        run: |
+          curl -sSfL -o syft.tar.gz https://github.com/anchore/syft/releases/download/v1.57.2/syft_1.57.2_linux_amd64.tar.gz
+          echo "${SYFT_SHA256}  syft.tar.gz" | sha256sum -c -
+          tar -xzf syft.tar.gz syft
+          rm syft.tar.gz
+      - name: Install Grype 0.122.1
+        env:
+          GRYPE_SHA256: f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
+        run: |
+          curl -sSfL -o grype.tar.gz https://github.com/anchore/grype/releases/download/v0.122.1/grype_0.122.1_linux_amd64.tar.gz
+          echo "${GRYPE_SHA256}  grype.tar.gz" | sha256sum -c -
+          tar -xzf grype.tar.gz grype
+          rm grype.tar.gz
+      # Dev dependencies too, as npm audit: the build and test tooling runs on developers' machines and here.
+      - name: SBOM of the lockfile
+        env:
+          SYFT_JAVASCRIPT_INCLUDE_DEV_DEPENDENCIES: "true"
+        run: |
+          mkdir sbom
+          ./syft scan file:package-lock.json -o cyclonedx-json=sbom/npm.cdx.json
+      # From the registry, not a Docker daemon, always linux/amd64, so every run (and the ledger's purls) sees one platform.
+      - name: SBOM of each pinned image
+        run: |
+          for image in $IMAGES; do
+            name=$(printf '%s' "${image%@*}" | tr -c 'A-Za-z0-9._-' '_')
+            ./syft scan --platform linux/amd64 "registry:$image" -o "cyclonedx-json=sbom/image-$name.cdx.json"
+          done
+      # The tarballs of the exact versions the browser loads (.env.local.example). Syft finds each package itself, not the
+      # code bundled inside it: only advisories filed against @clerk/clerk-js and @clerk/ui match.
+      - name: SBOM of the pinned Clerk scripts
+        run: |
+          versions=$(node scripts/clerk-script-versions.mjs)
+          read -r js ui <<<"$versions"
+          mkdir clerk
+          npm pack --ignore-scripts --pack-destination clerk "@clerk/clerk-js@$js" "@clerk/ui@$ui"
+          for tarball in clerk/*.tgz; do
+            dir=${tarball%.tgz}
+            mkdir "$dir"
+            tar -xzf "$tarball" -C "$dir"
+            ./syft scan "dir:$dir" --select-catalogers +javascript-package-cataloger -o "cyclonedx-json=sbom/$(basename "$dir").cdx.json"
+          done
+      - name: Match advisories
+        run: |
+          mkdir grype
+          for sbom in sbom/*.cdx.json; do
+            ./grype "sbom:$sbom" -o "json=grype/$(basename "$sbom" .cdx.json).json"
+          done
+      - run: node scripts/advisory-gate.mjs grype/*.json --ledger security/advisories.json
+      # The SBOMs and Grype's reports, kept for triage and for adding new advisories to the ledger.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: sbom-and-advisories
+          path: |
+            sbom/
+            grype/
+          if-no-files-found: error

@@ -6,18 +6,22 @@ Evidence is cited as `path#needle`. What was read off the running stack and the 
 
 ## Update and remediation time frames
 
-These apply to every third-party component: npm packages (direct and transitive), container images, and the Clerk script the browser loads. Time is counted from the day LendLoop detects the advisory, and detection lags publication (below): by up to a week for npm packages and up to a month for images and the Clerk script. Counting from publication would need an advisory feed watched daily, which does not exist yet (Layer 4).
+These apply to every third-party component: npm packages (direct and transitive), container images, and the Clerk scripts the browser loads. Time is counted from the day LendLoop first detects the advisory, which the ledger `security/advisories.json` records as `firstSeen`. Detection lags publication by up to a week (Detection, below); counting from publication would need an advisory feed watched daily.
 
 | Severity (the advisory's CVSS rating) | Patched, mitigated or removed within |
 |---|---|
 | Critical | 3 days |
 | High | 7 days |
-| Moderate | 30 days |
-| Low | 90 days, or the next routine update |
+| Moderate (Grype's Medium) | 30 days |
+| Low, and Grype's Negligible and Unknown | 90 days, or the next routine update |
 
 - **Routine updates:** once a month, every npm package and image is checked for a newer release and updated unless the release notes give a reason to wait. An update is not merged until lint, typecheck, the unit suites, Playwright and the integration suite pass on the running stack.
-- **A component with no fix in time** gets a written exception in `tasks/todo.md`: the advisory, why it can't be fixed yet, the compensating control, and a review date within the same time frame.
-- **Detection.** For npm packages, CI runs `npm audit --audit-level=high` on every pull request, every push to `master` and weekly (`.github/workflows/ci.yml#npm audit --audit-level=high`), so a new high or critical advisory fails a run within a week; moderate and low ones show in `npm audit` without failing it. Nothing scans the images or the Clerk script; they are reviewed at each monthly update, so an advisory against them can go unnoticed for up to a month. Image scanning belongs with the SBOM in the Layer 4 supply-chain item.
+- **A component with no fix in time** gets a written exception on its ledger entry in `security/advisories.json`: `reason` (why it can't be fixed yet, and the compensating control), `vendor` (who has to ship the fix) and `until` (the review date, at most 30 days out for an advisory with no fixed version). The gate fails the day after `until`.
+- **Detection, on every CI run** (every pull request, every push to `master`, by hand and weekly), so a new advisory against an unchanged component fails a run within a week:
+  - `npm audit --audit-level=high` fails on a high or critical advisory in the lockfile (`.github/workflows/ci.yml#npm audit --audit-level=high`).
+  - The `supply-chain` job makes a CycloneDX SBOM with Syft of the lockfile (dev dependencies included), of every pinned image (each compose `image:` and the Dockerfile's base, `linux/amd64`) and of the pinned Clerk script packages, and matches each with Grype (`.github/workflows/ci.yml#supply-chain:`). `scripts/advisory-gate.mjs` then fails the run on any advisory, at any severity, that is not in the ledger, is past its deadline from `firstSeen`, or is past its exception's `until` (`tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails`). A ledger entry no longer found is listed as removable. The SBOMs and Grype's reports are the run's artifact.
+  - The Clerk scan covers advisories filed against `@clerk/clerk-js` and `@clerk/ui` themselves, at the pinned versions; Syft can't see the code bundled inside their browser builds, so an advisory against a library Clerk bundles is Clerk's to report.
+  - Grype's database, not npm's advisory feed, decides the images' findings; it rates some advisories differently from their CVSS score, and the gate takes Grype's rating.
 - **The CI results are not enforced** by branch protection (README §7), so a failing run has to be noticed.
 
 ## Risky components
@@ -25,7 +29,7 @@ These apply to every third-party component: npm packages (direct and transitive)
 ### Clerk
 
 - **Why:** hosted sign-in, MFA and sessions, so LendLoop stores no password and runs no authentication flow of its own.
-- **Pin:** `@clerk/nextjs` 7.10.11 (`package.json#"@clerk/nextjs": "7.10.11"`), which brings `@clerk/backend` 3.34.0. The browser script is **not** pinned: the provider loads `@clerk/clerk-js` and `@clerk/ui` from Clerk's host at their major-version tags (`@6` and `@1`), so Clerk can change the code in every page without a LendLoop release (`node_modules/@clerk/shared/dist/versionSelector.mjs#Fallback to the major version of`). The Clerk service itself is a development instance on the Hobby plan.
+- **Pin:** `@clerk/nextjs` 7.10.11 (`package.json#"@clerk/nextjs": "7.10.11"`), which brings `@clerk/backend` 3.34.0. The browser scripts are pinned to `@clerk/clerk-js` 6.50.1 and `@clerk/ui` 1.47.2 (`.env.local.example#NEXT_PUBLIC_CLERK_JS_VERSION=6.50.1`), the versions Clerk's host served for the `@6` and `@1` tags on 2026-12-06. The pin holds only where `.env.local` carries both lines: without them the provider falls back to the major-version tags, so Clerk can change the code in every page without a LendLoop release (`node_modules/@clerk/shared/dist/versionSelector.mjs#Fallback to the major version of`). The Clerk service itself is a development instance on the Hobby plan.
 - **Risk:**
   - Clerk holds every account, password hash and second factor, and its script runs with full access to every page.
   - `__session` is readable by script (P7, matrix 3.3.4), and its handshake redirect puts the session token in a URL (`docs/security/data-classification.md#Tokens in URLs, from installed source.`).
@@ -33,7 +37,7 @@ These apply to every third-party component: npm packages (direct and transitive)
   - The Hobby plan locks the session lifetime and has no inactivity timeout (`docs/security/sessions.md`).
   - If Clerk is down, nobody can sign in.
 - **Mitigation:** MFA is required; Convex verifies every token's signature, issuer, audience and expiry on every call (60 s tokens); roles and suspension come from Convex, never from Clerk's claims; the CSP is nonce-based with `'strict-dynamic'`; the Clerk ban is called only after Convex approves (`app/(signed-in)/admin/actions.ts#Clerk is called only after Convex returns ok`).
-- **Update policy:** the npm packages follow the time frames above. In production, pin the browser script's version (or serve it from LendLoop's own origin) so a script change is a reviewed release; tracked in the production note.
+- **Update policy:** the npm packages and the pinned scripts follow the time frames above; CI scans the scripts at the pinned versions (`scripts/clerk-script-versions.mjs`). A script update is a change to `.env.local.example` and every `.env.local`. Serving the scripts from LendLoop's own origin is production hardening (production note).
 
 ### Self-hosted Convex
 
@@ -46,10 +50,10 @@ These apply to every third-party component: npm packages (direct and transitive)
 - **Mitigation:** the digest pin; ports bound to `127.0.0.1`; `REDACT_LOGS_TO_CLIENT`, `DISABLE_BEACON` and `DISABLE_METRICS_ENDPOINT` set; every function built by a wrapper (`tests/convex/no-raw-exports.test.ts`); calls carry a bearer JWT, not a cookie, so a foreign origin gains no user's access.
 - **Update policy:** the time frames above. An image update also re-runs the integration suite, which exercises crons, the scheduler, HTTP actions and auth on the live backend.
 
-### n8n 3.4.1 and its task runner
+### n8n 3.4.4 and its task runner
 
 - **Why:** the posting asks for workflow automation; n8n sends the notification and reminder emails.
-- **Pin:** `docker-compose.yml#docker.n8n.io/n8nio/n8n@sha256:95f4fabd` and `docker-compose.yml#n8nio/runners@sha256:af4968cc`, both 3.4.1. Its database is Postgres 17 (below).
+- **Pin:** `docker-compose.yml#docker.n8n.io/n8nio/n8n@sha256:239af82b` and `docker-compose.yml#n8nio/runners@sha256:0846ef45`, both 3.4.4 since 2026-12-06 (3.4.1 before: the patch release removes a critical and 15 high advisories the image scan found). Statements below about 3.4.1 were read or seen on 3.4.1. Its database is Postgres 17 (below).
 - **Risk:**
   - It runs operator-written JavaScript on payload data (Code nodes, below) and holds the SMTP credential and both HMAC keys.
   - Failed runs keep recipients' addresses for about 169 h (accepted, R16).
@@ -76,7 +80,7 @@ These apply to every third-party component: npm packages (direct and transitive)
 ### Next.js 16.4.6
 
 - **Why:** the web app: server rendering, the proxy that sets headers and gates signed-in pages, and the admin server actions.
-- **Pin:** `package.json#"next": "16.4.6"`, with React 19.3.0. The optional app image builds and runs on Node 22.23.4 on Alpine 3.24, `Dockerfile#node:22.23.4-alpine@sha256:0e175475`, the multi-arch index digest as of 2026-12-03.
+- **Pin:** `package.json#"next": "16.4.6"`, with React 19.3.0. The optional app image builds and runs on Node 22.23.5 on Alpine 3.25, `Dockerfile#node:22.23.5-alpine@sha256:4e5e4d77`, the multi-arch index digest as of 2026-12-06 (22.23.4 before: 22.23.5 is a Node security release, and the new base removes a critical and 25 high advisories, while busybox 1.38 brings 9 new high ones).
 - **Risk:** a large framework in front of every page. It tells every page its version (`window.next.version`), its pages would render for any method (`proxy.ts` answers 405 to all but GET, HEAD, OPTIONS and server-action POSTs), and `next dev` shows stack traces in its overlay (the README runs `next start`).
 - **Mitigation:** the proxy is not the only gate: Convex re-checks identity and role on every call; strict headers and a nonce CSP on every response; `poweredByHeader: false`.
 - **Update policy:** the time frames above. Next.js advisories are frequent, so the weekly CI audit matters most here.
@@ -173,17 +177,17 @@ LendLoop's own code loads nothing from another origin. Its scripts and styles ar
 
 | Resource | Loaded from | Static and versioned? | Decision |
 |---|---|---|---|
-| `@clerk/clerk-js`: clerk.browser.js and the chunks it loads | The instance's Frontend API host, path `/npm/@clerk/clerk-js@6/`, by the script tag `<ClerkProvider dynamic>` renders with the response's nonce | No. The major-version tag lets Clerk change the code without a LendLoop release (`node_modules/@clerk/shared/dist/versionSelector.mjs#Fallback to the major version of`) | Accepted, for three reasons. While the version floats, no hash can hold, and Clerk's SDK can't add one even to a pinned version (The pin, below). Clerk already holds every account and factor (Clerk, above), so the script adds no new party to trust. Its own chunks and the UI script would not be covered by a hash on the first tag anyway. Pinning an exact version makes it versioned, not hashed, and the pin is not set yet (The pin, below). Serving it from LendLoop's own origin in production takes it out of 3.6.1's scope (production note). |
-| `@clerk/ui`: ui.browser.js | The same host, path `/npm/@clerk/ui@1/`, preloaded by a `<link rel="preload">` tag and run by clerk-js | No: the tag `@1` | The same as clerk-js. |
+| `@clerk/clerk-js`: clerk.browser.js and the chunks it loads | The instance's Frontend API host, path `/npm/@clerk/clerk-js@6.50.1/` (`@6` without the pin), by the script tag `<ClerkProvider dynamic>` renders with the response's nonce | Versioned, not hashed: pinned to 6.50.1 where `.env.local` carries the pin (The pin, below); without it, the major-version tag `@6` lets Clerk change the code without a LendLoop release | Accepted, for three reasons. Clerk's SDK can't add a hash, even to a pinned version (The pin, below). Clerk already holds every account and factor (Clerk, above), so the script adds no new party to trust. Its own chunks and the UI script would not be covered by a hash on the first tag anyway. Serving it from LendLoop's own origin in production takes it out of 3.6.1's scope (production note). |
+| `@clerk/ui`: ui.browser.js | The same host, path `/npm/@clerk/ui@1.47.2/` (`@1` without the pin), preloaded by a `<link rel="preload">` tag and run by clerk-js | Versioned, not hashed: pinned to 1.47.2, as clerk-js | The same as clerk-js. |
 | Clerk's abuse and fraud protection | `*.protect.clerk.com`, which Clerk lists for scripts and frames ([Clerk: CSP headers](https://clerk.com/docs/guides/secure/best-practices/csp-headers)) | Not documented | The same as clerk-js. Whether it loads on LendLoop's pages was not observed. |
 | Cloudflare's bot challenge (Turnstile): a script and an iframe | `challenges.cloudflare.com` | No, by design. Cloudflare says proxying or caching its script breaks Turnstile at Cloudflare's next update ([Cloudflare: client-side rendering](https://developers.cloudflare.com/turnstile/get-started/client-side-rendering/)), so no hash can hold | Accepted. Clerk runs it on sign-ups only, inside its sign-up form ([Clerk: bot protection](https://clerk.com/docs/guides/secure/bot-protection)). Both of LendLoop's sign-in buttons redirect to Clerk's hosted pages, so sign-up happens on Clerk's origin, which the matrix treats as Clerk's (`tests/security/asvs-matrix.ts#Clerk's hosted pages and Frontend API are Clerk's`). It would load on LendLoop's origin only if a Clerk sign-up form ran there, and LendLoop's pages render none. |
 | Stripe's and Google Maps' scripts | Allowed by Clerk's CSP defaults (decision D2) | Not applicable | Not used by LendLoop. Whether clerk-js ever loads them here was not observed. |
 | Clerk's images, such as avatars | `img.clerk.com`, which Clerk's defaults allow in `img-src` | Not applicable | Accepted. SRI covers scripts and stylesheets, not images, and an image can't run script. |
 
-**The pin.** `@clerk/nextjs` 7.10.11 takes the versions from `NEXT_PUBLIC_CLERK_JS_VERSION` and `NEXT_PUBLIC_CLERK_UI_VERSION` (`node_modules/@clerk/nextjs/dist/esm/utils/mergeNextClerkPropsWithEnv.js#process.env.NEXT_PUBLIC_CLERK_JS_VERSION`). The matching `__internal_clerkJSVersion` and `__internal_clerkUIVersion` props exist, but `@clerk/react` leaves them out of `ClerkProvider`'s public props. Setting both variables to exact versions is the pin deferred from closure task C8a. It needs no change to `app/layout.tsx`, and it is not done yet. A pinned version is versioned, but still has no SRI.
+**The pin.** `@clerk/nextjs` 7.10.11 takes the versions from `NEXT_PUBLIC_CLERK_JS_VERSION` and `NEXT_PUBLIC_CLERK_UI_VERSION` (`node_modules/@clerk/nextjs/dist/esm/utils/mergeNextClerkPropsWithEnv.js#process.env.NEXT_PUBLIC_CLERK_JS_VERSION`). The matching `__internal_clerkJSVersion` and `__internal_clerkUIVersion` props exist, but `@clerk/react` leaves them out of `ClerkProvider`'s public props, so `app/layout.tsx` is unchanged. Since Layer 4, `.env.local.example` sets both to exact versions (6.50.1 and 1.47.2), the versions Clerk's host redirected the `@6` and `@1` tags to on 2026-12-06; `scripts/gen-secrets.sh` copies them into a new `.env.local`, and an older `.env.local` needs both lines added (README §2). They are `NEXT_PUBLIC_` values, so a build bakes them in: rebuild after changing them. A pinned version is versioned, but still has no SRI.
 
 **Residuals.**
-- The clerk-js and UI versions float until the pin is set.
+- The clerk-js and UI versions float wherever `.env.local` lacks the pin, and in the optional app image, whose build receives only the two `NEXT_PUBLIC_` values it names (`docker-compose.yml#NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`).
 - Serving Clerk's scripts from LendLoop's own origin is production hardening (production note).
 - The resource list comes from the installed SDK and the CSP's sources, not from a network trace of a running page.
 
@@ -193,3 +197,14 @@ LendLoop's own code loads nothing from another origin. Its scripts and styles ar
 - All 540 packages in `package-lock.json` resolve to `https://registry.npmjs.org/` and carry an integrity hash; there is no `.npmrc`. CI also runs `npm audit signatures` on every run (`.github/workflows/ci.yml#npm audit signatures`).
 - The installed `@clerk/shared` picks the browser script's version as the major version of its bundled default (6.48.0, so `@6`), unless the app sets one; LendLoop sets none.
 - The seven compose images (Caddy since closure task C6), and the app image's Node base in `Dockerfile`, are pinned by digest; no image was scanned for known vulnerabilities.
+
+## Observed (2026-12-06)
+
+The first image and SBOM scan, run locally with Syft 1.57.2 and Grype 0.122.1 (each checked against its published SHA-256), with the CI job's commands, after the bumps below. It seeded the ledger, `security/advisories.json`.
+
+- **Findings:** 1,103 advisories (one advisory on one package; the same npm package in two images is one entry): 7 critical, 288 high, 593 medium, 85 low, 120 negligible, 10 unknown. The lockfile (Syft read 534 packages from it, dev dependencies included) and the two Clerk packages had none.
+- **Bumps, each within its major version:** n8n and its runner 3.4.1 to 3.4.4, and the app image's base to `node:22.23.5-alpine` (Node's security release). No newer same-major digest existed for Caddy (`2-alpine`), Postgres (`17`), Mailpit (`latest`) or either Convex image (`latest`): each pinned digest was already its tag's newest.
+- **Exceptions, all until 2027-01-05:** every advisory with no fixed version (Grype's not-fixed, wont-fix or unknown), at every severity, names the vendor who would ship the fix; every critical and high one fixed upstream but in no image digest yet names the image's publisher. Each reason names the compensating control. One high, GHSA-37g9-w4hg-h9qr (`ws` 8.21.1 in n8n and its runner), is fixed only by n8n 3.5.3, a minor upgrade left to the owner.
+- **What comes due:** on 2027-01-06 every exception expires and the 193 medium advisories without one pass 30 days, so the gate fails until each is re-reviewed, fixed or given a new exception.
+- CycloneDX loses nothing Grype needs: for the Convex backend, matching its SBOM and matching the image directly found the same 156 advisories.
+

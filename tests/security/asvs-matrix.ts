@@ -617,7 +617,7 @@ export const MATRIX: Record<string, Row> = {
   "3.6.1": {
     status: "owned",
     reason:
-      "SRI isn't possible for Clerk's scripts (versions float; its SDK sets no integrity) or Cloudflare's challenge, so risky-components.md records a decision for each external resource; the CSP lets no external stylesheet or font load.",
+      "SRI isn't possible for Clerk's scripts (its SDK sets no integrity, even on the pinned versions) or Cloudflare's challenge, so risky-components.md records a decision for each external resource; the CSP lets no external stylesheet or font load.",
     evidence: [
       "docs/security/risky-components.md#External scripts without SRI",
       "lib/csp.ts#export function cspDirectives",
@@ -2316,11 +2316,15 @@ export const MATRIX: Record<string, Row> = {
     evidence: [`${RISKY}#Update and remediation time frames`, ".github/workflows/ci.yml#npm audit --audit-level=high"],
   },
   "15.1.2": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "package-lock.json pins all 540 npm packages with integrity hashes, all from registry.npmjs.org, and compose pins each image by digest, but no SBOM lists what the images bundle; tracked in Layer 4 (SBOM).",
-    evidence: ["package-lock.json", `${RISKY}#All 540 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
+      "Every CI run makes a CycloneDX SBOM with Syft of the lockfile (540 packages, integrity-hashed, all from registry.npmjs.org), every digest-pinned image and the pinned Clerk script packages, kept as the run's artifact; a test holds the job's image list to compose and the Dockerfile.",
+    evidence: [
+      ".github/workflows/ci.yml#supply-chain:",
+      "tests/unit/advisory-gate.test.ts#scans every image docker-compose.yml runs and every base image the Dockerfile builds from, and no other",
+      `${RISKY}#All 540 packages in`,
+      `${RISKY}#Observed (2026-12-06)`,
+    ],
   },
   "15.1.3": {
     status: "gap",
@@ -2347,11 +2351,17 @@ export const MATRIX: Record<string, Row> = {
     evidence: [`${RISKY}#Dangerous functionality`],
   },
   "15.2.1": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "npm audit finds no advisory in the lockfile (none at any severity on 2026-12-03; CI fails on high, weekly too), but no image or the unpinned Clerk script is ever scanned, so whether they meet the time frames is unknown; Layer 4 (image scanning).",
-    evidence: [`${RISKY}#reported 0 vulnerabilities at every severity`, ".github/workflows/ci.yml#npm audit --audit-level=high", `${RISKY}#no image was scanned for known vulnerabilities`],
+      "CI (weekly too) matches the lockfile, every pinned image and the pinned Clerk scripts with Grype and fails on any advisory missing from the ledger or past its deadline or exception; the Clerk scan matches advisories against those packages only, not code bundled inside them.",
+    evidence: [
+      ".github/workflows/ci.yml#node scripts/advisory-gate.mjs grype/*.json --ledger security/advisories.json",
+      "tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails",
+      "tests/unit/advisory-gate.test.ts#an expired exception fails; an unexpired one passes",
+      `${RISKY}#Detection, on every CI run`,
+      `${RISKY}#Observed (2026-12-06)`,
+      ".github/workflows/ci.yml#npm audit --audit-level=high",
+    ],
   },
   "15.2.2": {
     status: "gap",
@@ -2382,11 +2392,15 @@ export const MATRIX: Record<string, Row> = {
     ],
   },
   "15.2.4": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "All 540 npm packages resolve to registry.npmjs.org with integrity hashes, CI checks registry signatures and no internal package name exists to confuse, but what the images bundle, pinned only by image digest, was never inventoried; Layer 4 (SBOM).",
-    evidence: [".github/workflows/ci.yml#npm audit signatures", `${RISKY}#All 540 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
+      "All 540 npm packages resolve to registry.npmjs.org with integrity hashes, CI checks registry signatures, no internal package name exists to confuse, every image is pinned by digest to its publisher's registry, and CI inventories each image's contents (SBOM).",
+    evidence: [
+      ".github/workflows/ci.yml#npm audit signatures",
+      `${RISKY}#All 540 packages in`,
+      ".github/workflows/ci.yml#SBOM of each pinned image",
+      "tests/unit/advisory-gate.test.ts#scans every image docker-compose.yml runs and every base image the Dockerfile builds from, and no other",
+    ],
   },
   "15.2.5": {
     status: "gap",

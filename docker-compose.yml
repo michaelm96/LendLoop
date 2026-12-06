@@ -75,7 +75,7 @@ services:
       start_period: 30s # init.sql's first start
 
   n8n:
-    image: docker.n8n.io/n8nio/n8n@sha256:95f4fabd308669b35761ccf5b0d0a63526da06135e7e44d19d14694dbfd340be # 3.4.1
+    image: docker.n8n.io/n8nio/n8n@sha256:239af82b5092901ccf086942e1312a535faf6e329053ba653dad310eba119d19 # 3.4.4
     # no port: the host reaches the editor, /rest and /webhook through n8n-proxy, on 127.0.0.1:5678 as before
     # Not a secret: gen-secrets.sh writes it once the files in secrets/ match .env. Without it, up and config refuse.
     labels: ["lendloop.secrets=${LENDLOOP_SECRET_FILES:?run scripts/gen-secrets.sh --add-missing}"]
@@ -141,7 +141,7 @@ services:
         condition: service_healthy
 
   n8n-runners:
-    image: n8nio/runners@sha256:af4968cc88a80f7d243afe2ac135b0caa02e84b8f5512f3bbc5e143247fbb544 # 3.4.1
+    image: n8nio/runners@sha256:0846ef45c5d45fb24d75cc30d501c50b6d4afbbc1acbb29d3c6ae73e091e1981 # 3.4.4
     environment:
       N8N_RUNNERS_TASK_BROKER_URI: http://n8n:5679
       # 13.3.2: the launcher reads the _FILE first and trims its line end (internal/config/lookuper.go)

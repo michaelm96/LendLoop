@@ -1,0 +1,116 @@
+// ASVS 15.2.1: holds every advisory Grype matches (CI job supply-chain) to the remediation time frames in
+// docs/security/risky-components.md, counted from the day LendLoop first saw it, which security/advisories.json records.
+//   node scripts/advisory-gate.mjs <grype.json…> --ledger security/advisories.json [--today YYYY-MM-DD]
+// Exits 1, printing one line per problem: an advisory not in the ledger, one past its deadline, an expired exception, or
+// a malformed ledger. Ledger entries no longer found pass, and are listed as removable. Node built-ins only.
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+// Days from firstSeen, by Grype's severity names (its Medium is the doc's Moderate).
+export const DEADLINE_DAYS = { Critical: 3, High: 7, Medium: 30, Low: 90, Negligible: 90, Unknown: 90 };
+const DAY = 86_400_000;
+
+// A strict YYYY-MM-DD naming a real day, as ms since the epoch; NaN otherwise. NaN must never reach a comparison: every
+// comparison with it is false, so a bad date would pass every deadline.
+export function parseDay(s) {
+  if (typeof s !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return NaN;
+  const t = Date.parse(`${s}T00:00:00Z`);
+  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === s ? t : NaN;
+}
+
+const text = (v) => typeof v === "string" && v.trim() !== "";
+const hasSeverity = (s) => typeof s === "string" && Object.hasOwn(DEADLINE_DAYS, s);
+const key = (a) => `${a.id} ${a.component}`;
+
+// Grype's JSON report: one finding per match, keyed by the advisory and the package's purl.
+export function findingsFromGrype(report, source = "Grype report") {
+  if (!report || !Array.isArray(report.matches)) throw new Error(`${source}: no matches array, so not Grype JSON`);
+  return report.matches.map((m, i) => {
+    const v = m?.vulnerability;
+    const a = m?.artifact;
+    if (!text(v?.id) || !text(v?.severity) || !text(a?.name)) throw new Error(`${source}: matches[${i}] has no advisory id, severity or package`);
+    return { id: v.id, component: text(a.purl) ? a.purl : `${a.type}:${a.name}@${a.version}`, severity: v.severity };
+  });
+}
+
+function malformed(ledger, today) {
+  if (!ledger || !Array.isArray(ledger.advisories)) return ["malformed ledger: no advisories array"];
+  const out = [];
+  const seen = new Set();
+  ledger.advisories.forEach((a, i) => {
+    const at = `malformed ledger: advisories[${i}]${text(a?.id) ? ` (${a.id})` : ""}`;
+    if (!text(a?.id) || !text(a.component)) return out.push(`${at}: needs an id and a component`);
+    if (!hasSeverity(a.severity)) out.push(`${at}: severity must be one of ${Object.keys(DEADLINE_DAYS).join(", ")}`);
+    const first = parseDay(a.firstSeen);
+    if (Number.isNaN(first)) out.push(`${at}: firstSeen must be a YYYY-MM-DD date`);
+    else if (first > today) out.push(`${at}: firstSeen ${a.firstSeen} is after today`);
+    const e = a.exception;
+    if (e !== null && (typeof e !== "object" || !text(e.reason) || !text(e.vendor) || Number.isNaN(parseDay(e.until))))
+      out.push(`${at}: exception must be null or { reason, vendor, until: YYYY-MM-DD }`);
+    if (seen.has(key(a))) out.push(`${at}: listed twice for ${a.component}`);
+    seen.add(key(a));
+  });
+  return out;
+}
+
+// findings: [{ id, component, severity }]; ledger: security/advisories.json; today: YYYY-MM-DD.
+// Returns { problems, removable }: the run fails on any problem; removable entries are only listed.
+export function gate(findings, ledger, today) {
+  const now = parseDay(today);
+  if (Number.isNaN(now)) return { problems: [`today must be a YYYY-MM-DD date, not ${today}`], removable: [] };
+  const bad = malformed(ledger, now);
+  if (bad.length > 0) return { problems: bad, removable: [] };
+  const entries = new Map(ledger.advisories.map((a) => [key(a), a]));
+  const found = new Map(findings.map((f) => [key(f), f])); // one advisory on one package, however many SBOMs hold it
+  const problems = [];
+  for (const f of found.values()) {
+    const name = `${f.id} ${f.component} (${f.severity})`;
+    const a = entries.get(key(f));
+    if (!hasSeverity(f.severity)) problems.push(`${name}: severity ${f.severity} has no deadline in risky-components.md`);
+    else if (!a) problems.push(`${name} is not in the ledger: add it with firstSeen = ${today}`);
+    else if (a.exception) {
+      if (parseDay(a.exception.until) < now) problems.push(`${name}: its exception expired on ${a.exception.until} (vendor: ${a.exception.vendor})`);
+    } else {
+      // The finding's severity, not the ledger's: Grype may re-rate an advisory, and the stricter deadline applies at once.
+      const days = DEADLINE_DAYS[f.severity];
+      const age = (now - parseDay(a.firstSeen)) / DAY;
+      if (age > days) problems.push(`${name}: first seen ${a.firstSeen}, ${age} days ago, past its ${days}-day deadline: patch it or add an exception`);
+    }
+  }
+  const removable = ledger.advisories.filter((a) => !found.has(key(a))).map((a) => `${a.id} ${a.component} is no longer found: its ledger entry can be removed`);
+  return { problems, removable };
+}
+
+function main(argv) {
+  const files = [];
+  let ledgerPath;
+  let today = new Date().toISOString().slice(0, 10);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--ledger") ledgerPath = argv[++i];
+    else if (argv[i] === "--today") today = argv[++i];
+    else files.push(argv[i]);
+  }
+  if (!ledgerPath || files.length === 0) {
+    console.error("usage: node scripts/advisory-gate.mjs <grype.json…> --ledger security/advisories.json [--today YYYY-MM-DD]");
+    return 1;
+  }
+  let findings, ledger;
+  try {
+    findings = files.flatMap((f) => findingsFromGrype(JSON.parse(readFileSync(f, "utf8")), f));
+    ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
+  } catch (e) {
+    console.error(`advisory-gate: ${e.message}`);
+    return 1;
+  }
+  const { problems, removable } = gate(findings, ledger, today);
+  for (const line of [...removable, ...problems]) console.log(line);
+  const count = new Set(findings.map(key)).size;
+  console.log(
+    problems.length > 0
+      ? `advisory-gate: ${problems.length} problem(s) in ${count} advisories found (${files.length} reports)`
+      : `advisory-gate: ${count} advisories found (${files.length} reports), each in the ledger and within its deadline or exception`,
+  );
+  return problems.length > 0 ? 1 : 0;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) process.exitCode = main(process.argv.slice(2));

@@ -123,7 +123,7 @@ describe("the app image's Dockerfile (13.4.1)", () => {
     ["runs as uid 0", DOCKERFILE.replace("USER node", "USER 0:0"), ["final stage runs as root"]],
     ["has no USER", DOCKERFILE.replace("USER node\n", ""), ["final stage runs as root"]],
     ["takes a secret build argument", DOCKERFILE.replace("ARG NEXT_PUBLIC_CONVEX_URL", "ARG CLERK_SECRET_KEY"), ["ARG CLERK_SECRET_KEY is not a public value"]],
-    ["uses a tag, not a digest", DOCKERFILE.replace(/@sha256:[0-9a-f]{64} AS build/, " AS build"), ["FROM node:22.23.4-alpine is not pinned by digest"]],
+    ["uses a tag, not a digest", DOCKERFILE.replace(/@sha256:[0-9a-f]{64} AS build/, " AS build"), ["FROM node:22.23.5-alpine is not pinned by digest"]],
     // The first digest followed by a newline is the final FROM's; the build stage's line goes on with " AS build".
     ["copies from its own stage", `${DOCKERFILE.replace(/(@sha256:[0-9a-f]{64})\n/, "$1 AS app\n")}COPY --from=app /app/.next/static ./x\n`, ["final stage copies from app"]],
   ])("control: a Dockerfile that %s fails", (_what, fixture, expected) => {
