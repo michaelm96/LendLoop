@@ -168,13 +168,23 @@ describe("gate", () => {
   // before an entry seeded today (a UTC+8 machine before 08:00), which the gate rightly calls "after today"; the newest
   // firstSeen alone would call a renewed exception (until more than 30 days after it) malformed; and the cap keeps a
   // future-dated firstSeen (a typo) failing.
+  const checkDay = (ledger: { advisories: { firstSeen: string }[] }, now = Date.now()) => {
+    const newest = ledger.advisories.map((a) => a.firstSeen).sort().at(-1)!;
+    const today = new Date(now).toISOString().slice(0, 10);
+    const tomorrow = new Date(now + 86_400_000).toISOString().slice(0, 10);
+    return [newest > today ? newest : today, tomorrow].sort()[0];
+  };
   it("the committed ledger is well formed", () => {
     const ledger = JSON.parse(read("security/advisories.json"));
-    const newest = (ledger.advisories as { firstSeen: string }[]).map((a) => a.firstSeen).sort().at(-1)!;
-    const today = new Date().toISOString().slice(0, 10);
-    const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
-    const day = [newest > today ? newest : today, tomorrow].sort()[0];
-    expect(gate([], ledger, day).problems).toEqual([]);
+    expect(gate([], ledger, checkDay(ledger)).problems).toEqual([]);
+  });
+  it("that check's day: today, the newest firstSeen up to tomorrow, never later, so a firstSeen typo past tomorrow fails", () => {
+    const now = Date.parse(`${TODAY}T12:00:00Z`);
+    const at = (firstSeen: string) => ({ advisories: [entry("Low", firstSeen)] });
+    expect(checkDay(at(daysAgo(3)), now)).toBe(TODAY);
+    expect(checkDay(at(daysOn(1)), now)).toBe(daysOn(1)); // seeded "today" on a machine ahead of UTC
+    expect(checkDay(at(daysOn(5)), now)).toBe(daysOn(1));
+    expect(gate([], at(daysOn(5)), checkDay(at(daysOn(5)), now)).problems[0]).toMatch(/firstSeen .* is after today/);
   });
 
   // An owner-deferred exception (docs/security/risky-components.md: the fix is LendLoop's, put off) is a gap of LendLoop's
