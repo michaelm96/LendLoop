@@ -85,16 +85,17 @@ And from closure task C6b:
 - n8n, its task runners and Postgres read their secrets from files in `secrets/` (gitignored), which `scripts/gen-secrets.sh` copies byte for byte from `secrets/compose.env`; each container gets only its own.
 - The files are mode 644 inside `secrets/` at 700: Postgres's first-start `init.sql` reads its file as uid 999 and n8n and its runners as uid 1000, so no single owner with mode 600 serves both, while the directory keeps other host users out. Native Linux is untested: this was checked on Docker Desktop only, which maps file owners for every container user.
 
-**A stack set up before the secrets split** (compose's values in the root `.env`) moves with no data change and no container recreated. Dump n8n's database first, then split:
+**A stack set up before the secrets split** (compose's values in the root `.env`) moves with no data change: the split itself recreates no container. Dump n8n's database first, then split, then apply the images this checkout pins:
 
 ```bash
 (umask 077; mkdir -p backups && docker compose exec -T n8n-postgres pg_dump -U n8n -d n8n --format=custom > backups/n8n-before-split.dump)
 bash scripts/migrate-env-split.sh --yes     # backs up .env and .env.local, moves the values to secrets/, removes .env
+scripts/compose up -d --wait                # recreates the services whose pinned image changed: n8n and n8n-runners
 bash scripts/smoke-infra.sh
 bash scripts/setup-automation.sh            # installs the HMAC keys it finds, then removes them from the host
 ```
 
-`scripts/migrate-env-split.sh` checks that compose resolves exactly the configuration from `secrets/compose.env` that it did from `.env`, and puts every file back otherwise; its comment lists every step. It needs C6b's layout: a stack on C6's moves to C6b first, as below. Delete the dump and `backups/env-split-*` once the integration suite passes on the test stack and the smoke test on yours: they hold every secret.
+The `up` step is the one that moves n8n from 3.4.1 to 3.4.4, and it keeps n8n's Postgres volume (`n8n-db`), so its workflows, credentials and owner stay. `scripts/migrate-env-split.sh` checks that compose resolves exactly the configuration from `secrets/compose.env` that it did from `.env`, and puts every file back otherwise; its comment lists every step. It needs C6b's layout: a stack on C6's moves to C6b first, as below. Delete the dump and `backups/env-split-*` once the integration suite passes on the test stack and the smoke test on yours: they hold every secret.
 
 **A stack already on the C6 layout** moves to C6b with no data migration, still on the root `.env`, then splits as above. Until then `docker compose up` refuses with "run scripts/gen-secrets.sh --add-missing":
 

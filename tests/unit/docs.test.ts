@@ -161,6 +161,16 @@ describe("docs", () => {
     for (const c of cmds) expect(c, c).toMatch(/^\(umask 077; .*\)$/);
   });
 
+  // The split changes no image, so without an up after it the owner's n8n stays on the image it runs (3.4.1, not 3.4.4).
+  it("the README's split block applies the pinned images after the split, then runs the smoke test", () => {
+    const block = [...read("README.md").matchAll(/^```bash\n([\s\S]*?)^```/gm)].map((m) => m[1]).find((b) => b.includes("scripts/migrate-env-split.sh --yes"));
+    const commands = (block ?? "").split("\n").map((l) => l.replace(/\s+#.*$/, "").trim());
+    const at = (c: string) => commands.indexOf(c);
+    expect(at("bash scripts/migrate-env-split.sh --yes")).toBeGreaterThan(at(commands.find((c) => c.includes("pg_dump"))!));
+    expect(at("scripts/compose up -d --wait")).toBeGreaterThan(at("bash scripts/migrate-env-split.sh --yes"));
+    expect(at("bash scripts/smoke-infra.sh")).toBeGreaterThan(at("scripts/compose up -d --wait"));
+  });
+
   it("the README writes the Convex admin key from a checked variable, never a $(...) inside printf's arguments", () => {
     const line = read("README.md").split("\n").find((l) => l.includes("CONVEX_SELF_HOSTED_ADMIN_KEY=%s"))!;
     expect(line).toMatch(/\[ -n "\$key" \]/);

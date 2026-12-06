@@ -3,7 +3,7 @@
 // secrets/convex-admin.env, never in a file Next.js loads, and the HMAC keys leave the host once setup has installed them.
 // The scripts run for real by bash in a temp copy of the repo layout, with stub docker, curl and npx first on PATH that
 // record every call. No real container, key or Convex deployment is touched, and no value is printed.
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,9 +34,15 @@ case "$*" in
   "run --rm -i --network none caddy@sha256:"*) cat >/dev/null; printf '$2a$10$%s\\n' "$(printf 'x%.0s' {1..53})" ;;
   "compose ps --status running --services") echo n8n ;;
   "compose cp "*" n8n:/tmp/lendloop-credentials.json") cat "$3" >> "$CREDS" ;;
-  "compose --env-file "*" config") [ "$CONFIG_EXIT" = 0 ] || exit 1; cat "$3" ;;
+  "compose --env-file "*" config") [ -z "$SLEEP_MARK" ] || { : > "$SLEEP_MARK"; sleep 5; }; [ "$CONFIG_EXIT" = 0 ] || exit 1; cat "$3" ;;
   "compose config") cat .env ;;
 esac
+`,
+  // The real grep, unless SLEEP_GREP is set: then the copy of .env.local without the admin key (mktemp's
+  // .env.local.XXXXXX) waits, so a test can interrupt the script while that temp file exists.
+  grep: `#!/bin/bash
+if [ -n "$SLEEP_GREP" ] && [ "$1" = -vE ]; then : > "$SLEEP_GREP"; sleep 5; fi
+PATH=/usr/bin:/bin exec grep "$@"
 `,
   curl: `#!/bin/bash
 echo "curl $*" >> "$REC"
@@ -79,25 +85,21 @@ function repo(files: Record<string, [body: string, mode: number]> = {}) {
 }
 const RECORDS = ["calls.txt", "creds.json", "convex-env.txt", "npx-env.txt"]; // what the stubs write, per run
 const lines = (path: string) => (existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean) : []);
+const runEnv = (d: string, env: Record<string, string>) => ({
+  NODE_ENV: "test",
+  PATH: `${join(d, "bin")}:/usr/bin:/bin`,
+  HOME: d,
+  REC: join(d, "calls.txt"),
+  CREDS: join(d, "creds.json"),
+  CONVEX_ENV: join(d, "convex-env.txt"),
+  NPXENV: join(d, "npx-env.txt"),
+  OWNER: "1",
+  CONFIG_EXIT: "0",
+  ...env,
+});
 function run(d: string, script: string, args: string[] = [], env: Record<string, string> = {}) {
   for (const f of RECORDS) writeFileSync(join(d, f), "");
-  const r = spawnSync("/bin/bash", [join(d, "scripts", script), ...args], {
-    cwd: d,
-    encoding: "utf8",
-    timeout: 60_000,
-    env: {
-      NODE_ENV: "test",
-      PATH: `${join(d, "bin")}:/usr/bin:/bin`,
-      HOME: d,
-      REC: join(d, "calls.txt"),
-      CREDS: join(d, "creds.json"),
-      CONVEX_ENV: join(d, "convex-env.txt"),
-      NPXENV: join(d, "npx-env.txt"),
-      OWNER: "1",
-      CONFIG_EXIT: "0",
-      ...env,
-    },
-  });
+  const r = spawnSync("/bin/bash", [join(d, "scripts", script), ...args], { cwd: d, encoding: "utf8", timeout: 60_000, env: runEnv(d, env) });
   return { status: r.status, out: r.stdout + r.stderr, stderr: r.stderr, calls: lines(join(d, "calls.txt")) };
 }
 // What setup installed: the Convex env it set, and the hmacSecret of each n8n credential it imported.
@@ -384,9 +386,41 @@ describe("scripts/migrate-env-split.sh: the owner's stack onto the split layout"
     expect(r.out).not.toContain("made-up-admin-key");
   });
 
+  // A Ctrl-C (or a closed terminal) after .env is gone must not leave the stack with neither file: the signal goes to the
+  // whole foreground process group, so the script and the stub `docker compose config` it waits on both get it.
+  const tempCopies = (d: string) => readdirSync(d).filter((f) => f.startsWith(".env.local.") && f !== ".env.local.example"); // mktemp's
+  it.each<[string, string, (d: string) => void]>([
+    ["while compose checks the new file", "SLEEP_MARK", (d) => expect(existsSync(join(d, ".env"))).toBe(false)], // .env is gone
+    ["while .env.local's temp copy exists", "SLEEP_GREP", (d) => expect(tempCopies(d)).toHaveLength(1)],
+  ])("puts everything back when interrupted %s, leaving no temp file", async (_when, hook, window) => {
+    const d = owner();
+    for (const f of RECORDS) writeFileSync(join(d, f), "");
+    const mark = join(d, "stub-waiting");
+    const child = spawn("/bin/bash", [join(d, "scripts/migrate-env-split.sh"), "--yes"], { cwd: d, detached: true, stdio: ["ignore", "pipe", "pipe"], env: runEnv(d, { [hook]: mark }) });
+    let stderr = "";
+    child.stderr.on("data", (b) => (stderr += b));
+    const exited = new Promise<number | null>((resolve) => child.on("exit", (code) => resolve(code)));
+    for (let i = 0; i < 200 && !existsSync(mark); i++) await new Promise((r) => setTimeout(r, 50));
+    expect(existsSync(mark)).toBe(true);
+    window(d);
+    process.kill(-child.pid!, "SIGTERM");
+    expect(await exited).toBe(1);
+    expect(stderr).toContain("put back");
+    expect(readFileSync(join(d, ".env"), "utf8")).toBe(OLD_ENV);
+    expect(readFileSync(join(d, ".env.local"), "utf8")).toBe(OLD_LOCAL);
+    expect(existsSync(join(d, "secrets/compose.env"))).toBe(false);
+    expect(existsSync(join(d, "secrets/convex-admin.env"))).toBe(false);
+    expect(tempCopies(d)).toEqual([]);
+  }, 20_000);
+
   it.each<[string, () => string, string]>([
     ["no .env", () => repo({ "secrets/compose.env": [OLD_ENV, 0o600] }), "no .env"],
     ["a stack split already", () => owner(OLD_ENV, { "secrets/compose.env": [OLD_ENV, 0o600] }), "secrets/compose.env exists"],
+    [
+      "a re-run after a split, naming the earlier run's backups",
+      () => repo({ "secrets/compose.env": [OLD_ENV, 0o600], "backups/env-split-20261206T000000Z.env": [OLD_ENV, 0o600] }),
+      "an earlier run's backups are in backups/",
+    ],
     ["a stack not on C6b's layout", () => owner(OLD_ENV.replace("LENDLOOP_SECRET_FILES=c6b\n", "")), "C6b"],
     ["a COMPOSE_* line in .env, which only .env can set", () => owner(`COMPOSE_PROJECT_NAME=x\n${OLD_ENV}`), "COMPOSE_PROJECT_NAME"],
   ])("refuses %s before changing anything", (_what, make, message) => {

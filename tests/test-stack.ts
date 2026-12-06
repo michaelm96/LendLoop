@@ -66,16 +66,18 @@ export function sharedFromEnvLocal(text: string): Env {
 }
 
 // Next.js's E2E server loads .env.local itself, so a Convex admin key there (15.2.5) or the dev Convex URL reaches every
-// process. Why a run must not start, or null. Never prints a value.
+// process. Why a run must not start, or null. Never prints a value. By line, in every form @next/env loads: `export
+// NAME=`, indented, spaced and `NAME: value` lines (parseEnv skips the last).
 export function envLocalProblem(text: string): string | null {
-  const all = parseEnv(text);
-  const named = ["CONVEX_SELF_HOSTED_ADMIN_KEY", "CONVEX_SELF_HOSTED_URL"].filter((k) => all[k] !== undefined);
+  const named = ["CONVEX_SELF_HOSTED_ADMIN_KEY", "CONVEX_SELF_HOSTED_URL"].filter((k) => new RegExp(`^\\s*(export\\s+)?${k}\\s*[=:]`, "m").test(text));
   return named.length === 0 ? null : `.env.local names ${named.join(" and ")}: remove them (the key belongs only in secrets/convex-admin.env); run scripts/migrate-env-split.sh --yes (README §1)`;
 }
 
 // For playwright.config.ts and vitest.integration.config.ts: .env.test.local, then the shared Clerk keys from .env.local
 // (neither overwrites a variable already set, so the test stack's values win), then the guard.
 export function loadTestStack(): void {
+  // Next.js loads a root .env too, so the E2E server would hold the dev stack's compose secrets.
+  if (existsSync(".env")) throw new Error("refusing to run: a root .env exists, and Next.js would load the dev stack's compose secrets from it into the E2E server; run scripts/migrate-env-split.sh --yes (README §1)");
   const hasEnvLocal = existsSync(TEST_STACK.envLocal);
   if (hasEnvLocal) process.loadEnvFile(TEST_STACK.envLocal);
   if (existsSync(".env.local")) {

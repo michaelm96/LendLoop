@@ -2,9 +2,11 @@
 // U1: E2E and integration runs go to their own compose project, lendloop-test (docker-compose.test.yml,
 // scripts/test-stack.sh), never to the dev stack: its own ports, volumes and secret files, and a guard that refuses a run
 // aimed at the dev Convex or a missing test stack, naming the fix.
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { TEST_STACK, envLocalProblem, sharedFromEnvLocal, testStackDown, testStackProblem } from "../test-stack";
+import { TEST_STACK, envLocalProblem, loadTestStack, sharedFromEnvLocal, testStackDown, testStackProblem } from "../test-stack";
 
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const BASE = read("docker-compose.yml");
@@ -153,10 +155,38 @@ describe("the guard refuses a .env.local that names the Convex admin key or URL 
     }
   });
 
+  // @next/env loads these forms too (migrate-env-split.sh's check matches the same lines); node's parseEnv skips the colon one.
+  it.each([
+    ["NAME: value", "CONVEX_SELF_HOSTED_ADMIN_KEY: value-do-not-print"],
+    ["export NAME=value", "export CONVEX_SELF_HOSTED_ADMIN_KEY=value-do-not-print"],
+    ["an indented, spaced NAME = value", "  CONVEX_SELF_HOSTED_URL = value-do-not-print"],
+  ])("refuses the form %s, which Next.js loads too", (_form, line) => {
+    const problem = envLocalProblem(`CLERK_SECRET_KEY=sk_test_x\n${line}\n`);
+    expect(problem).toMatch(/CONVEX_SELF_HOSTED_(ADMIN_KEY|URL)/);
+    expect(problem).not.toContain("value-do-not-print");
+  });
+
   it("passes a .env.local with only the Clerk keys, an empty one, and a name only in a comment", () => {
     expect(envLocalProblem("NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_x\nCLERK_SECRET_KEY=sk_test_x\n")).toBeNull();
     expect(envLocalProblem("")).toBeNull();
     expect(envLocalProblem("# CONVEX_SELF_HOSTED_ADMIN_KEY=gone\n")).toBeNull();
+  });
+});
+
+// Next.js loads a root .env too, so the E2E server would hold the dev stack's compose secrets (a checkout not yet split).
+describe("the guard refuses a checkout with a root .env (15.2.5)", () => {
+  it("loadTestStack refuses before reading anything, pointing at the migration", () => {
+    const cwd = process.cwd();
+    const d = mkdtempSync(join(tmpdir(), "lendloop-root-env-"));
+    try {
+      writeFileSync(join(d, ".env"), "INSTANCE_SECRET=value-do-not-print\n");
+      process.chdir(d);
+      expect(() => loadTestStack()).toThrow(/^refusing to run: a root \.env exists.*scripts\/migrate-env-split\.sh --yes/);
+      expect(() => loadTestStack()).not.toThrow(/value-do-not-print/);
+    } finally {
+      process.chdir(cwd);
+      rmSync(d, { recursive: true, force: true });
+    }
   });
 });
 

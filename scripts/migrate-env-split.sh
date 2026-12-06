@@ -8,7 +8,8 @@
 #   3. Removes .env. The brief's single COMPOSE_ENV_FILES line would be dead weight: docker compose 5.6 ignores that
 #      variable in .env (probed 2026-12-06), so compose reads the file through scripts/compose instead.
 #   4. Checks that compose resolves the same configuration from secrets/compose.env as it did from .env (a fingerprint
-#      of `docker compose config`, never printed). On any difference or failure it puts every file back.
+#      of `docker compose config`, never printed). On any difference or failure, or a Ctrl-C, TERM or hang-up, it puts
+#      every file back.
 # Then use scripts/compose for docker compose and scripts/convex.sh for the Convex CLI. The next
 # `bash scripts/setup-automation.sh` installs the HMAC keys it finds and removes them from secrets/compose.env.
 # Refuses without --yes, with no .env, once split, off C6b's layout, or when .env sets a COMPOSE_* variable (compose
@@ -19,8 +20,10 @@ cd "$(dirname "$0")/.."
 umask 077
 refuse() { echo "migrate-env-split: $*; nothing was changed" >&2; exit 1; }
 
-[ -f .env ] || refuse "no .env: this stack is split already, or was never set up"
-[ ! -e secrets/compose.env ] && [ ! -e secrets/convex-admin.env ] || refuse "secrets/compose.env exists, or secrets/convex-admin.env: this stack is split already"
+earlier=""
+if compgen -G 'backups/env-split-*' >/dev/null; then earlier="; an earlier run's backups are in backups/ (env-split-*)"; fi
+[ -f .env ] || refuse "no .env: this stack is split already, or was never set up$earlier"
+[ ! -e secrets/compose.env ] && [ ! -e secrets/convex-admin.env ] || refuse "secrets/compose.env exists, or secrets/convex-admin.env: this stack is split already$earlier"
 grep -q '^LENDLOOP_SECRET_FILES=.' .env || refuse ".env lacks LENDLOOP_SECRET_FILES: move the stack to C6b's layout first (README §1)"
 ! grep -qE '^[[:space:]]*(export[[:space:]]+)?COMPOSE_' .env || refuse ".env sets $(grep -oE 'COMPOSE_[A-Z_]+' .env | head -n 1): compose reads it from .env only. Export it in your shell instead, then run this again"
 # What compose resolves now, from .env alone (an exported COMPOSE_ENV_FILES would replace it).
@@ -35,7 +38,10 @@ if [ -e .env.local ]; then
   cp .env.local "backups/env-split-$stamp.env.local"
   chmod 600 "backups/env-split-$stamp.env.local"
 fi
+rest=""
 put_back() {
+  trap - ERR INT TERM HUP # once: a second signal mid-restore must not start it again
+  [ -z "$rest" ] || rm -f "$rest"
   cp "backups/env-split-$stamp.env" .env
   [ ! -e "backups/env-split-$stamp.env.local" ] || cp "backups/env-split-$stamp.env.local" .env.local
   rm -f secrets/compose.env secrets/convex-admin.env
@@ -43,6 +49,7 @@ put_back() {
   exit 1
 }
 trap 'put_back "stopped at line $LINENO"' ERR
+trap 'put_back "interrupted"' INT TERM HUP
 
 # 2. The values, unchanged.
 cp .env secrets/compose.env
@@ -64,9 +71,10 @@ chmod 600 secrets/convex-admin.env
 rm .env
 after=$(docker compose --env-file secrets/compose.env config | shasum) || put_back "docker compose config fails on secrets/compose.env"
 [ "$after" = "$before" ] || put_back "compose resolves another configuration from secrets/compose.env"
-trap - ERR
+trap - ERR INT TERM HUP
 echo "migrated: compose's values are in secrets/compose.env, the Convex admin key in secrets/convex-admin.env; no container changed"
 [ -s secrets/convex-admin.env ] || echo "secrets/convex-admin.env is empty: .env.local held no admin key. Add it as README §2 says"
-echo "next: bash scripts/smoke-infra.sh, then bash scripts/setup-automation.sh (it removes the HMAC keys from the host)."
+echo "next: scripts/compose up -d --wait (applies the images this checkout pins, README §1), bash scripts/smoke-infra.sh,"
+echo "then bash scripts/setup-automation.sh (it removes the HMAC keys from the host)."
 echo "From now on: scripts/compose for docker compose, bash scripts/convex.sh for the Convex CLI. Delete backups/env-split-$stamp.*"
 echo "once both pass: they hold every secret."

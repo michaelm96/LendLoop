@@ -252,12 +252,16 @@ describe("secrets", () => {
         expect(key, `${w.id}/${n.name}`).toBe(w.id === NOTIFY && n.name === "HMAC request" ? "lendloop-c2n" : "lendloop-n2c");
       }
   });
-  const envFile = new URL("../../.env", import.meta.url);
-  it.runIf(existsSync(envFile))("no LENDLOOP_*_KEY value from .env appears in any workflow file", () => {
-    const keys = readFileSync(envFile, "utf8")
-      .split("\n")
-      .map((l) => /^(LENDLOOP_[A-Z0-9_]*_KEY)=(.+)$/.exec(l.trim()))
-      .filter((m): m is RegExpExecArray => m !== null);
+  // The HMAC keys live in the stacks' compose env files since the secrets split (the dev stack's only until setup installs
+  // them; the test stack keeps its own), never in the root .env.
+  // Skipped only where neither file holds a key (CI, or a dev checkout after setup with no test stack).
+  const keys = ["secrets/compose.env", "secrets-test/compose.env"]
+    .map((f) => new URL(`../../${f}`, import.meta.url))
+    .filter((u) => existsSync(u))
+    .flatMap((u) => readFileSync(u, "utf8").split("\n"))
+    .map((l) => /^(LENDLOOP_[A-Z0-9_]*_KEY)=(.+)$/.exec(l.trim()))
+    .filter((m): m is RegExpExecArray => m !== null);
+  it.runIf(keys.length > 0)("no LENDLOOP_*_KEY value from secrets/ or secrets-test/ compose.env appears in any workflow file", () => {
     for (const [, name, value] of keys)
       for (const f of files) expect(raw[f].includes(value), `${name} appears in ${f}`).toBe(false); // never print the value
   });
