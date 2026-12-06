@@ -2353,11 +2353,13 @@ export const MATRIX: Record<string, Row> = {
   "15.2.1": {
     status: "owned",
     reason:
-      "CI (weekly too) matches the lockfile, every pinned image and the pinned Clerk scripts with Grype and fails on any advisory missing from the ledger or past its deadline or exception; the Clerk scan matches advisories against those packages only, not code bundled inside them.",
+      "CI (weekly too) matches the lockfile, every pinned image and the Clerk scripts every build pins with Grype, failing on an empty scan or an advisory missing from the ledger or past its deadline or exception; the Clerk scan matches those packages only, not code bundled in them.",
     evidence: [
-      ".github/workflows/ci.yml#node scripts/advisory-gate.mjs reports/*.json --ledger security/advisories.json",
+      ".github/workflows/ci.yml#node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json",
       "tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails",
       "tests/unit/advisory-gate.test.ts#an expired exception fails; an unexpired one passes",
+      "tests/unit/advisory-gate.test.ts#an image whose SBOM came back empty fails the run",
+      "tests/unit/advisory-gate.test.ts#next.config.ts sets both names from that file",
       `${RISKY}#Detection, on every CI run`,
       `${RISKY}#Observed (2026-12-06)`,
       ".github/workflows/ci.yml#npm audit --audit-level=high",

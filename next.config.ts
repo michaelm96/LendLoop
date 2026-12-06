@@ -1,4 +1,11 @@
 import type { NextConfig } from "next";
+import clerkScripts from "./security/clerk-scripts.json";
+
+// The exact Clerk browser scripts, not the @6 and @1 tags, for every build: next dev, next build (E2E too) and the app
+// image's. Set here, over any value in the environment or .env.local, so the versions CI scans
+// (scripts/clerk-script-versions.mjs reads the same file) are the ones every page loads.
+process.env.NEXT_PUBLIC_CLERK_JS_VERSION = clerkScripts.NEXT_PUBLIC_CLERK_JS_VERSION;
+process.env.NEXT_PUBLIC_CLERK_UI_VERSION = clerkScripts.NEXT_PUBLIC_CLERK_UI_VERSION;
 
 const nextConfig: NextConfig = {
   // Also emits .next/standalone, for the optional build-output image (Dockerfile, ASVS 13.4.1). next start still

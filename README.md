@@ -127,7 +127,7 @@ printf 'CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\nCONVEX_SELF_HOSTED_ADMIN_K
 
 Never put the admin key in `.env.local`: Next.js loads that file, so its server would hold a key that runs any Convex function (ASVS 15.2.5). `bash scripts/convex.sh` takes the place of `npx convex` everywhere: it hands the CLI the file's URL and key, and refuses a missing file, one other users can read (`chmod 600` it), or an empty key.
 
-`scripts/gen-secrets.sh` also made `.env.local` from `.env.local.example` at mode 600, readable by your user only; keep it that way (if you made it yourself with `cp`, run `chmod 600 .env.local`: it will hold the Clerk secret key). Add your Clerk keys to it (Clerk dashboard → API keys): `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY`. Never commit them; `.env.local` is gitignored. It also pins the Clerk browser scripts to exact versions (`NEXT_PUBLIC_CLERK_JS_VERSION`, `NEXT_PUBLIC_CLERK_UI_VERSION`); a `.env.local` made before those lines existed lacks them, so copy both from `.env.local.example`, or Clerk's scripts float to the newest of their major version.
+`scripts/gen-secrets.sh` also made `.env.local` from `.env.local.example` at mode 600, readable by your user only; keep it that way (if you made it yourself with `cp`, run `chmod 600 .env.local`: it will hold the Clerk secret key). Add your Clerk keys to it (Clerk dashboard → API keys): `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` and `CLERK_SECRET_KEY`. Never commit them; `.env.local` is gitignored.
 
 Then tell Convex which Clerk instance issues tokens, and push the functions (leave `convex dev` running while you develop):
 
@@ -360,8 +360,8 @@ Names only; values never go in this file. "Set in": `secrets/compose.env` is rea
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `.env.local` | no | Clerk publishable key; public by design, baked into the bundles | You (Clerk dashboard) |
 | `CLERK_SECRET_KEY` | `.env.local` | yes | Clerk Backend API key; server only. E2E tests use it to make `+clerk_test` users | You (Clerk dashboard) |
 | `NEXT_PUBLIC_CONVEX_URL` | `.env.local` | no | Convex address used by the browser and by Next on the server | You (section 2) |
-| `NEXT_PUBLIC_CLERK_JS_VERSION` | `.env.local` | no | The exact `@clerk/clerk-js` version the browser loads, not the `@6` tag; CI scans it (`scripts/clerk-script-versions.mjs`) | `.env.local.example` |
-| `NEXT_PUBLIC_CLERK_UI_VERSION` | `.env.local` | no | The exact `@clerk/ui` version the browser loads, not the `@1` tag; CI scans it | `.env.local.example` |
+| `NEXT_PUBLIC_CLERK_JS_VERSION` | `security/clerk-scripts.json`, set by `next.config.ts` over any other value | no | The exact `@clerk/clerk-js` version every build loads, not the `@6` tag; CI scans the same version (`scripts/clerk-script-versions.mjs`) | Committed; change it there |
+| `NEXT_PUBLIC_CLERK_UI_VERSION` | `security/clerk-scripts.json`, as above | no | The exact `@clerk/ui` version every build loads, not the `@1` tag; CI scans the same version | Committed; change it there |
 | `CONVEX_SELF_HOSTED_URL` | `secrets/convex-admin.env` | no | Convex address used by the Convex CLI | `scripts/gen-secrets.sh` |
 | `CONVEX_SELF_HOSTED_ADMIN_KEY` | `secrets/convex-admin.env` | yes | Deployment admin key for the Convex CLI | `scripts/compose exec convex-backend ./generate_admin_key.sh` (section 2) |
 | `COMPOSE_ENV_FILES`, `LENDLOOP_ENV_FILE`, `LENDLOOP_SECRETS_DIR` | `.env.test.local`, `scripts/test-stack.sh` | no | Point compose and the scripts at the test stack's `secrets-test/` | `scripts/test-stack.sh` |

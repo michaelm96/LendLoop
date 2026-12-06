@@ -1,9 +1,12 @@
 // ASVS 15.2.1, 15.1.2, 15.2.4: the supply-chain job in .github/workflows/ci.yml SBOMs the lockfile, every pinned image and
 // the pinned Clerk scripts, matches them with Grype and holds every advisory to the remediation time frames in
 // docs/security/risky-components.md through the ledger, security/advisories.json (scripts/advisory-gate.mjs).
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { findingsFromGrype, gate } from "../../scripts/advisory-gate.mjs";
+import { findingsFromGrype, gate, sbomProblem } from "../../scripts/advisory-gate.mjs";
 import { clerkScriptVersions } from "../../scripts/clerk-script-versions.mjs";
 
 const ROOT = new URL("../../", import.meta.url);
@@ -141,6 +144,62 @@ describe("findingsFromGrype", () => {
   });
 });
 
+describe("an empty scan can't pass", () => {
+  const busybox = { type: "library", name: "busybox", purl: COMPONENT };
+  it("an SBOM must list at least one package (a component with a purl)", () => {
+    expect(sbomProblem({ bomFormat: "CycloneDX", components: [busybox] }, "sbom/x.cdx.json")).toBeNull();
+    // What Syft writes when it finds nothing: no components at all (the Clerk tarballs without the package cataloger).
+    expect(sbomProblem({ bomFormat: "CycloneDX" }, "sbom/x.cdx.json")).toMatch(/^sbom\/x.cdx.json: lists no package/);
+    expect(sbomProblem({ bomFormat: "CycloneDX", components: [{ type: "operating-system", name: "alpine" }, { type: "file", name: "/etc/passwd" }] })).toMatch(/lists no package/);
+    expect(sbomProblem({ matches: [] })).toMatch(/not a CycloneDX SBOM/);
+  });
+
+  // The CLI as CI runs it, on files: sbom/<name>.cdx.json and reports/<name>.json.
+  const runCli = (sbom: object | null, report: object | null, advisories: object[]) => {
+    const dir = mkdtempSync(join(tmpdir(), "advisory-gate-"));
+    try {
+      mkdirSync(join(dir, "sbom"));
+      mkdirSync(join(dir, "reports"));
+      const args = [];
+      if (sbom) writeFileSync(join(dir, "sbom/image-x.cdx.json"), JSON.stringify(sbom));
+      if (report) writeFileSync(join(dir, "reports/image-x.json"), JSON.stringify(report));
+      writeFileSync(join(dir, "ledger.json"), JSON.stringify({ advisories }));
+      if (sbom) args.push(join(dir, "sbom/image-x.cdx.json"));
+      if (report) args.push(join(dir, "reports/image-x.json"));
+      try {
+        const out = execFileSync(process.execPath, [new URL("scripts/advisory-gate.mjs", ROOT).pathname, ...args, "--ledger", join(dir, "ledger.json"), "--today", TODAY], { encoding: "utf8", stdio: "pipe" });
+        return { code: 0, out };
+      } catch (e) {
+        const err = e as { status: number; stdout: string; stderr: string };
+        return { code: err.status, out: err.stdout + err.stderr };
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const ledgered = [entry("High", TODAY, { reason: "no fix", vendor: "Alpine", until: TODAY })];
+
+  it("an image whose SBOM came back empty fails the run, rather than turning its ledger entries into removable ones", () => {
+    const { code, out } = runCli({ bomFormat: "CycloneDX" }, { matches: [] }, ledgered);
+    expect(code).toBe(1);
+    expect(out).toContain("lists no package");
+    expect(out).not.toContain("can be removed");
+  });
+
+  it("an SBOM with no Grype report beside it fails; without any SBOM the CLI refuses to run", () => {
+    expect(runCli({ bomFormat: "CycloneDX", components: [busybox] }, null, ledgered).code).toBe(1);
+    expect(runCli({ bomFormat: "CycloneDX", components: [busybox] }, null, ledgered).out).toContain("no Grype report beside it");
+    expect(runCli(null, { matches: [] }, ledgered).code).toBe(1);
+  });
+
+  it("control: a scan with packages and the ledger's advisory passes", () => {
+    const report = { matches: [{ vulnerability: { id: "CVE-2026-0001", severity: "High" }, artifact: { name: "busybox", version: "1.37.0-r18", type: "apk", purl: COMPONENT } }] };
+    const { code, out } = runCli({ bomFormat: "CycloneDX", components: [busybox] }, report, ledgered);
+    expect(out).toContain("1 SBOMs, each listing packages");
+    expect(code).toBe(0);
+  });
+});
+
 describe("the supply-chain job", () => {
   const ci = read(".github/workflows/ci.yml");
   const job = /^ {2}supply-chain:\n([\s\S]*?)(?=^ {2}\S|(?![\s\S]))/m.exec(ci)?.[1] ?? "";
@@ -156,23 +215,42 @@ describe("the supply-chain job", () => {
   });
 
   it("gates on the ledger, and runs on the same triggers as the audit job (the weekly run included)", () => {
-    expect(job).toContain("node scripts/advisory-gate.mjs reports/*.json --ledger security/advisories.json");
+    expect(job).toContain("node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json");
     expect(job).toContain("node scripts/clerk-script-versions.mjs");
     expect(job).not.toMatch(/^ {4}if:/m);
     expect(ci).toMatch(/^on:\n {2}pull_request:[\s\S]*^ {2}schedule:/m);
   });
 });
 
-describe("clerkScriptVersions", () => {
-  it("reads the exact clerk-js and UI versions from .env.local.example", () => {
-    expect(clerkScriptVersions(read(".env.local.example"))).toEqual({ js: "6.50.1", ui: "1.47.2" });
+describe("the Clerk script pins: one source for every build and the scan", () => {
+  const PINS = "security/clerk-scripts.json";
+  const NAMES = ["NEXT_PUBLIC_CLERK_JS_VERSION", "NEXT_PUBLIC_CLERK_UI_VERSION"];
+
+  it("security/clerk-scripts.json holds exact versions, which the scan reads", () => {
+    expect(clerkScriptVersions(JSON.parse(read(PINS)))).toEqual({ js: "6.50.1", ui: "1.47.2" });
+    expect(read("scripts/clerk-script-versions.mjs")).toContain(`new URL("../${PINS}", import.meta.url)`);
+  });
+
+  it("next.config.ts sets both names from that file, over the environment, so next dev, next build and the app image load them", () => {
+    const config = read("next.config.ts");
+    expect(config).toContain(`import clerkScripts from "./${PINS}";`);
+    for (const n of NAMES) expect(config).toContain(`process.env.${n} = clerkScripts.${n};`);
+    // The app image builds from the whole context (COPY . .), so it gets both files.
+    const ignored = read(".dockerignore").split("\n").map((l) => l.trim());
+    expect(ignored.filter((p) => ["security", "next.config.ts", "security/clerk-scripts.json"].includes(p))).toEqual([]);
+    expect(read("Dockerfile")).toContain("COPY . .");
+  });
+
+  it("no second source: no env file, compose file or Dockerfile sets either name", () => {
+    for (const f of [".env.local.example", "compose.env.example", "docker-compose.yml", "docker-compose.test.yml", "Dockerfile"])
+      for (const n of NAMES) expect(read(f), `${f} sets ${n}`).not.toContain(n);
   });
 
   it.each([
-    ["a major-version tag", "NEXT_PUBLIC_CLERK_JS_VERSION=6\nNEXT_PUBLIC_CLERK_UI_VERSION=1.47.2\n"],
-    ["a missing UI version", "NEXT_PUBLIC_CLERK_JS_VERSION=6.50.1\n"],
-    ["a range", "NEXT_PUBLIC_CLERK_JS_VERSION=^6.50.1\nNEXT_PUBLIC_CLERK_UI_VERSION=1.47.2\n"],
-  ])("refuses %s: the scan must name the exact script the browser loads", (_label, text) => {
-    expect(() => clerkScriptVersions(text)).toThrow(/exact version/);
+    ["a major-version tag", { NEXT_PUBLIC_CLERK_JS_VERSION: "6", NEXT_PUBLIC_CLERK_UI_VERSION: "1.47.2" }],
+    ["a missing UI version", { NEXT_PUBLIC_CLERK_JS_VERSION: "6.50.1" }],
+    ["a range", { NEXT_PUBLIC_CLERK_JS_VERSION: "^6.50.1", NEXT_PUBLIC_CLERK_UI_VERSION: "1.47.2" }],
+  ])("refuses %s: the scan must name the exact script the browser loads", (_label, pins) => {
+    expect(() => clerkScriptVersions(pins)).toThrow(/exact version/);
   });
 });

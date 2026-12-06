@@ -149,7 +149,7 @@ jobs:
             name=$(printf '%s' "${image%@*}" | tr -c 'A-Za-z0-9._-' '_')
             ./syft scan --platform linux/amd64 "registry:${image#docker.n8n.io/}" -o "cyclonedx-json=sbom/image-$name.cdx.json"
           done
-      # The tarballs of the exact versions the browser loads (.env.local.example). Syft finds each package itself, not the
+      # The tarballs of the exact versions every build loads (security/clerk-scripts.json, set by next.config.ts). Syft finds each package itself, not the
       # code bundled inside it: only advisories filed against @clerk/clerk-js and @clerk/ui match.
       - name: SBOM of the pinned Clerk scripts
         run: |
@@ -169,7 +169,9 @@ jobs:
           for sbom in sbom/*.cdx.json; do
             ./grype "sbom:$sbom" -o "json=reports/$(basename "$sbom" .cdx.json).json"
           done
-      - run: node scripts/advisory-gate.mjs reports/*.json --ledger security/advisories.json
+      # Each SBOM must list packages and have its report: an empty scan would otherwise turn its ledger entries into
+      # "removable" lines and pass.
+      - run: node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json
       # The SBOMs and Grype's reports, kept for triage and for adding new advisories to the ledger.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}

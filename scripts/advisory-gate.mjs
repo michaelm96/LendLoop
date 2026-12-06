@@ -1,8 +1,9 @@
 // ASVS 15.2.1: holds every advisory Grype matches (CI job supply-chain) to the remediation time frames in
 // docs/security/risky-components.md, counted from the day LendLoop first saw it, which security/advisories.json records.
-//   node scripts/advisory-gate.mjs <grype.json…> --ledger security/advisories.json [--today YYYY-MM-DD]
-// Exits 1, printing one line per problem: an advisory not in the ledger, one past its deadline, an expired exception, or
-// a malformed ledger. Ledger entries no longer found pass, and are listed as removable. Node built-ins only.
+//   node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json [--today YYYY-MM-DD]
+// Exits 1, printing one line per problem: an SBOM that lists no package or has no Grype report beside it, an advisory
+// not in the ledger, one past its deadline, an expired exception, or a malformed ledger. Ledger entries no longer found
+// pass, and are listed as removable, so an empty scan would pass vacuously without the SBOM check. Node built-ins only.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -21,6 +22,14 @@ export function parseDay(s) {
 const text = (v) => typeof v === "string" && v.trim() !== "";
 const hasSeverity = (s) => typeof s === "string" && Object.hasOwn(DEADLINE_DAYS, s);
 const key = (a) => `${a.id} ${a.component}`;
+
+// Why a CycloneDX SBOM can't vouch for a clean scan, or null. Syft writes no components at all when it finds nothing
+// (a cataloger that didn't run, a wrong platform), and Grype then reports no match, which would read as "fixed".
+export function sbomProblem(sbom, source = "SBOM") {
+  if (!sbom || sbom.bomFormat !== "CycloneDX") return `${source}: not a CycloneDX SBOM`;
+  const packages = (Array.isArray(sbom.components) ? sbom.components : []).filter((c) => text(c?.purl));
+  return packages.length === 0 ? `${source}: lists no package, so the scan found nothing and its advisories can't be checked` : null;
+}
 
 // Grype's JSON report: one finding per match, keyed by the advisory and the package's purl.
 export function findingsFromGrype(report, source = "Grype report") {
@@ -83,32 +92,45 @@ export function gate(findings, ledger, today) {
 
 function main(argv) {
   const files = [];
+  const sboms = [];
   let ledgerPath;
   let today = new Date().toISOString().slice(0, 10);
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--ledger") ledgerPath = argv[++i];
     else if (argv[i] === "--today") today = argv[++i];
+    else if (argv[i].endsWith(".cdx.json")) sboms.push(argv[i]);
     else files.push(argv[i]);
   }
-  if (!ledgerPath || files.length === 0) {
-    console.error("usage: node scripts/advisory-gate.mjs <grype.json…> --ledger security/advisories.json [--today YYYY-MM-DD]");
+  if (!ledgerPath || sboms.length === 0) {
+    console.error("usage: node scripts/advisory-gate.mjs <sbom.cdx.json…> <grype.json…> --ledger security/advisories.json [--today YYYY-MM-DD]");
     return 1;
   }
   let findings, ledger;
+  const scanProblems = [];
   try {
+    for (const f of sboms) {
+      const problem = sbomProblem(JSON.parse(readFileSync(f, "utf8")), f);
+      if (problem) scanProblems.push(problem);
+    }
     findings = files.flatMap((f) => findingsFromGrype(JSON.parse(readFileSync(f, "utf8")), f));
     ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
   } catch (e) {
     console.error(`advisory-gate: ${e.message}`);
     return 1;
   }
-  const { problems, removable } = gate(findings, ledger, today);
+  // One report per SBOM, by name (sbom/<name>.cdx.json, reports/<name>.json): a scan Grype never matched can't pass.
+  const base = (f, ext) => f.split("/").pop().slice(0, -ext.length);
+  const reported = new Set(files.map((f) => base(f, ".json")));
+  for (const f of sboms) if (!reported.has(base(f, ".cdx.json"))) scanProblems.push(`${f}: no Grype report beside it`);
+  const gated = gate(findings, ledger, today);
+  const problems = [...scanProblems, ...gated.problems];
+  const removable = scanProblems.length > 0 ? [] : gated.removable;
   for (const line of [...removable, ...problems]) console.log(line);
   const count = new Set(findings.map(key)).size;
   console.log(
     problems.length > 0
-      ? `advisory-gate: ${problems.length} problem(s) in ${count} advisories found (${files.length} reports)`
-      : `advisory-gate: ${count} advisories found (${files.length} reports), each in the ledger and within its deadline or exception`,
+      ? `advisory-gate: ${problems.length} problem(s) in ${count} advisories found (${sboms.length} SBOMs)`
+      : `advisory-gate: ${count} advisories found (${sboms.length} SBOMs, each listing packages), each in the ledger and within its deadline or exception`,
   );
   return problems.length > 0 ? 1 : 0;
 }
