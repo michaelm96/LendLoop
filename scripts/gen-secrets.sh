@@ -20,6 +20,11 @@ cd "$(dirname "$0")/.."
 secrets=${LENDLOOP_SECRETS_DIR:-secrets}
 env=${LENDLOOP_ENV_FILE:-$secrets/compose.env}
 [[ $secrets =~ ^secrets[A-Za-z0-9._-]*$ ]] && { [ "$env" = "$secrets/compose.env" ] || [ "$env" = .env ]; } || { echo "LENDLOOP_SECRETS_DIR must name a secrets* directory in the repo root, and LENDLOOP_ENV_FILE its compose.env (or .env, before the split)" >&2; exit 2; }
+# A root .env (or any file Next.js loads) would hold every compose secret where its server can read it (ASVS 13.3.2): only the
+# pre-split upgrade, --add-missing on an existing one, may name such a file.
+if [[ ${env##*/} =~ ^\.env($|\.local$|\.production|\.development) ]] && [ "${1:-}" != --add-missing ]; then
+  echo "refusing to write compose secrets to $env, a file Next.js loads: a fresh run writes secrets/compose.env (README §1)" >&2; exit 2
+fi
 has() { [ -e "$env" ] && grep -q "^$1=." "$env"; }
 # Every line that sets the key, in any form compose honours: KEY=, `KEY: value`, `export KEY=`, indented, spaces around
 # `=`. Compose takes the last of several, so anything but one plain KEY= line could hide the value the running stack uses.

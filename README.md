@@ -88,7 +88,7 @@ And from closure task C6b:
 **A stack set up before the secrets split** (compose's values in the root `.env`) moves with no data change and no container recreated. Dump n8n's database first, then split:
 
 ```bash
-mkdir -p backups && docker compose exec -T n8n-postgres pg_dump -U n8n -d n8n --format=custom > backups/n8n-before-split.dump
+(umask 077; mkdir -p backups && docker compose exec -T n8n-postgres pg_dump -U n8n -d n8n --format=custom > backups/n8n-before-split.dump)
 bash scripts/migrate-env-split.sh --yes     # backs up .env and .env.local, moves the values to secrets/, removes .env
 bash scripts/smoke-infra.sh
 bash scripts/setup-automation.sh            # installs the HMAC keys it finds, then removes them from the host
@@ -101,7 +101,7 @@ bash scripts/setup-automation.sh            # installs the HMAC keys it finds, t
 Do it in one go, with nothing else running compose commands on the stack (no test run). In particular, no partial `up` (such as `docker compose up -d --wait n8n`) between these steps: it would recreate n8n without its proxy, and before Convex joins n8n's network. Dump n8n's database first.
 
 ```bash
-mkdir -p backups && docker compose exec -T n8n-postgres pg_dump -U n8n -d n8n --format=custom > backups/n8n-before-c6b.dump
+(umask 077; mkdir -p backups && docker compose exec -T n8n-postgres pg_dump -U n8n -d n8n --format=custom > backups/n8n-before-c6b.dump)
 LENDLOOP_ENV_FILE=.env bash scripts/gen-secrets.sh --add-missing   # writes secrets/ from .env's values and one marker line; changes no value
 bash scripts/check-secret-files.sh          # each file against what the still-running containers hold; prints no value
 docker compose up -d --wait                 # only if every line above said "same"
@@ -122,7 +122,7 @@ docker compose up -d --wait                 # only if every line above said "sam
 The deployment admin key goes in `secrets/convex-admin.env`, which `scripts/gen-secrets.sh` made at mode 600 with the URL and an empty key. This writes the key there without showing it:
 
 ```bash
-printf 'CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\nCONVEX_SELF_HOSTED_ADMIN_KEY=%s\n' "$(scripts/compose exec -T convex-backend ./generate_admin_key.sh | tail -n 1)" > secrets/convex-admin.env
+key=$(scripts/compose exec -T convex-backend ./generate_admin_key.sh | tail -n 1) && [ -n "$key" ] && (umask 077; printf 'CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\nCONVEX_SELF_HOSTED_ADMIN_KEY=%s\n' "$key" > secrets/convex-admin.env); unset key
 ```
 
 Never put the admin key in `.env.local`: Next.js loads that file, so its server would hold a key that runs any Convex function (ASVS 15.2.5). `bash scripts/convex.sh` takes the place of `npx convex` everywhere: it hands the CLI the file's URL and key, and refuses a missing file, one other users can read (`chmod 600` it), or an empty key.

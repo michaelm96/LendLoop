@@ -65,12 +65,25 @@ export function sharedFromEnvLocal(text: string): Env {
   return Object.fromEntries(SHARED.filter((k) => all[k] !== undefined).map((k) => [k, all[k]]));
 }
 
+// Next.js's E2E server loads .env.local itself, so a Convex admin key there (15.2.5) or the dev Convex URL reaches every
+// process. Why a run must not start, or null. Never prints a value.
+export function envLocalProblem(text: string): string | null {
+  const all = parseEnv(text);
+  const named = ["CONVEX_SELF_HOSTED_ADMIN_KEY", "CONVEX_SELF_HOSTED_URL"].filter((k) => all[k] !== undefined);
+  return named.length === 0 ? null : `.env.local names ${named.join(" and ")}: remove them (the key belongs only in secrets/convex-admin.env); run scripts/migrate-env-split.sh --yes (README §1)`;
+}
+
 // For playwright.config.ts and vitest.integration.config.ts: .env.test.local, then the shared Clerk keys from .env.local
 // (neither overwrites a variable already set, so the test stack's values win), then the guard.
 export function loadTestStack(): void {
   const hasEnvLocal = existsSync(TEST_STACK.envLocal);
   if (hasEnvLocal) process.loadEnvFile(TEST_STACK.envLocal);
-  if (existsSync(".env.local")) for (const [k, v] of Object.entries(sharedFromEnvLocal(readFileSync(".env.local", "utf8")))) process.env[k] ??= v;
+  if (existsSync(".env.local")) {
+    const text = readFileSync(".env.local", "utf8");
+    const bad = envLocalProblem(text);
+    if (bad !== null) throw new Error(`refusing to run: ${bad}`);
+    for (const [k, v] of Object.entries(sharedFromEnvLocal(text))) process.env[k] ??= v;
+  }
   const problem = testStackProblem(process.env, hasEnvLocal);
   if (problem !== null) throw new Error(`refusing to run: ${problem}`);
   // Before Playwright starts its webServer (a build, then a 4-minute wait that a stopped stack only times out), and before

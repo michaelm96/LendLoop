@@ -4,7 +4,7 @@
 // aimed at the dev Convex or a missing test stack, naming the fix.
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { TEST_STACK, sharedFromEnvLocal, testStackDown, testStackProblem } from "../test-stack";
+import { TEST_STACK, envLocalProblem, sharedFromEnvLocal, testStackDown, testStackProblem } from "../test-stack";
 
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const BASE = read("docker-compose.yml");
@@ -140,6 +140,23 @@ describe("the guard: a run goes to the test stack or nowhere", () => {
     const local = "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_x\nCLERK_SECRET_KEY=sk_test_x\nCONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\nCONVEX_SELF_HOSTED_ADMIN_KEY=dev-key\nNEXT_PUBLIC_CONVEX_URL=http://127.0.0.1:3210\n";
     expect(sharedFromEnvLocal(local)).toEqual({ NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY: "pk_test_x", CLERK_SECRET_KEY: "sk_test_x" });
     expect(sharedFromEnvLocal("")).toEqual({});
+  });
+});
+
+describe("the guard refuses a .env.local that names the Convex admin key or URL (15.2.5)", () => {
+  it("refuses either name, pointing at the migration, and never prints a value", () => {
+    for (const name of ["CONVEX_SELF_HOSTED_ADMIN_KEY", "CONVEX_SELF_HOSTED_URL"]) {
+      const problem = envLocalProblem(`CLERK_SECRET_KEY=sk_test_x\n${name}=value-do-not-print\n`);
+      expect(problem).toContain(name);
+      expect(problem).toContain("scripts/migrate-env-split.sh --yes");
+      expect(problem).not.toContain("value-do-not-print");
+    }
+  });
+
+  it("passes a .env.local with only the Clerk keys, an empty one, and a name only in a comment", () => {
+    expect(envLocalProblem("NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_x\nCLERK_SECRET_KEY=sk_test_x\n")).toBeNull();
+    expect(envLocalProblem("")).toBeNull();
+    expect(envLocalProblem("# CONVEX_SELF_HOSTED_ADMIN_KEY=gone\n")).toBeNull();
   });
 });
 

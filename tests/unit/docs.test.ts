@@ -154,4 +154,17 @@ describe("docs", () => {
   it("control: fenced blocks are skipped and spans are found", () => {
     expect(tokens("a `x` b\n```bash\nnpm ci `y`\n```\n`z`")).toEqual(["x", "z"]);
   });
+
+  it("every pg_dump command in the README runs under umask 077: the dump holds n8n's credential store", () => {
+    const cmds = read("README.md").split("\n").filter((l) => l.includes("pg_dump -"));
+    expect(cmds.length).toBeGreaterThan(0);
+    for (const c of cmds) expect(c, c).toMatch(/^\(umask 077; .*\)$/);
+  });
+
+  it("the README writes the Convex admin key from a checked variable, never a $(...) inside printf's arguments", () => {
+    const line = read("README.md").split("\n").find((l) => l.includes("CONVEX_SELF_HOSTED_ADMIN_KEY=%s"))!;
+    expect(line).toMatch(/\[ -n "\$key" \]/);
+    expect(line).toMatch(/umask 077/);
+    expect(line).not.toMatch(/printf[^)]*\$\(/);
+  });
 });

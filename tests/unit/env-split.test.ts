@@ -172,6 +172,24 @@ describe("scripts/gen-secrets.sh on the split layout", () => {
     expect(existsSync(join(d, ".env.local"))).toBe(false);
   });
 
+  it("refuses a fresh run aimed at a root .env, which Next.js loads: writes nothing, prints no value, names secrets/compose.env", () => {
+    const d = repo();
+    const r = run(d, "gen-secrets.sh", [], { LENDLOOP_ENV_FILE: ".env" });
+    expect(r.status).not.toBe(0);
+    expect(r.stderr).toContain("secrets/compose.env");
+    expect(existsSync(join(d, ".env"))).toBe(false);
+    expect(existsSync(join(d, "secrets"))).toBe(false);
+    expect(r.out).not.toMatch(/[0-9a-f]{32}/);
+  });
+
+  it("still takes --add-missing on an existing pre-split .env (the upgrade path)", () => {
+    const old = ["INSTANCE_NAME=lendloop", `INSTANCE_SECRET=${HEX("1")}`, `N8N_ENCRYPTION_KEY=${HEX("2")}`, `N8N_RUNNERS_AUTH_TOKEN=${HEX("3")}`, `POSTGRES_PASSWORD=${HEX("4")}`, `POSTGRES_SUPERUSER_PASSWORD=${HEX("5")}`, "LENDLOOP_C6_LAYOUT=c6"];
+    const d = repo({ ".env": [`${old.join("\n")}\n`, 0o600] });
+    const r = run(d, "gen-secrets.sh", ["--add-missing"], { LENDLOOP_ENV_FILE: ".env" });
+    expect(r.status).toBe(0);
+    expect(readFileSync(join(d, ".env"), "utf8")).toContain("MAILPIT_UI_PASSWORD=");
+  });
+
   it.each([
     ["an env file outside its secrets directory", { LENDLOOP_ENV_FILE: "secrets-test/compose.env" }],
     ["a .env.* file other than the legacy .env", { LENDLOOP_ENV_FILE: ".env.test" }],
