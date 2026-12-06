@@ -6,11 +6,12 @@ import { mkdirSync } from "node:fs";
 import { clerkSetup } from "@clerk/testing/playwright";
 import { chromium, type FullConfig } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
-import { assertTestStackUp } from "../test-stack";
+import { assertTestStackUp, privateOutputDirs } from "../test-stack";
 import { deleteRunUsers } from "./global-teardown";
 import { AUTH_DIR, PROBE_PREFIX, ROLES, clerkApi, convexAs, newPassword, newSecret, openApp, readRun, signIn, statePath, tokenOf, writeRun, type Run } from "./harness";
 
 export default async function globalSetup(config: FullConfig): Promise<void> {
+  privateOutputDirs(config.projects.map((p) => p.outputDir)); // before any test writes a trace (test-results/, 0700)
   await assertTestStackUp("e2e"); // playwright.config.ts already refused anything but the test stack
   await clerkSetup({ publishableKey: process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, secretKey: process.env.CLERK_SECRET_KEY, dotenv: false });
   mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });

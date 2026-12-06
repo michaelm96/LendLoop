@@ -2,11 +2,11 @@
 // U1: E2E and integration runs go to their own compose project, lendloop-test (docker-compose.test.yml,
 // scripts/test-stack.sh), never to the dev stack: its own ports, volumes and secret files, and a guard that refuses a run
 // aimed at the dev Convex or a missing test stack, naming the fix.
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { TEST_STACK, envLocalProblem, loadTestStack, sharedFromEnvLocal, testStackDown, testStackProblem } from "../test-stack";
+import { TEST_STACK, envLocalProblem, loadTestStack, privateOutputDirs, sharedFromEnvLocal, testStackDown, testStackProblem } from "../test-stack";
 
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const BASE = read("docker-compose.yml");
@@ -214,6 +214,24 @@ describe("E2E builds into its own directory, so the owner's next build keeps the
     expect(use).toBe('{ baseURL: "http://localhost:3000" }');
     const tracing = readdirSync(new URL("../e2e", import.meta.url)).filter((f) => /\btrace\s*:/.test(read(`tests/e2e/${f}`)));
     expect(tracing).toEqual(["automation.spec.ts"]);
+  });
+
+  // A kept trace is a 0644 zip holding session cookies: its directory is 0700, made so after Playwright clears it.
+  it("global setup makes Playwright's output directories private (0700), creating them or tightening them", () => {
+    const d = mkdtempSync(join(tmpdir(), "lendloop-output-"));
+    try {
+      const loose = join(d, "test-results");
+      mkdirSync(loose, { mode: 0o755 });
+      chmodSync(loose, 0o755);
+      const fresh = join(d, "other", "test-results");
+      privateOutputDirs([loose, fresh, loose]);
+      expect([loose, fresh].map((p) => statSync(p).mode & 0o777)).toEqual([0o700, 0o700]);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+    const setup = read("tests/e2e/global-setup.ts");
+    // First thing in global setup, which runs after Playwright removes the output directories and before any test.
+    expect(setup).toMatch(/^export default async function globalSetup\(config: FullConfig\): Promise<void> \{\n {2}privateOutputDirs\(config\.projects\.map\(\(p\) => p\.outputDir\)\);/m);
   });
 
   it("Playwright's webServer builds with NEXT_DIST_DIR=.next-e2e and never reuses a server already on port 3000", () => {
