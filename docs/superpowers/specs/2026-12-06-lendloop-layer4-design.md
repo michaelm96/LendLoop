@@ -211,7 +211,7 @@ Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-
 - **Carried minors:**
   - cheaper refusals on `/n8n/*`, and a bounded `noOpenActivity`;
   - key the `/` limiter on the hop our own proxy appends, not the client-set first `x-forwarded-for` hop;
-  - the C6b minors N1–N3.
+  - (the C6b minors N1–N3 moved to PR 1's secrets split, which edits the same scripts).
 
 ### PR 5: logging and data
 - **C3:** `POST /api/client-error`, name and digest only (16.3.4, 16.5.4).

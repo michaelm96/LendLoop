@@ -23,7 +23,13 @@ PRs 2–6 each get their own plan, written right before they start against the m
   - No Clerk dashboard change without the owner's per-action yes.
 - **Git:**
   - Never push to `master`.
-  - Each PR gets its own branch from a fresh `origin/master`: `git checkout --detach origin/master`, then `git checkout -b <branch>`, then `git push -u origin <branch>`. `git rev-parse --abbrev-ref --symbolic-full-name '@{u}'` must print `origin/<branch>`.
+  - Each PR gets its own branch. `git rev-parse --abbrev-ref --symbolic-full-name '@{u}'` must print `origin/<branch>`.
+    - PR 1a branches from `Michael/layer4-plan`, so the design and this plan ship as its first commits.
+    - Every later PR branches from a fresh `origin/master`: `git checkout --detach origin/master`, then `git checkout -b <branch>`, then `git push -u origin <branch>`.
+  - **Work only in a separate worktree,** never in `/Users/michael/orca/workspaces/LendLoop/moonjelly`.
+    - That directory hosts the live `moonjelly` compose project (`docker compose ls` shows its `docker-compose.yml`), and the owner's :3001 dev server runs from it (checked 2026-12-06). Editing there changes the live stack's compose file and the running dev server.
+    - Create the worktree with `superpowers:using-git-worktrees`, and copy `.env.local` into it at mode 600 for the shared Clerk keys. Never print it, and delete the copy when Layer 4 ends.
+    - Put the main directory back on `master` before the owner's next dev-server restart.
   - Merge only on the owner's explicit yes, after an independent fresh review (security and test rigor) of the PR's final code.
 - **Stacks:**
   - Never touch the `moonjelly` compose project while a PR is open, and never run `docker compose down -v` against it.
@@ -148,6 +154,7 @@ Branch: `Michael/layer4-1a-test-stack`.
   - `no compose secret name appears in any file Next.js loads`: for each of `.env.example`, `.env.local.example`, and the files `gen-secrets.sh` writes in a temp dir (run it with `LENDLOOP_SECRETS_DIR` and `LENDLOOP_ENV_FILE` pointed there), none of the six compose names above, `CONVEX_SELF_HOSTED_ADMIN_KEY` or `N8N_TO_CONVEX_*`/`CONVEX_TO_N8N_*` occurs in `.env`, `.env.local`, `.env.production*` or `.env.development*`;
   - `gen-secrets writes secrets/compose.env and secrets/convex-admin.env at mode 600`;
   - `setup-automation removes the HMAC keys from the host after installing them on the dev stack, and keeps them on the test stack` (assert on the script's behaviour with a stubbed `npx` and `curl` on `PATH`, the way `tests/unit/setup-automation.test.ts` stubs them);
+  - `re-running setup on the dev stack with no keys on the host generates a fresh pair and installs it on both sides in the same run` (Convex env and n8n credential both receive the new `LENDLOOP_C2N_KEY` and `LENDLOOP_N2C_KEY`; neither side is left on the old pair). First grep `scripts/` and `tests/` for every reader of those two names and their `_KEY_ID`s (today: `gen-automation-keys.sh`, `setup-automation.sh`, `tests/integration/helpers.ts`), and give each a source that still works;
   - `every script that runs npx convex loads secrets/convex-admin.env` (grep `scripts/*.sh`).
 - [ ] **Step 3:** Run them. Expected: FAIL.
 - [ ] **Step 4:** Implement across the files listed.
@@ -203,7 +210,7 @@ Branch: `Michael/layer4-1a-test-stack`.
 - [ ] **Step 4: The CI job `supply-chain`.**
   1. Install Syft and Grype from their GitHub releases, each checked against its published SHA-256 (the gitleaks pattern).
   2. Run `syft scan file:package-lock.json -o cyclonedx-json`.
-  3. For each `image:` in `docker-compose.yml` (pinned by digest), run `syft scan <image>`.
+  3. For each `image:` in `docker-compose.yml` (pinned by digest), and each `FROM` in `Dockerfile` (the `app` service uses `build:`, so its base image isn't an `image:` line), run `syft scan <image>`. A test in `tests/unit/advisory-gate.test.ts` checks that the job's image list equals the compose `image:` lines plus the Dockerfile's `FROM` lines.
   4. Fetch the pinned Clerk tarballs with `npm pack @clerk/clerk-js@$NEXT_PUBLIC_CLERK_JS_VERSION` and the UI package, the versions read by `scripts/clerk-script-versions.mjs` from `.env.local.example`. Run `syft scan` on each extracted tarball.
   5. Run `grype sbom:<file> -o json` on each SBOM, then `node scripts/advisory-gate.mjs`.
   6. Upload the SBOMs as a workflow artifact.
@@ -212,15 +219,19 @@ Branch: `Michael/layer4-1a-test-stack`.
 - [ ] **Step 5: Clerk pins.** First check that `@clerk/nextjs` 7.10.11 reads `NEXT_PUBLIC_CLERK_JS_VERSION` and `NEXT_PUBLIC_CLERK_UI_VERSION` (grep `node_modules/@clerk/nextjs/dist`).
   - If it reads both, set them in `.env.local.example`, to the versions the app loads today. Read those from the script URL in a live page's HTML on the test stack.
   - If it doesn't, pass them as `ClerkProvider` props in `app/layout.tsx`, whichever names the installed version exports.
-- [ ] **Step 6: Codegen drift.** Add a step to `checks`: run `npx convex codegen --typecheck disable`, then `git diff --exit-code convex/_generated`. Codegen needs no deployment; check `npx convex codegen --help` for the offline flag before writing the step.
+- [ ] **Step 6: Codegen drift.** Add a step to `checks`: run `npx convex codegen --typecheck disable`, then `git diff --exit-code convex/_generated`.
+  - Check `npx convex codegen --help` for an offline mode first. The rate-limiter component may make codegen need a deployment.
+  - If it does, run the drift check in the pre-merge live run instead (the README's Tests section and A-close Step 1), against the test stack, and say so in the CI comment.
 - [ ] **Step 7: Seed the ledger.**
   - Run the job's commands locally (with Syft and Grype checked the same way, or in the CI run on the PR).
   - Add every finding with `firstSeen` = today.
-  - For each Critical or High whose image has a patched digest, bump the digest in `docker-compose.yml` in this task, then re-run Task 2, Step 5.
+  - For each Critical or High whose image has a patched digest **within the same major version**, bump the digest in `docker-compose.yml` (or the Dockerfile) in this task, then re-run Task 2, Step 5.
+    - A fix that needs a new major (Postgres, n8n, Convex) needs a data migration and an owner decision. It gets a dated exception instead, and goes on the owner's list.
   - An advisory with no fixed version gets an exception naming the vendor, with `until` at most 30 days out.
   - List the bumps and exceptions in the PR description.
 - [ ] **Step 8:** Run the unit suite. Push the branch, and confirm the `supply-chain` job passes on the PR. Then, on a scratch commit that drops one ledger entry, confirm the job fails, and drop that commit.
-- [ ] **Step 9:** Update rows 15.2.1, 15.1.2 and 15.2.4 (evidence: the CI job and `tests/unit/advisory-gate.test.ts`). Update `risky-components.md`: detection is now per run, and the deadlines count from the ledger. Regenerate.
+- [ ] **Step 9:** Update rows 15.2.1, 15.1.2 and 15.2.4 (evidence: the CI job and `tests/unit/advisory-gate.test.ts`).
+  - 15.2.1's reason says the Clerk tarball scan matches advisories filed against those packages only, not code bundled inside them. Update `risky-components.md`: detection is now per run, and the deadlines count from the ledger. Regenerate.
 - [ ] **Step 10: Commit:** `feat: SBOM and image scan gate with an advisory ledger; Clerk scripts pinned; codegen drift check`.
 
 ### Task A-close: PR 1a review, merge and apply
@@ -228,7 +239,9 @@ Branch: `Michael/layer4-1a-test-stack`.
 - [ ] **Step 2:** Open the PR. Dispatch the independent review: security and test rigor, fresh reviewers, the spec plus the diff. Fix findings and repeat until clean.
 - [ ] **Step 3:** Ask the owner to merge. After the merge, ask for a yes to apply it to `moonjelly`. With the yes:
   1. take a `pg_dump` to `backups/`;
-  2. run `scripts/migrate-env-split.sh --yes`, then `scripts/smoke-infra.sh`. Expected: all pass.
+  2. run `scripts/migrate-env-split.sh --yes`;
+  3. if Task 4 bumped any digest, run `docker compose pull <services>` and `docker compose up -d --force-recreate <services>` for those services only;
+  4. run `scripts/smoke-infra.sh`, then `scripts/setup-automation.sh` if the HMAC keys need re-installing. Expected: all pass.
 - [ ] **Step 4: U2, the wipe.** Re-confirm with the owner first: it can't be undone, and the approval dates from 2026-12-04. With the yes:
   1. print the dev stack's per-table counts and its Convex env var **count** (names never needed);
   2. empty every table with `npx convex import --replace-all` and an empty snapshot naming each table (check `--help` first), adding no code to `convex/`;
@@ -273,7 +286,11 @@ Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
   - `convex/schema.ts`;
   - `convex/lib/authz.ts` (`resolveCaller`, `isActiveSession`), `convex/lib/functions.ts` (`identityMutation` refuses ended sessions too, except for `users.endSession`, which must stay idempotent), `convex/users.ts`, `convex/lib/retention.ts` and `convex/retention.ts`;
   - `app/(signed-in)/layout.tsx`, `components/EnsureUser.tsx`;
-  - `tests/authz/matrix.ts` (regenerate `docs/security/authorization.md`), `tests/e2e/signout.spec.ts`, `docs/security/sessions.md`, `tests/security/asvs-matrix.ts`.
+  - `tests/authz/matrix.ts` (regenerate `docs/security/authorization.md`), `tests/e2e/signout.spec.ts`, `docs/security/sessions.md`, `tests/security/asvs-matrix.ts`;
+  - `docs/security/data-classification.md` (the `sessions` table) and `docs/security/logging-inventory.md` (the `session_ended` and `no_sid` deny reasons);
+  - **the test identities:**
+    - `tests/convex/setup.ts` (its fixed identities, `user_owner`, `user_other` and `user_admin`, have no `sid`), and `tests/convex/probe.ts`, plus the authz matrix harness: every identity gets a stable `sid`, or nearly every convex-test fails on `no_sid`;
+    - `tests/integration/helpers.ts`: confirm its Backend-API tokens carry `sid` (the C1 probe suggests they do), and fail loudly if not.
 - Create: `components/SignOut.tsx`.
 - Test: `tests/convex/sessions.test.ts`.
 
@@ -344,7 +361,8 @@ Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
   - `app/(signed-in)/admin/page.tsx` (calls the actions, not `useMutation(api.admin.*)`);
   - `scripts/gen-secrets.sh`, `scripts/setup-automation.sh`, `scripts/test-stack.sh` (generate `ADMIN_ASSERTION_KEY`, set it in the Convex env and the server env);
   - `.env.local.example` (`ADMIN_ASSERTION_KEY`, server-only), `tests/unit/env-split.test.ts`;
-  - `docs/security/crypto-inventory.md`, `docs/security/secrets-and-rotation.md`, `tests/authz/matrix.ts`.
+  - `docs/security/crypto-inventory.md`, `docs/security/secrets-and-rotation.md`, `tests/authz/matrix.ts`;
+  - `docs/security/data-classification.md` (`adminNonces`), `docs/security/logging-inventory.md` (the `assertion_*` deny reasons).
 - Test: `tests/convex/admin.test.ts`, `tests/convex/wrappers.test.ts`, `tests/e2e/flows.spec.ts`.
 
 **Interfaces:**
