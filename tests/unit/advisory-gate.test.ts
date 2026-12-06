@@ -164,15 +164,31 @@ describe("gate", () => {
     expect(run([finding("Severe")], [entry("High", TODAY)]).problems[0]).toMatch(/severity Severe/);
   });
 
-  // Checked on the newest firstSeen, not the wall clock: in UTC that can still be the day before an entry seeded today (a
-  // UTC+8 machine before 08:00), which the gate rightly calls "after today".
+  // Checked on the later of the newest firstSeen and today (UTC): today alone can still be the day before an entry seeded
+  // today (a UTC+8 machine before 08:00), which the gate rightly calls "after today"; the newest firstSeen alone would
+  // call a renewed exception (until more than 30 days after it) malformed.
   it("the committed ledger is well formed", () => {
     const ledger = JSON.parse(read("security/advisories.json"));
     const newest = (ledger.advisories as { firstSeen: string }[]).map((a) => a.firstSeen).sort().at(-1)!;
-    expect(gate([], ledger, newest).problems).toEqual([]);
+    const today = new Date().toISOString().slice(0, 10);
+    expect(gate([], ledger, newest > today ? newest : today).problems).toEqual([]);
   });
 
-  // The exceptions are what 15.2.1's "owned" rests on, so the matrix discloses them, recounted from the ledger.
+  // An owner-deferred exception (docs/security/risky-components.md: the fix is LendLoop's, put off) is a gap of LendLoop's
+  // own: 15.2.1 can't be owned while one stands. One marker for both kinds: the reason starts "Owner-deferred", and
+  // the vendor, who makes the change, is LendLoop.
+  it("15.2.1 stays a gap while any exception is owner-deferred", () => {
+    type Advisory = { id: string; exception: { reason: string; vendor: string } | null };
+    const all: Advisory[] = JSON.parse(read("security/advisories.json")).advisories;
+    const deferred = all.filter((a) => a.exception !== null && /^Owner-deferred\b/.test(a.exception.reason));
+    for (const a of all.filter((a) => a.exception !== null)) {
+      expect(/^Owner-deferred\b/.test(a.exception!.reason), `${a.id}: an Owner-deferred reason iff a LendLoop vendor`).toBe(a.exception!.vendor.startsWith("LendLoop"));
+    }
+    expect(deferred.length).toBeGreaterThan(0); // today: the node image's npm and ws (n8n 3.5.3)
+    if (deferred.length > 0) expect([MATRIX["15.2.1"].status, MATRIX["15.2.1"].cause]).toEqual(["gap", "app"]);
+  });
+
+  // The exceptions are what 15.2.1's gate passes on, so the matrix discloses them, recounted from the ledger.
   it("15.2.1's reason gives the ledger's exception counts, their one until date, and that CI isn't enforced", () => {
     type Advisory = { severity: string; exception: { reason: string; until: string } | null };
     const all: Advisory[] = JSON.parse(read("security/advisories.json")).advisories;
@@ -224,19 +240,21 @@ describe("an empty scan can't pass", () => {
     expect(sbomProblem({ matches: [] })).toMatch(/not a CycloneDX SBOM/);
   });
 
-  // The CLI as CI runs it, on files: sbom/<name>.cdx.json and reports/<name>.json, with CI's IMAGES list (one image, x,
-  // by default; null leaves --images out).
-  const runCli = (sbom: object | null, report: object | null, advisories: object[], name = "image-x", images: string | null = "x@sha256:01") => {
+  // The CLI as CI runs it, on files: sbom/<name>.cdx.json and reports/<name>.json for each name (the same SBOM and
+  // report under each), with CI's IMAGES list (one image, x, by default; null leaves --images out).
+  const runCli = (sbom: object | null, report: object | null, advisories: object[], name: string | string[] = "image-x", images: string | null = "x@sha256:01") => {
     const dir = mkdtempSync(join(tmpdir(), "advisory-gate-"));
     try {
       mkdirSync(join(dir, "sbom"));
       mkdirSync(join(dir, "reports"));
       const args = [];
-      if (sbom) writeFileSync(join(dir, `sbom/${name}.cdx.json`), JSON.stringify(sbom));
-      if (report) writeFileSync(join(dir, `reports/${name}.json`), JSON.stringify(report));
       writeFileSync(join(dir, "ledger.json"), JSON.stringify({ advisories }));
-      if (sbom) args.push(join(dir, `sbom/${name}.cdx.json`));
-      if (report) args.push(join(dir, `reports/${name}.json`));
+      for (const n of [name].flat()) {
+        if (sbom) writeFileSync(join(dir, `sbom/${n}.cdx.json`), JSON.stringify(sbom));
+        if (report) writeFileSync(join(dir, `reports/${n}.json`), JSON.stringify(report));
+        if (sbom) args.push(join(dir, `sbom/${n}.cdx.json`));
+        if (report) args.push(join(dir, `reports/${n}.json`));
+      }
       if (images !== null) args.push("--images", images);
       try {
         const out = execFileSync(process.execPath, [new URL("scripts/advisory-gate.mjs", ROOT).pathname, ...args, "--ledger", join(dir, "ledger.json"), "--today", TODAY], { encoding: "utf8", stdio: "pipe" });
@@ -287,14 +305,24 @@ describe("an empty scan can't pass", () => {
   // CI names each image's SBOM image-<repo>-<first 12 of its digest>: two pins of one repo (or two repos one name) would
   // otherwise write one file, and the image scanned second would hide the first.
   it("fails unless there is one image SBOM per entry in CI's IMAGES list, and refuses to run without the list", () => {
-    const short = runCli(sbom, grypeReport([match]), ledgered, "image-x", "x@sha256:01\n  y@sha256:02\n");
+    // A ledger entry the scan doesn't find: it would print "can be removed" if the count problem didn't hold that back.
+    const withGone = [...ledgered, entry("Low", TODAY, null, "CVE-2026-0009")];
+    expect(runCli(sbom, grypeReport([match]), withGone).out).toContain("CVE-2026-0009 " + COMPONENT + " is no longer found"); // control
+    const short = runCli(sbom, grypeReport([match]), withGone, "image-x", "x@sha256:01\n  y@sha256:02\n");
     expect(short.code).toBe(1);
     expect(short.out).toContain("1 image SBOM(s) for 2 pinned images (--images)");
     expect(short.out).not.toContain("can be removed");
+    const extra = runCli(sbom, grypeReport([match]), ledgered, ["image-x", "image-y"], "x@sha256:01");
+    expect(extra.code).toBe(1);
+    expect(extra.out).toContain("2 image SBOM(s) for 1 pinned images (--images)");
     expect(runCli(sbom, grypeReport([match]), ledgered, "image-x", "x@sha256:01\nx@sha256:01\n").code).toBe(0); // one image, listed twice
+    expect(runCli(sbom, grypeReport([match]), ledgered, ["npm", "image-x"], "x@sha256:01").code).toBe(0); // the lockfile's isn't an image's
     const none = runCli(sbom, grypeReport([match]), ledgered, "image-x", null);
     expect(none.code).toBe(1);
     expect(none.out).toContain("usage:");
+    const empty = runCli(sbom, grypeReport([match]), ledgered, "npm", " \n");
+    expect(empty.code).toBe(1);
+    expect(empty.out).toContain("--images names no image");
   });
 
   it("control: a scan with packages and the ledger's advisory passes", () => {
@@ -333,9 +361,10 @@ describe("an empty scan can't pass", () => {
     // distro check: the database problem must still be the line the run prints, not a crash on the missing descriptor.
     it.each([
       ["an image report with a distro", "image-x", "x@sha256:01"],
-      ["a report that is not an image's", "npm", ""],
-    ])("%s and no descriptor.db fails with the file named, not a TypeError", (_what, name, images) => {
-      const { code, out } = runCli(sbom, { matches: [], distro: { name: "alpine", version: "3.22.2" } }, ledgered, name, images);
+      ["a report that is not an image's, beside an image's", ["npm", "image-x"], "x@sha256:01"],
+    ])("%s and no descriptor.db fails with the file named, not a TypeError", (_what, names, images) => {
+      const { code, out } = runCli(sbom, { matches: [], distro: { name: "alpine", version: "3.22.2" } }, ledgered, names, images);
+      const name = [names].flat()[0];
       expect(code).toBe(1);
       expect(out).toContain(`reports/${name}.json: no vulnerability database in its descriptor`);
       expect(out).not.toMatch(/TypeError|Cannot read properties/);

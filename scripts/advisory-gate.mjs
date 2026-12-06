@@ -175,7 +175,8 @@ function main(argv) {
   // One SBOM per pinned image: two images whose names collided would write one file, and one image would go unscanned.
   const pinned = new Set(images.split(/\s+/).filter(Boolean)).size;
   const imageSboms = sboms.filter(isImage).length;
-  if (imageSboms !== pinned) scanProblems.push(`${imageSboms} image SBOM(s) for ${pinned} pinned images (--images): every image needs its own sbom/image-*.cdx.json`);
+  if (pinned === 0) scanProblems.push("--images names no image: pass CI's IMAGES list, so every pinned image is counted");
+  else if (imageSboms !== pinned) scanProblems.push(`${imageSboms} image SBOM(s) for ${pinned} pinned images (--images): every image needs its own sbom/image-*.cdx.json`);
   const gated = gate(findings, ledger, today);
   const problems = [...scanProblems, ...gated.problems];
   const removable = scanProblems.length > 0 ? [] : gated.removable;
