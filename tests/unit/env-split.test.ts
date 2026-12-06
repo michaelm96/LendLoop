@@ -31,7 +31,8 @@ const STUBS: Record<string, string> = {
   // Mailpit's hash for gen-secrets.sh; n8n running; each credentials file setup copies in, kept for the test to read;
   // `compose config` prints the env file it would read, so a migration that changes a value changes the fingerprint.
   // Each call's compose target goes to its own record ($COMPOSEENV), so the calls list keeps one line per call. Knobs:
-  // UP_EXIT (`compose up -d --wait` fails), CONFIG_DIFF (the new file resolves another configuration). A plain
+  // UP_EXIT (`compose up -d --wait` fails), CONFIG_DIFF (the new file resolves another configuration), PS_TAIL (`ps`
+  // prints that many more lines after n8n, past a pipe's buffer). A plain
   // `compose config` reads COMPOSE_ENV_FILES when it is set, as compose does.
   docker: `#!/bin/bash
 echo "docker $*" >> "$REC"
@@ -39,7 +40,7 @@ echo "$COMPOSE_PROJECT_NAME $COMPOSE_FILE $COMPOSE_ENV_FILES" >> "$COMPOSEENV"
 case "$*" in
   "run --rm -i --network none caddy@sha256:"*) cat >/dev/null; printf '$2a$10$%s\\n' "$(printf 'x%.0s' {1..53})" ;;
   "compose up -d --wait") echo " Container lendloop-test-n8n-1 Healthy "; exit "$UP_EXIT" ;;
-  "compose ps --status running --services") printf '%s\\n' convex-backend convex-dashboard n8n-postgres n8n n8n-runners n8n-proxy mailpit mailpit-proxy ;;
+  "compose ps --status running --services") printf '%s\\n' convex-backend convex-dashboard n8n-postgres n8n n8n-runners n8n-proxy mailpit mailpit-proxy; [ -z "$PS_TAIL" ] || seq "$PS_TAIL" ;;
   "volume inspect -f {{.CreatedAt}} "*) echo "2026-12-06T00:00:00Z" ;;
   "compose exec -T convex-backend ./generate_admin_key.sh") printf 'Admin key:\\nmade-up-test-admin-key\\n' ;;
   "compose cp "*" n8n:/tmp/lendloop-credentials.json") cat "$3" >> "$CREDS" ;;
@@ -308,6 +309,15 @@ describe("the HMAC keys leave the host once setup has installed them (11.1.1)", 
     expect(readFileSync(join(d, "secrets/compose.env"), "utf8")).toBe(`${COMPOSE_ENV}\n${KEYS}\n`);
     expect(mode(join(d, "secrets/compose.env"))).toBe(0o600);
     expect(r.out).not.toContain(HEX("a"));
+  });
+
+  // `ps | grep -q` under pipefail: grep exits at the first match, and ps, still writing, dies of SIGPIPE, failing the
+  // pipeline. With more output than a pipe holds after n8n, that happens every time, not once in a hundred runs.
+  it("finds n8n running however much `docker compose ps` prints after it", () => {
+    const d = dev();
+    const r = run(d, "setup-automation.sh", [], { PS_TAIL: "50000" });
+    expect(r.stderr).not.toContain("n8n is not running");
+    expect(r.status).toBe(0);
   });
 
   it("refuses an env file that isn't a secrets*/compose.env, before any call", () => {

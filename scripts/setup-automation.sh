@@ -19,7 +19,8 @@ env=${LENDLOOP_ENV_FILE:-secrets/compose.env}
 [ -f "$env" ] || { echo "$env missing: run scripts/gen-secrets.sh (scripts/test-stack.sh up for the test stack)" >&2; exit 1; }
 export COMPOSE_ENV_FILES=$env # compose's values and the keys from the same stack's file
 
-docker compose ps --status running --services | grep -qx n8n || { echo "n8n is not running: scripts/compose up -d --wait" >&2; exit 1; }
+# grep reads all of ps's output (no -q): under pipefail, an early exit would SIGPIPE ps and fail the pipeline.
+docker compose ps --status running --services | grep -x n8n >/dev/null || { echo "n8n is not running: scripts/compose up -d --wait" >&2; exit 1; }
 # Before anything is set or imported: an n8n with no owner account makes its first visitor the instance admin, who
 # could sign as lendloop-n2c and mail through lendloop-smtp (ASVS 8.4.2). Fails closed: anything but an explicit
 # `false` (including n8n not answering) stops here. The owner creates the account; this script never does.
