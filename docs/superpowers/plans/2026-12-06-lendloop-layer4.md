@@ -237,7 +237,7 @@ Branch: `Michael/layer4-1a-test-stack`.
 ### Task A-close: PR 1a review, merge and apply
 - [ ] **Step 1:** Run the full suites on the test stack: unit, lint, typecheck, integration, Playwright. Record the counts.
 - [ ] **Step 2:** Open the PR. Dispatch the independent review: security and test rigor, fresh reviewers, the spec plus the diff. Fix findings and repeat until clean.
-- [ ] **Step 3:** Ask the owner to merge. After the merge, ask for a yes to apply it to `moonjelly`. With the yes:
+- [ ] **Step 3:** Ask the owner to merge, and to decide on n8n 3.5.3, on n8n's next channel (it alone fixes ws GHSA-37g9-w4hg-h9qr, an owner-deferred exception). After the merge, ask for a yes to apply it to `moonjelly`. With the yes:
   1. take a `pg_dump` to `backups/`;
   2. run `scripts/migrate-env-split.sh --yes`;
   3. if Task 4 bumped any digest, run `docker compose pull <services>` and `docker compose up -d --force-recreate <services>` for those services only;
@@ -272,10 +272,10 @@ Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
   - `convexServerOptions prefers CONVEX_SERVER_URL and falls back to NEXT_PUBLIC_CONVEX_URL`;
   - `no server file calls fetchQuery or fetchMutation without convexServerOptions` (grep `app/`, `lib/`).
 - [ ] **Step 2:** Run them. Expected: FAIL. Implement, run them again, and expect PASS.
-- [ ] **Step 3: The runtime stage drops npm and corepack, and CI scans that stage (15.2.1).** The app never runs them, and their bundled packages hold the ledger's owner-deferred node-image exceptions (1 critical, 32 high on 2026-12-06).
-  1. `Dockerfile`: the runtime stage removes `/usr/local/lib/node_modules/{npm,corepack}` and the `npm`, `npx` and `corepack` links in `/usr/local/bin`. `tests/unit/dockerfile.test.ts` asserts it, and its final-stage check allows that one `RUN`.
-  2. `supply-chain`: SBOM the built runtime stage (`docker build --target <runtime stage>`, dummy public build args) instead of the node base image; the image-list test keeps the Dockerfile's `FROM` lines covered.
-  3. Move the node-image npm entries in `security/advisories.json` to that SBOM's components, drop those the scan no longer finds, and update 15.2.1 and `risky-components.md`.
+- [ ] **Step 3: The app's runtime has no npm or corepack, and CI scans the built runtime stage (15.2.1).** The app never runs them, and their bundled packages hold the ledger's owner-deferred node-image exceptions (1 critical, 32 high on 2026-12-06).
+  1. `Dockerfile`: name the final stage (`FROM node:…@sha256:… AS runtime`) and have it remove `/usr/local/lib/node_modules/{npm,corepack}` and the `npm`, `npx` and `corepack` links in `/usr/local/bin`. `tests/unit/dockerfile.test.ts` asserts the removal and allows that one `RUN` in the final stage. Syft scans the squashed filesystem, so this clears the runtime and the scan, but the bytes stay in the base layers: the docs say "the app's runtime has no npm", never "the image contains no npm".
+  2. `supply-chain`: take the Dockerfile's `FROM` images out of `IMAGES`, and add a step that runs `docker build --target runtime -t lendloop-app-runtime .` (dummy public build args) and `./syft -c security/syft.yaml scan docker:lendloop-app-runtime -o cyclonedx-json=sbom/image-app-runtime.cdx.json`: the one stated exception to "from the registry, not a Docker daemon". The gate counts it as an image (`--images "$IMAGES lendloop-app-runtime"`), so its OS-component and distro checks apply. In `tests/unit/advisory-gate.test.ts`, the image-list test expects the compose images in `IMAGES` and the Dockerfile's base covered by the built stage, and the exact-scan-lines test gains the `docker build` and `syft` lines.
+  3. `security/advisories.json`: drop the node-image npm entries the built stage's scan no longer finds. The 20 `tar@7.5.22` entries go back to vendor-pending, naming n8n and both Convex images alone (they still ship it). Then update 15.2.1 (still `gap` while ws GHSA-37g9-w4hg-h9qr waits on the owner) and `risky-components.md`.
 - [ ] **Step 4: Live check.**
   1. Build the image with `docker compose -p lendloop-test --profile app build app`, then start it.
   2. `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:13000/` must print `200`.
@@ -438,7 +438,7 @@ Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
 - [ ] **Step 6: Commit:** `feat: clear site data on every session end, in Chromium, Firefox and WebKit (C11)`.
 
 ### Task B-close: PR 1b review, merge and apply
-- [ ] **Step 1:** Run the full suites on the test stack, and the image run from Task 5, Step 4. Record the counts. Check the matrix summary: L1 gaps should read 19, apart from any row a probe left as a verified vendor gap. Say which rows if so.
+- [ ] **Step 1:** Run the full suites on the test stack, and the image run from Task 5, Step 4. Record the counts. Check the matrix summary: L1 gaps should read 19, apart from any row a probe left as a verified vendor gap. Say which rows if so. 15.2.1 (L1) stays `gap` while the ws exception (n8n 3.5.3, the owner's decision) or any node-image npm one stands, so L1 reads 20 until then.
 - [ ] **Step 2:** Open the PR and run the independent review (security and test rigor; fresh reviewers; spec plus diff). Fix findings and repeat until clean.
 - [ ] **Step 3:** Ask the owner to merge. After the merge, ask for a yes to apply it to `moonjelly`. With the yes:
   1. take a `pg_dump`;
