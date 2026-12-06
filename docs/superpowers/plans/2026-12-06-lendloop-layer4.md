@@ -260,9 +260,10 @@ Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
   - `docker-compose.yml` (service `app`: `CONVEX_SERVER_URL: http://convex-backend:3210`, network `default`), `docker-compose.test.yml`;
   - `tests/test-stack.ts` (`CONVEX_SERVER_URL` in `DEV_PORTS`, dev port 3210), `scripts/test-stack.sh`;
   - `README.md` and `docs/production-note.md` (the production path is the image; `npm run start` is the local reviewer path);
+  - `Dockerfile` (the runtime stage drops npm and corepack), `.github/workflows/ci.yml` (`supply-chain` scans the built runtime stage), `security/advisories.json`, `docs/security/risky-components.md`;
   - `tests/security/asvs-matrix.ts`.
 - Create: `lib/convexServer.ts`.
-- Test: `tests/unit/convex-server.test.ts`, `tests/unit/dockerfile.test.ts`.
+- Test: `tests/unit/convex-server.test.ts`, `tests/unit/dockerfile.test.ts`, `tests/unit/advisory-gate.test.ts`.
 
 **Interfaces:**
 - Produces: `convexServerOptions(token?: string): { url: string; token?: string }` in `lib/convexServer.ts`. It returns `url: process.env.CONVEX_SERVER_URL ?? process.env.NEXT_PUBLIC_CONVEX_URL`. Every server-side Convex call passes it as the third argument.
@@ -271,13 +272,17 @@ Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
   - `convexServerOptions prefers CONVEX_SERVER_URL and falls back to NEXT_PUBLIC_CONVEX_URL`;
   - `no server file calls fetchQuery or fetchMutation without convexServerOptions` (grep `app/`, `lib/`).
 - [ ] **Step 2:** Run them. Expected: FAIL. Implement, run them again, and expect PASS.
-- [ ] **Step 3: Live check.**
+- [ ] **Step 3: The runtime stage drops npm and corepack, and CI scans that stage (15.2.1).** The app never runs them, and their bundled packages hold the ledger's owner-deferred node-image exceptions (1 critical, 32 high on 2026-12-06).
+  1. `Dockerfile`: the runtime stage removes `/usr/local/lib/node_modules/{npm,corepack}` and the `npm`, `npx` and `corepack` links in `/usr/local/bin`. `tests/unit/dockerfile.test.ts` asserts it, and its final-stage check allows that one `RUN`.
+  2. `supply-chain`: SBOM the built runtime stage (`docker build --target <runtime stage>`, dummy public build args) instead of the node base image; the image-list test keeps the Dockerfile's `FROM` lines covered.
+  3. Move the node-image npm entries in `security/advisories.json` to that SBOM's components, drop those the scan no longer finds, and update 15.2.1 and `risky-components.md`.
+- [ ] **Step 4: Live check.**
   1. Build the image with `docker compose -p lendloop-test --profile app build app`, then start it.
   2. `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:13000/` must print `200`.
   3. Run Playwright once with `baseURL` `http://127.0.0.1:13000` (`PLAYWRIGHT_BASE_URL`, read in `playwright.config.ts`, with `webServer` skipped when set).
   4. Expected: the full suite passes against the image. Record the counts.
-- [ ] **Step 4:** Update 13.4.1 (evidence: `Dockerfile`, `tests/unit/dockerfile.test.ts#<final stage title>`, the image run's date and counts) and 13.4.2's reason. Regenerate.
-- [ ] **Step 5: Commit:** `fix: the app image reaches Convex from inside compose (C7b)`.
+- [ ] **Step 5:** Update 13.4.1 (evidence: `Dockerfile`, `tests/unit/dockerfile.test.ts#<final stage title>`, the image run's date and counts) and 13.4.2's reason. Regenerate.
+- [ ] **Step 6: Commit:** `fix: the app image reaches Convex from inside compose (C7b)`.
 
 ### Task 6: An ended-session list at Convex, and a SignOut control (7.4.1)
 
@@ -433,7 +438,7 @@ Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
 - [ ] **Step 6: Commit:** `feat: clear site data on every session end, in Chromium, Firefox and WebKit (C11)`.
 
 ### Task B-close: PR 1b review, merge and apply
-- [ ] **Step 1:** Run the full suites on the test stack, and the image run from Task 5, Step 3. Record the counts. Check the matrix summary: L1 gaps should read 19, apart from any row a probe left as a verified vendor gap. Say which rows if so.
+- [ ] **Step 1:** Run the full suites on the test stack, and the image run from Task 5, Step 4. Record the counts. Check the matrix summary: L1 gaps should read 19, apart from any row a probe left as a verified vendor gap. Say which rows if so.
 - [ ] **Step 2:** Open the PR and run the independent review (security and test rigor; fresh reviewers; spec plus diff). Fix findings and repeat until clean.
 - [ ] **Step 3:** Ask the owner to merge. After the merge, ask for a yes to apply it to `moonjelly`. With the yes:
   1. take a `pg_dump`;
