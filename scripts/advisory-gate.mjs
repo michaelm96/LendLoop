@@ -1,10 +1,11 @@
 // ASVS 15.2.1: holds every advisory Grype matches (CI job supply-chain) to the remediation time frames in
 // docs/security/risky-components.md, counted from the day LendLoop first saw it, which security/advisories.json records.
 //   node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json [--today YYYY-MM-DD]
-// Exits 1, printing one line per problem: an SBOM that lists no package or has no Grype report beside it, a report made
-// without a current, valid vulnerability database, an advisory
-// not in the ledger, one past its deadline, an expired exception, or a malformed ledger. Ledger entries no longer found
-// pass, and are listed as removable, so an empty scan would pass vacuously without the SBOM check. Node built-ins only.
+// Exits 1, printing one line per problem: an SBOM that lists no package or has no Grype report beside it, an image's
+// SBOM with no operating system or report with no distro, a report made without a current, valid vulnerability database,
+// an advisory not in the ledger, one past its deadline, an expired exception or one re-rated above its ledger severity, or
+// a malformed ledger (an exception more than 30 days out among it). Ledger entries no longer found pass, and are listed
+// as removable, so an empty scan would pass vacuously without the SBOM check. Node built-ins only.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -23,13 +24,20 @@ export function parseDay(s) {
 const text = (v) => typeof v === "string" && v.trim() !== "";
 const hasSeverity = (s) => typeof s === "string" && Object.hasOwn(DEADLINE_DAYS, s);
 const key = (a) => `${a.id} ${a.component}`;
+// Fewer days is stricter; a severity outside the table ranks strictest, so its problem is never hidden.
+const days = (s) => (hasSeverity(s) ? DEADLINE_DAYS[s] : -1);
+// The longest an exception may run from today (docs/security/risky-components.md: at most 30 days out).
+export const MAX_EXCEPTION_DAYS = 30;
 
 // Why a CycloneDX SBOM can't vouch for a clean scan, or null. Syft writes no components at all when it finds nothing
 // (a cataloger that didn't run, a wrong platform), and Grype then reports no match, which would read as "fixed".
-export function sbomProblem(sbom, source = "SBOM") {
+// image: an image's SBOM, which must also name its operating system, or Grype matches none of the OS's packages.
+export function sbomProblem(sbom, source = "SBOM", image = false) {
   if (!sbom || sbom.bomFormat !== "CycloneDX") return `${source}: not a CycloneDX SBOM`;
-  const packages = (Array.isArray(sbom.components) ? sbom.components : []).filter((c) => text(c?.purl));
-  return packages.length === 0 ? `${source}: lists no package, so the scan found nothing and its advisories can't be checked` : null;
+  const components = Array.isArray(sbom.components) ? sbom.components : [];
+  if (!components.some((c) => text(c?.purl))) return `${source}: lists no package, so the scan found nothing and its advisories can't be checked`;
+  if (image && !components.some((c) => c?.type === "operating-system")) return `${source}: lists no operating-system component, so Grype can't match the image's OS packages`;
+  return null;
 }
 
 // 7 days: one weekly CI period. Grype's own 5-day check (validate-age, required below; security/grype.yaml) is the tighter
@@ -78,6 +86,8 @@ function malformed(ledger, today) {
     const e = a.exception;
     if (e !== null && (typeof e !== "object" || !text(e.reason) || !text(e.vendor) || Number.isNaN(parseDay(e.until))))
       out.push(`${at}: exception must be null or { reason, vendor, until: YYYY-MM-DD }`);
+    else if (e !== null && parseDay(e.until) > today + MAX_EXCEPTION_DAYS * DAY)
+      out.push(`${at}: exception until ${e.until} is more than ${MAX_EXCEPTION_DAYS} days after today: review it again sooner`);
     if (seen.has(key(a))) out.push(`${at}: listed twice for ${a.component}`);
     seen.add(key(a));
   });
@@ -92,7 +102,9 @@ export function gate(findings, ledger, today) {
   const bad = malformed(ledger, now);
   if (bad.length > 0) return { problems: bad, removable: [] };
   const entries = new Map(ledger.advisories.map((a) => [key(a), a]));
-  const found = new Map(findings.map((f) => [key(f), f])); // one advisory on one package, however many SBOMs hold it
+  // One advisory on one package, however many SBOMs hold it, at the strictest severity any report gives it.
+  const found = new Map();
+  for (const f of findings) if (!found.has(key(f)) || days(f.severity) < days(found.get(key(f)).severity)) found.set(key(f), f);
   const problems = [];
   for (const f of found.values()) {
     const name = `${f.id} ${f.component} (${f.severity})`;
@@ -101,11 +113,13 @@ export function gate(findings, ledger, today) {
     else if (!a) problems.push(`${name} is not in the ledger: add it with firstSeen = ${today}`);
     else if (a.exception) {
       if (parseDay(a.exception.until) < now) problems.push(`${name}: its exception expired on ${a.exception.until} (vendor: ${a.exception.vendor})`);
+      // An exception was granted at the ledger's severity: a stricter rating needs it reviewed again.
+      else if (days(f.severity) < days(a.severity)) problems.push(`${name}: re-rated from ${a.severity}, the severity its exception was granted at, to ${f.severity}: review the exception, then update the ledger's severity`);
     } else {
       // The finding's severity, not the ledger's: Grype may re-rate an advisory, and the stricter deadline applies at once.
-      const days = DEADLINE_DAYS[f.severity];
+      const limit = DEADLINE_DAYS[f.severity];
       const age = (now - parseDay(a.firstSeen)) / DAY;
-      if (age > days) problems.push(`${name}: first seen ${a.firstSeen}, ${age} days ago, past its ${days}-day deadline: patch it or add an exception`);
+      if (age > limit) problems.push(`${name}: first seen ${a.firstSeen}, ${age} days ago, past its ${limit}-day deadline: patch it or add an exception`);
     }
   }
   const removable = ledger.advisories.filter((a) => !found.has(key(a))).map((a) => `${a.id} ${a.component} is no longer found: its ledger entry can be removed`);
@@ -128,11 +142,13 @@ function main(argv) {
     return 1;
   }
   let findings, ledger;
+  // CI names each image's files image-<name> (sbom/<name>.cdx.json, reports/<name>.json).
+  const isImage = (f) => f.split("/").pop().startsWith("image-");
   const scanProblems = [];
   const dbs = new Set(); // the databases the reports were matched against, named in the result line
   try {
     for (const f of sboms) {
-      const problem = sbomProblem(JSON.parse(readFileSync(f, "utf8")), f);
+      const problem = sbomProblem(JSON.parse(readFileSync(f, "utf8")), f, isImage(f));
       if (problem) scanProblems.push(problem);
     }
     if (Number.isNaN(parseDay(today))) throw new Error(`--today must be a YYYY-MM-DD date, not ${today}`);
@@ -140,6 +156,7 @@ function main(argv) {
       const report = JSON.parse(readFileSync(f, "utf8"));
       const problem = dbProblem(report, f, today);
       if (problem) scanProblems.push(problem);
+      if (isImage(f) && !text(report?.distro?.name)) scanProblems.push(`${f}: names no distro, so Grype matched none of the image's OS packages`);
       else dbs.add(`Grype DB ${report.descriptor.db.status.schemaVersion} built ${report.descriptor.db.status.built}`);
       return findingsFromGrype(report, f);
     });

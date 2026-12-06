@@ -6,8 +6,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { findingsFromGrype, gate, sbomProblem } from "../../scripts/advisory-gate.mjs";
+import { DEADLINE_DAYS, findingsFromGrype, gate, sbomProblem } from "../../scripts/advisory-gate.mjs";
 import { clerkScriptVersions } from "../../scripts/clerk-script-versions.mjs";
+import { MATRIX } from "../security/asvs-matrix";
 
 const ROOT = new URL("../../", import.meta.url);
 const read = (f: string) => readFileSync(new URL(f, ROOT), "utf8");
@@ -31,6 +32,7 @@ function grypeReport(matches: object[], db?: object) {
   const built = `${daysAgo(1)}T06:20:04Z`;
   return {
     matches,
+    distro: { name: "alpine", version: "3.22.2", idLike: ["alpine"] },
     descriptor: {
       name: "grype",
       version: "0.122.1",
@@ -80,6 +82,34 @@ describe("gate", () => {
     const { problems } = run([finding("High")], [entry("High", old, exception(daysAgo(1)))]);
     expect(problems).toHaveLength(1);
     expect(problems[0]).toContain(`exception expired on ${daysAgo(1)}`);
+  });
+
+  it("an exception more than 30 days out is malformed: 30 days passes, 31 fails", () => {
+    const exception = (until: string) => ({ reason: "no fixed version", vendor: "Alpine", until });
+    expect(run([finding("High")], [entry("High", daysAgo(60), exception(daysOn(30)))]).problems).toEqual([]);
+    const { problems } = run([finding("High")], [entry("High", daysAgo(60), exception(daysOn(31)))]);
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toMatch(/^malformed ledger: advisories\[0\] \(CVE-2026-0001\): exception until .* more than 30 days after today/);
+  });
+
+  it("an exception holds only while the finding is no stricter than its ledger severity: a re-rate upward fails, naming both", () => {
+    const exception = { reason: "no fixed version", vendor: "Alpine", until: daysOn(10) };
+    const { problems } = run([finding("Critical")], [entry("Medium", daysAgo(1), exception)]);
+    expect(problems).toHaveLength(1);
+    expect(problems[0]).toContain("CVE-2026-0001");
+    expect(problems[0]).toMatch(/Medium.*Critical|Critical.*Medium/);
+    // the same or a milder severity keeps the exception (Low, Negligible and Unknown share one deadline)
+    expect(run([finding("Medium")], [entry("Medium", daysAgo(60), exception)]).problems).toEqual([]);
+    expect(run([finding("Low")], [entry("Medium", daysAgo(60), exception)]).problems).toEqual([]);
+    expect(run([finding("Unknown")], [entry("Negligible", daysAgo(60), exception)]).problems).toEqual([]);
+  });
+
+  it("the same advisory on the same package in several reports keeps its strictest severity, not the last", () => {
+    const tenDays = entry("High", daysAgo(10)); // past High's 7 days, within Medium's 30
+    expect(run([finding("High"), finding("Medium")], [tenDays]).problems[0]).toContain("7-day deadline");
+    expect(run([finding("Medium"), finding("High")], [tenDays]).problems[0]).toContain("7-day deadline");
+    // a severity with no deadline is never hidden behind a known one
+    expect(run([finding("Severe"), finding("Low")], [entry("Low", TODAY)]).problems[0]).toMatch(/severity Severe/);
   });
 
   it('a ledger entry no longer found passes (fixed upstream), and is listed as "can be removed"', () => {
@@ -138,6 +168,26 @@ describe("gate", () => {
     const ledger = JSON.parse(read("security/advisories.json"));
     expect(gate([], ledger, new Date().toISOString().slice(0, 10)).problems).toEqual([]);
   });
+
+  // The exceptions are what 15.2.1's "owned" rests on, so the matrix discloses them, recounted from the ledger.
+  it("15.2.1's reason gives the ledger's exception counts, their one until date, and that CI isn't enforced", () => {
+    type Advisory = { severity: string; exception: { reason: string; until: string } | null };
+    const all: Advisory[] = JSON.parse(read("security/advisories.json")).advisories;
+    const excepted = all.filter((a) => a.exception !== null);
+    const bySeverity = Object.keys(DEADLINE_DAYS)
+      .map((s) => [s, excepted.filter((a) => a.severity === s).length] as const)
+      .filter(([, n]) => n > 0)
+      .map(([s, n]) => `${n} ${s}`)
+      .join(", ");
+    const fixedUpstream = excepted.filter((a) => ["Critical", "High"].includes(a.severity) && /\bFixed in\b/.test(a.exception!.reason)).length;
+    const until = [...new Set(excepted.map((a) => a.exception!.until))];
+    expect(until).toHaveLength(1);
+    const reason = MATRIX["15.2.1"].reason;
+    expect(reason).toContain(
+      `Policy exceptions: ${excepted.length} of ${all.length.toLocaleString("en-US")} (${bySeverity}; ${fixedUpstream} Critical/High fixed upstream, not in our pins), all until ${until[0]}.`,
+    );
+    expect(reason).toContain("CI isn't enforced");
+  });
 });
 
 describe("findingsFromGrype", () => {
@@ -162,6 +212,7 @@ describe("findingsFromGrype", () => {
 
 describe("an empty scan can't pass", () => {
   const busybox = { type: "library", name: "busybox", purl: COMPONENT };
+  const alpine = { type: "operating-system", name: "alpine", version: "3.22.2" }; // what Syft writes for every image
   it("an SBOM must list at least one package (a component with a purl)", () => {
     expect(sbomProblem({ bomFormat: "CycloneDX", components: [busybox] }, "sbom/x.cdx.json")).toBeNull();
     // What Syft writes when it finds nothing: no components at all (the Clerk tarballs without the package cataloger).
@@ -194,7 +245,7 @@ describe("an empty scan can't pass", () => {
     }
   };
   const ledgered = [entry("High", TODAY, { reason: "no fix", vendor: "Alpine", until: TODAY })];
-  const sbom = { bomFormat: "CycloneDX", components: [busybox] };
+  const sbom = { bomFormat: "CycloneDX", components: [alpine, busybox] };
   const match = { vulnerability: { id: "CVE-2026-0001", severity: "High" }, artifact: { name: "busybox", version: "1.37.0-r18", type: "apk", purl: COMPONENT } };
 
   it("an image whose SBOM came back empty fails the run, rather than turning its ledger entries into removable ones", () => {
@@ -208,6 +259,24 @@ describe("an empty scan can't pass", () => {
     expect(runCli(sbom, null, ledgered).code).toBe(1);
     expect(runCli(sbom, null, ledgered).out).toContain("no Grype report beside it");
     expect(runCli(null, grypeReport([]), ledgered).code).toBe(1);
+  });
+
+  // Every image SBOM in CI run 47636408149 lists an operating-system component and every image report names its distro;
+  // the lockfile's and the Clerk scripts' have neither. Without them Grype matches no OS package, which reads as clean.
+  it("an image SBOM without an operating-system component, or an image report with no distro name, fails", () => {
+    const noOs = runCli({ bomFormat: "CycloneDX", components: [busybox] }, grypeReport([match]), ledgered);
+    expect(noOs.code).toBe(1);
+    expect(noOs.out).toContain("sbom/image-x.cdx.json: lists no operating-system component");
+    const report = { ...grypeReport([]), distro: { name: "", version: "", idLike: null } };
+    const noDistro = runCli(sbom, report, ledgered);
+    expect(noDistro.code).toBe(1);
+    expect(noDistro.out).toContain("reports/image-x.json: names no distro");
+    expect(noDistro.out).not.toContain("can be removed");
+  });
+
+  it("control: an SBOM that is not an image's (the lockfile, a Clerk script) needs no operating system or distro", () => {
+    expect(sbomProblem({ bomFormat: "CycloneDX", components: [busybox] }, "sbom/npm.cdx.json")).toBeNull();
+    expect(sbomProblem({ bomFormat: "CycloneDX", components: [busybox] }, "sbom/image-x.cdx.json", true)).toMatch(/operating-system/);
   });
 
   it("control: a scan with packages and the ledger's advisory passes", () => {
@@ -282,9 +351,56 @@ describe("the supply-chain job", () => {
     expect([...listed].sort()).toEqual([...new Set([...compose, ...from])].sort());
   });
 
-  it("the gate step can't be softened: no continue-on-error and no || true anywhere in the job", () => {
+  it("the gate step can't be softened: no continue-on-error, no || and no set +e anywhere in the job", () => {
     expect(job).not.toMatch(/continue-on-error/);
-    expect(job).not.toMatch(/\|\|\s*(true|:)\b/);
+    expect(job).not.toMatch(/\|\|/); // || true, || :, || exit 0
+    expect(job).not.toMatch(/set \+e|set \+o errexit/);
+  });
+
+  it("every Syft and Grype line, and every loop over what they scan, is exactly as reviewed", () => {
+    const pinned = job
+      .split("\n")
+      .map((l) => l.trim())
+      .filter((l) => /(^|\s)\.\/(syft|grype)\b|^for /.test(l));
+    expect(pinned).toEqual([
+      "./syft -c security/syft.yaml scan file:package-lock.json -o cyclonedx-json=sbom/npm.cdx.json",
+      "for image in $IMAGES; do",
+      './syft -c security/syft.yaml scan --platform linux/amd64 "registry:${image#docker.n8n.io/}" -o "cyclonedx-json=sbom/image-$name.cdx.json"',
+      "for tarball in clerk/*.tgz; do",
+      './syft -c security/syft.yaml scan "dir:$dir" --select-catalogers +javascript-package-cataloger -o "cyclonedx-json=sbom/$(basename "$dir").cdx.json"',
+      "./grype -c security/grype.yaml db update",
+      "./grype -c security/grype.yaml db status",
+      "for sbom in sbom/*.cdx.json; do",
+      './grype -c security/grype.yaml "sbom:$sbom" -o "json=reports/$(basename "$sbom" .cdx.json).json"',
+    ]);
+  });
+
+  // The whole files: an added only-fixed, ignore:, exclude: or catalogers line would drop findings without failing.
+  it("security/grype.yaml and security/syft.yaml are exactly as reviewed", () => {
+    expect(read("security/grype.yaml")).toBe(
+      [
+        "# Grype's whole configuration in CI (.github/workflows/ci.yml passes -c, so no .grype.yaml in the checkout can add",
+        "# ignore rules). No ignore list of its own: Grype's defaults apply. The database settings are Grype's defaults, pinned so",
+        "# a scan refuses a database it can't validate or that is over 5 days old.",
+        "check-for-app-update: false",
+        "db:",
+        "  auto-update: true",
+        "  validate-by-hash-on-start: true",
+        "  validate-age: true",
+        "  max-allowed-built-age: 120h",
+        "",
+      ].join("\n"),
+    );
+    expect(read("security/syft.yaml")).toBe(
+      [
+        "# Syft's whole configuration in CI (.github/workflows/ci.yml passes -c, so no .syft.yaml in the checkout is read).",
+        "check-for-app-update: false",
+        "javascript:",
+        "  # the lockfile's dev dependencies too, as npm audit: the build and test tooling runs on developers' machines and in CI",
+        "  include-dev-dependencies: true",
+        "",
+      ].join("\n"),
+    );
   });
 
   it("Syft and Grype run only with the committed configs, after a database update that must succeed", () => {
@@ -296,9 +412,6 @@ describe("the supply-chain job", () => {
     const update = job.indexOf("./grype -c security/grype.yaml db update");
     expect(update).toBeGreaterThan(-1);
     expect(update).toBeLessThan(job.indexOf('./grype -c security/grype.yaml "sbom:'));
-    expect(read("security/grype.yaml")).toMatch(/^ {2}validate-age: true$/m);
-    expect(read("security/grype.yaml")).toMatch(/^ {2}max-allowed-built-age: 120h$/m);
-    expect(read("security/syft.yaml")).toMatch(/^ {2}include-dev-dependencies: true$/m);
   });
 
   it("no repo file could reconfigure Syft or Grype", () => {

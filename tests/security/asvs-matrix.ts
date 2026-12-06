@@ -2353,17 +2353,24 @@ export const MATRIX: Record<string, Row> = {
   "15.2.1": {
     status: "owned",
     reason:
-      "CI (weekly too) matches the lockfile, every pinned image and the Clerk scripts every build pins with Grype, failing on an empty scan or an advisory missing from the ledger or past its deadline or exception; the Clerk scan matches those packages only, not code bundled in them.",
+      "CI (weekly too) scans lockfile, images, Clerk scripts; an empty scan or an unledgered or overdue advisory fails it. Policy exceptions: 882 of 1,103 (7 Critical, 288 High, 400 Medium, 68 Low, 119 Negligible; 189 Critical/High fixed upstream, not in our pins), all until 2027-01-05. CI isn't enforced.",
     evidence: [
       ".github/workflows/ci.yml#node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json",
       "tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails",
       "tests/unit/advisory-gate.test.ts#an expired exception fails; an unexpired one passes",
+      "tests/unit/advisory-gate.test.ts#an exception more than 30 days out is malformed",
+      "tests/unit/advisory-gate.test.ts#a re-rate upward fails, naming both",
+      "tests/unit/advisory-gate.test.ts#15.2.1's reason gives the ledger's exception counts",
+      "tests/unit/advisory-gate.test.ts#an image SBOM without an operating-system component",
+      "tests/unit/advisory-gate.test.ts#every Syft and Grype line, and every loop over what they scan",
+      `${RISKY}#A component with no fix in time`,
       "tests/unit/advisory-gate.test.ts#an image whose SBOM came back empty fails the run",
       "tests/unit/advisory-gate.test.ts#a report whose database was built more than 7 days before today fails",
       "tests/unit/advisory-gate.test.ts#next.config.ts sets both names from that file",
       `${RISKY}#Detection, on every CI run`,
       `${RISKY}#Observed (2026-12-06)`,
       ".github/workflows/ci.yml#npm audit --audit-level=high",
+      "README.md#CI results are not enforced",
     ],
   },
   "15.2.2": {
