@@ -116,7 +116,7 @@ In order of risk. Each step links to its section below.
 **Production builds and modes** (13.4.1, 13.4.2, 13.4.4, 13.4.6, 15.2.3)
 - **Today.**
   - **What already holds.**
-    - The production path is the build-output image, which adds only Next's build output: no `.git` and no sources (`Dockerfile#COPY --from=build /app/.next/standalone ./`). The app's runtime (the squashed filesystem) has no npm, corepack or yarn; their bytes remain in the base image's layers. It serves the app: its server reaches Convex by compose service name (`docker-compose.yml#CONVEX_SERVER_URL=http://convex-backend:3210`). The full E2E suite passed against the image on the test stack on 2026-12-07: 68 passed, 1 skipped (the opt-in probe), 0 failed (README, Tests). `npm run start` stays the local way to run LendLoop from a checkout.
+    - The production path is the build-output image, which adds only Next's build output: no `.git` and no sources (`Dockerfile#COPY --from=build /app/.next/standalone ./`). The app's runtime (the squashed filesystem) has no npm, corepack or yarn; their bytes remain in the base image's layers. It serves the app: its server reaches Convex by compose service name (`docker-compose.yml#CONVEX_SERVER_URL=http://convex-backend:3210`). The full E2E suite passed against the image on the test stack on 2026-12-07: 99 passed, 1 skipped (the opt-in probe), 0 failed (README, Tests), with the image built from the PR's sign-out fixes (commit 1e40bd5). `npm run start` stays the local way to run LendLoop from a checkout.
     - `.git` is never served, and Convex receives bundled functions only.
     - The image's server and `next start` serve no stack traces and no dev overlay (tested end to end against both).
     - Convex redacts errors to clients (`docker-compose.yml#REDACT_LOGS_TO_CLIENT: "true"`).
@@ -413,7 +413,7 @@ The owner moved these on 2026-12-04, to submit sooner; the decision is final. Ea
 **Level 1 rows still `gap (app)`:**
 - 13.4.1: the build-output image (C7b): done in Layer 4; the image serves the app (README, Tests).
 - 7.4.1: the ended-session list (part of C5b).
-- 14.3.1: clearing client storage at every session end (C11).
+- 14.3.1: clearing client storage at every session end (C11). Still open after PR 1b: a session ended at Convex only (CLI suspension, the 50-row cap, an admin suspension whose Clerk ban failed) leaves the open tab's storage; planned for Layer 4 PR 2.
 - 7.4.2: refusing to reactivate an operator-anonymized account (Layer 4 Task 7), and a suspension path that can't skip the Clerk ban, which also ends the user's sessions (Task 8): done; still a gap for a token minted before a Clerk deletion, up to 60 s, which the Clerk session events below would close (End captured tokens at sign-out).
 
 **Level 2 work:**

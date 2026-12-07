@@ -2111,14 +2111,14 @@ export const MATRIX: Record<string, Row> = {
   "13.4.1": {
     status: "owned",
     reason:
-      "The production path is the app image: its final stage holds only Next's build output, no .git or sources (pinned), and serves the app (full E2E suite against it, 2026-12-07: 68 passed, 1 skipped). Convex gets bundled functions only; .git is never served (next dev gave 404).",
+      "The production path is the app image: its final stage holds only Next's build output, no .git or sources (pinned), and serves the app (full E2E suite against it, 2026-12-07: 99 passed, 1 skipped). Convex gets bundled functions only; .git is never served (next dev gave 404).",
     evidence: [
       OBSERVED,
       "Dockerfile#COPY --from=build /app/.next/standalone ./",
       "tests/unit/dockerfile.test.ts#passes every check: pinned bases, public build arguments only, final stage of build output without npm, corepack or yarn, non-root",
       "docker-compose.yml#CONVEX_SERVER_URL=http://convex-backend",
       "tests/unit/convex-server.test.ts#no server file calls fetchQuery or fetchMutation without convexServerOptions",
-      "docs/production-note.md#The full E2E suite passed against the image on the test stack on 2026-12-07: 68 passed, 1 skipped",
+      "docs/production-note.md#The full E2E suite passed against the image on the test stack on 2026-12-07: 99 passed, 1 skipped",
     ],
   },
   "13.4.2": {
@@ -2287,9 +2287,9 @@ export const MATRIX: Record<string, Row> = {
   "14.2.8": { status: "N/A", reason: "LendLoop accepts no user-submitted file, so there is no file metadata to strip (V5 is N/A).", evidence: [] },
   "14.3.1": {
     status: "gap",
-    cause: "unverified",
+    cause: "app",
     reason:
-      "leaveSession clears local, session, Cache Storage in our code, then /signed-out adds Clear-Site-Data (WebKit once skipped it): Sign out, other tab, ban, no tab open, /signed-out unreachable; E2E, 3 browsers. Untested: expiry (same path; needs owner-approved Clerk change), cache directive; Layer 4.",
+      "A Convex-only end (CLI suspension, 50-row cap, admin suspension whose Clerk ban failed) leaves the open tab's storage on \"Please sign in again\", even after reload: fix in Layer 4 PR 2. No tab open: cleared on next load. WebKit skipped Clear-Site-Data in 2+ runs. Untested: expiry, cache directive.",
     evidence: [
       "components/SessionEndWatcher.tsx#export async function leaveSession",
       "components/SignOut.tsx#await signOut(leaveSession);",
@@ -2304,6 +2304,7 @@ export const MATRIX: Record<string, Row> = {
       "playwright.config.ts#testMatch: /signout\\.spec\\.ts/",
       "docs/security/sessions.md#Who clears.",
       `${DC}#Client storage after a session ends (14.3.1)`,
+      `${DC}#A session ended at Convex only`,
     ],
   },
   "14.3.2": {
