@@ -9,8 +9,12 @@ import { cspDirectives } from "../../lib/csp";
 // As in public-limit.test.ts: the mock calls the handler straight through with a stub auth, so the test sees the
 // proxy's own decisions. It also keeps the options proxy.ts hands Clerk, which carry the nonce CSP.
 const protect = vi.fn();
-const userId = vi.hoisted(() => ({ value: "user_1" as string | null })); // what auth() reports
-const authFn = Object.assign(async () => ({ userId: userId.value }), { protect });
+const userId = vi.hoisted(() => ({ value: "user_1" as string | null, pending: false })); // the session auth() sees
+// As Clerk's middleware: a pending session reads as signed out unless the caller passes treatPendingAsSignedOut: false.
+const authFn = Object.assign(
+  async (opts?: { treatPendingAsSignedOut?: boolean }) => ({ userId: userId.pending && opts?.treatPendingAsSignedOut !== false ? null : userId.value }),
+  { protect },
+);
 const clerk = vi.hoisted(() => ({ options: undefined as unknown }));
 vi.mock("@clerk/nextjs/server", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@clerk/nextjs/server")>()),
@@ -29,6 +33,7 @@ beforeEach(async () => {
   vi.restoreAllMocks();
   protect.mockReset();
   userId.value = "user_1";
+  userId.pending = false;
   clerk.options = undefined; // set again by the import below
   // Every refusal writes a line. Captured, not printed: once Next's matcher compiler is loaded, a real console call
   // loads Next's request storage, which needs AsyncLocalStorage that this environment doesn't install.
@@ -76,7 +81,7 @@ describe("method allow-list", () => {
   });
 
   it("a signed-out server action on a protected path gets 401 and one log line, never Clerk's cross-origin redirect", async () => {
-    userId.value = null; // signed out, or a pending session (auth() treats it as signed out)
+    userId.value = null; // signed out
     const res = (await proxy(req("/listings", "POST", { "next-action": "abc", "x-forwarded-for": "203.0.113.9" })))!;
     expect(res.status).toBe(401);
     expect(res.headers.get("location")).toBeNull();
@@ -92,6 +97,15 @@ describe("method allow-list", () => {
     await proxy(req("/listings", "POST", { "next-action": "abc" }));
     expect(protect).toHaveBeenCalledTimes(2);
     expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("a pending session's server action (MFA setup not done) also gets 401: auth() is called with Clerk's default, pending as signed out", async () => {
+    userId.pending = true;
+    const res = (await proxy(req("/listings", "POST", { "next-action": "abc" })))!;
+    expect(res.status).toBe(401);
+    expect(protect).not.toHaveBeenCalled();
+    // Control: the same session read with pending counted as signed in has a userId, which would reach auth.protect.
+    expect((await authFn({ treatPendingAsSignedOut: false })).userId).toBe("user_1");
   });
 
   it("POST with Next-Action (a server action) passes to Next", async () => {
