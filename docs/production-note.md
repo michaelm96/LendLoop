@@ -175,6 +175,8 @@ In order of risk. Each step links to its section below.
   - Record the values, and the risk reasoning behind them, in `docs/security/sessions.md`.
 
   If Clerk Pro is not bought, the alternative is an app-level limit keyed on the session id: `sid` reaches Convex (verified in the C1 probe).
+
+  If the lifetime is ever set above 7 days, raise `CLERK_SESSION_LIFETIME_MS` in `convex/lib/retention.ts` with it first: retention deletes a session row 8 days after it ended or went idle, and a sid whose row is gone is accepted again while Clerk still honours it.
 - **Why.** Today's values are a plan default, not a choice made from a risk analysis.
 
 **Clerk's cookies on the production instance** (3.3.1, 3.3.3)

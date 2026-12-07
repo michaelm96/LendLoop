@@ -253,10 +253,13 @@ export function adminMutation<A extends PropertyValidators, P extends Plan, O>(d
 }
 
 // users.ensure and users.endSession: identity required, users row not required. The session checks (checkSession) run
-// first; endedOk lets users.endSession through on an ended sid, so it stays idempotent. Limited by `ensure`, or by
-// `endSession` when endedOk is set (a spent ensure bucket must not stop sign-out), keyed by identity.subject (there may be no users row yet); no humanTiming. Every deny is log-only.
+// first; endedOk lets users.endSession through on an ended sid, so it stays idempotent. Limited by `ensure`, keyed by
+// identity.subject (there may be no users row yet), or by `endSession` when endedOk is set (a spent ensure bucket must
+// not stop sign-out), keyed by the sid: a sid can only end itself, so another session of the same user (a stolen one)
+// can't spend this one's sign-out. No humanTiming. Every deny is log-only.
 // A handler returns this to refuse the call after writing its own audit row: the wrapper logs the deny and answers
-// {ok:false}. Throwing would roll the audit row back.
+// {ok:false}. Throwing would roll the audit row back. Return it before any other write: the transaction commits
+// whatever the handler wrote (review M-9).
 export class Denied {
   constructor(
     readonly code: Extract<AppError["code"], "NOT_PROVISIONED">,
@@ -293,7 +296,7 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
           return { ok: false, code: e.code };
         }
         const bucket = def.endedOk ? "endSession" : "ensure";
-        const { ok, retryAfter } = await rateLimiter.limit(ctx, bucket, { key: identity.subject });
+        const { ok, retryAfter } = await rateLimiter.limit(ctx, bucket, { key: def.endedOk ? sid : identity.subject });
         if (!ok) {
           const reason = `${bucket} retryAfter=${Math.ceil(retryAfter)}`;
           log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "RATE_LIMITED", reason });

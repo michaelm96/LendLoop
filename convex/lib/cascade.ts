@@ -112,8 +112,13 @@ export async function anonymizeAccount(db: DatabaseWriter, userId: Id<"users">, 
   return out;
 }
 
+// At most this many open session rows per user (users.ensure ends the oldest to make room), so endSessionsOf writes a
+// bounded number of rows inside a suspension's transaction, well under Convex's per-transaction write limit (review M-2).
+// Rows stay open until a sign-out, a suspension or 8 idle days, so a real user's count is a few devices.
+export const OPEN_SESSIONS_MAX = 50;
+
 // Ends every open session row of a user (ASVS 7.4.1): their tokens are refused from this transaction on. Returns how
-// many it ended. Already-ended rows keep their endedAt.
+// many it ended (at most OPEN_SESSIONS_MAX). Already-ended rows keep their endedAt.
 export async function endSessionsOf(db: DatabaseWriter, userId: Id<"users">, now: number): Promise<number> {
   const open = await db
     .query("sessions")

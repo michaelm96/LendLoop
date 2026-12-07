@@ -14,7 +14,7 @@ const PKG = JSON.parse(readFileSync(new URL("package.json", ROOT), "utf8")) as {
 // What .dockerignore must hold. `.env*` matches at the context root only, hence `**/.env*`; backups/ holds n8n's dumps
 // and hand-made .env copies (scripts/migrate-c6.sh), which COPY . . would put in the build stage's layer.
 // The test runners' configs import tests/, so next build's type check would fail on them (Task 5's first image build).
-const IGNORED = [".git", ".env*", "**/.env*", "backups", "node_modules", ".next", ".superpowers", ".claude", "playwright", "test-results", "tests", "secrets", "playwright.config.ts", "vitest*.config.ts"];
+const IGNORED = [".git", ".env*", "**/.env*", "backups", "node_modules", ".next", ".superpowers", ".claude", "playwright", "test-results", "tests", "secrets", "playwright.config.ts", "vitest*.config.ts", "syft", "grype", "sbom", "reports"];
 const unignored = (lines: string[]) => IGNORED.filter((p) => !lines.includes(p));
 
 // What the final stage may copy, from the build stage's WORKDIR (/app). public/ only when the repo has one.
@@ -107,12 +107,14 @@ describe("the app image's Dockerfile (13.4.1)", () => {
   // CONVEX_SERVER_URL (C7b): the server reaches Convex by its service name on the default network, as 127.0.0.1 inside the
   // container is the container itself; the browser keeps the public URL built into the bundles.
   it("compose builds it only under the app profile and passes it no secret but CLERK_SECRET_KEY and ADMIN_ASSERTION_KEY, at run time, and Convex's in-compose address", () => {
-    const app = /^ {2}app:\n([\s\S]*?)(?=^ {2}\S|^\S)/m.exec(COMPOSE)?.[1] ?? "";
+    const block = (name: string) => new RegExp(`^ {2}${name}:\\n([\\s\\S]*?)(?=^ {2}\\S|^\\S)`, "m").exec(COMPOSE)?.[1] ?? "";
+    const app = block("app");
     expect(app).toMatch(/^ {4}profiles: \["app"\]$/m);
     expect(app).not.toMatch(/env_file/);
     expect(app).toMatch(/^ {4}environment:\n {6}- CLERK_SECRET_KEY\n {6}- ADMIN_ASSERTION_KEY\n {6}- CONVEX_SERVER_URL=http:\/\/convex-backend:3210\n(?! {6})/m);
     expect(app).toMatch(/^ {4}networks: \[default\]$/m);
-    expect(COMPOSE).toMatch(/^ {2}convex-backend:\n[\s\S]*?^ {4}networks: \[default, automation\]$/m);
+    // Inside convex-backend's own block: n8n-proxy has the same networks line.
+    expect(block("convex-backend")).toMatch(/^ {4}networks: \[default, automation\]$/m);
   });
 
   it(".dockerignore keeps .git, env files at any depth, compose secret files, n8n backups, dependencies, build output, agent files, tests and their configs out of the build context", () => {

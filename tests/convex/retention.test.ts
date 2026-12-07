@@ -10,7 +10,7 @@ import type { DatabaseWriter } from "../../convex/_generated/server";
 import schema from "../../convex/schema";
 import { anonymizeAccount } from "../../convex/lib/cascade";
 import { TERMINAL_STATUSES } from "../../convex/lib/domain";
-import { RETENTION } from "../../convex/lib/retention";
+import { CLERK_SESSION_LIFETIME_MS, RETENTION } from "../../convex/lib/retention";
 import { nextPass } from "../../convex/retention";
 import { as, auditRows, makeT, mintedAs, modules, seedUsers, type T, type Users } from "./setup";
 
@@ -129,6 +129,13 @@ describe("cutoffs: a row exactly at the cutoff is kept, one 1 ms older is delete
     expect(await get(w.t, kept)).toEqual(before);
     expect(await isAnonymized(w.t, gone)).toBe(true);
     expect(await lastCounts(w.t)).toEqual({ ...ZERO, anonymized: 1 });
+  });
+
+  // Review M-7: deleting a session row while Clerk still honours its sid would let an ended sid in again.
+  it("both session periods are Clerk's 7-day session lifetime plus a day, so a row outlives the session it records", () => {
+    expect(CLERK_SESSION_LIFETIME_MS).toBe(7 * DAY);
+    expect(RETENTION.endedSessionMs).toBe(CLERK_SESSION_LIFETIME_MS + DAY);
+    expect(RETENTION.idleSessionMs).toBe(CLERK_SESSION_LIFETIME_MS + DAY);
   });
 
   it("the age limits are the plan's", () => {

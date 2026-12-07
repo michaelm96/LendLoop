@@ -86,7 +86,7 @@ export const MATRIX: Row[] = [
     fn: "users.endSession",
     kind: "mutation",
     rule:
-      "Any verified identity with a sid (no users row needed, works while suspended; limited by its own endSession bucket, keyed by subject, so a spent ensure bucket cannot stop a sign-out). Sign-out (components/SignOut.tsx): sets endedAt on the caller's own session row only (by the token's sid), inserting it already ended if missing (when the caller has a users row), so every later call with that sid is refused UNAUTHENTICATED (session_ended, ASVS 7.4.1). Idempotent: an ended sid is let through and keeps its first endedAt. Returns null.",
+      "Any verified identity with a sid (no users row needed, works while suspended; limited by its own endSession bucket, keyed by the sid, so a spent ensure bucket or another session of the same user cannot stop a sign-out). Sign-out (components/SignOut.tsx): sets endedAt on the caller's own session row only (by the token's sid), inserting it already ended if missing (when the caller has a users row), so every later call with that sid is refused UNAUTHENTICATED (session_ended, ASVS 7.4.1). Idempotent: an ended sid is let through and keeps its first endedAt. Returns null.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "allow",

@@ -9,6 +9,9 @@ export type AdminAssertion = { v: 1; keyId: "adm-1"; action: string; argsHash: s
 export type AssertionCheck = { ok: true; nonce: string; exp: number } | { ok: false; reason: "malformed" | "bad_signature" | "expired" | "mismatch" };
 
 export const ASSERTION_TTL_MS = 60_000;
+// How far ahead of Convex's clock the Next server's may run: an exp beyond now + TTL + this is refused, so a minting
+// clock far ahead can't make an assertion (and its nonce row in adminNonces) live for longer than a minute.
+export const ASSERTION_SKEW_MS = 5_000;
 const MAX_TOKEN = 2048; // a real one is about 400 characters
 const enc = new TextEncoder();
 const hex = (b: ArrayBuffer) => Array.from(new Uint8Array(b), (x) => x.toString(16).padStart(2, "0")).join("");
@@ -66,6 +69,7 @@ export async function verifyAssertion(
   if (x.v !== 1 || x.keyId !== "adm-1" || !strings || !/^[0-9a-f]{32}$/.test(x.nonce as string) || !Number.isFinite(x.exp)) return fail("malformed");
   const exp = x.exp as number;
   if (now > exp) return fail("expired");
+  if (exp - now > ASSERTION_TTL_MS + ASSERTION_SKEW_MS) return fail("malformed"); // review M-8
   if (x.action !== expect.action || x.argsHash !== expect.argsHash || x.sub !== expect.sub) return fail("mismatch");
   return { ok: true, nonce: x.nonce as string, exp };
 }

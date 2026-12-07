@@ -17,6 +17,12 @@ describe("convexServerOptions", () => {
     expect(convexServerOptions()).toStrictEqual({ url: "http://127.0.0.1:3210" }); // no token key on a public call
     expect(convexServerOptions("t")).toEqual({ url: "http://127.0.0.1:3210", token: "t" });
   });
+
+  it("throws naming both variables when neither is set (empty counts as unset)", () => {
+    vi.stubEnv("CONVEX_SERVER_URL", undefined);
+    vi.stubEnv("NEXT_PUBLIC_CONVEX_URL", "");
+    expect(() => convexServerOptions()).toThrow("CONVEX_SERVER_URL or NEXT_PUBLIC_CONVEX_URL is not set");
+  });
 });
 
 // Every call to a convex/nextjs helper, with its arguments, by counting parentheses from the name.

@@ -508,10 +508,21 @@ describe("ensure", () => {
 
   it("users.endSession is refused by its own bucket when that is spent, and ensure is not", async () => {
     const t = makeT();
-    await exhaust(t, "endSession", IDENTITIES.owner.subject);
+    await exhaust(t, "endSession", IDENTITIES.owner.sid);
     expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual(RL);
     expect(lastDeny()).toMatchObject({ fn: "users.endSession", code: "RATE_LIMITED" });
     expect(await ensure(t, "owner")).toEqual({ ok: true, data: null });
+  });
+
+  // Review M-1: a stolen session of the same user, ended and replayed, must not spend the victim's own sign-out.
+  it("users.endSession is keyed by sid: another session of the same subject spending its bucket leaves this one's alone", async () => {
+    const t = makeT();
+    await ensure(t, "owner");
+    const stolen = t.withIdentity({ ...IDENTITIES.owner, sid: "sess_owner_stolen" });
+    for (let i = 0; i < RATE_LIMITS.endSession.rate; i++) expect(await stolen.mutation(api.users.endSession, {})).toEqual({ ok: true, data: null });
+    expect(await stolen.mutation(api.users.endSession, {})).toEqual(RL); // control: that sid's bucket is spent
+    expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual({ ok: true, data: null });
+    expect((await t.run((ctx) => ctx.db.query("sessions").withIndex("by_sid", (q) => q.eq("sid", IDENTITIES.owner.sid)).unique()))!.endedAt).toBeDefined();
   });
 
   it("anonymous and pending-session calls are refused first and take nothing", async () => {

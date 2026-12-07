@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConvexError } from "convex/values";
 import { api, internal } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
-import { endSessionsOf } from "../../convex/lib/cascade";
+import { OPEN_SESSIONS_MAX, endSessionsOf } from "../../convex/lib/cascade";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 
 const DAY = 86_400_000;
@@ -93,6 +93,27 @@ describe("the session row", () => {
     expect((await rowOf(t, IDENTITIES.owner.sid))!.endedAt).toBe(NOW + 7000);
     expect((await rowOf(t, "sess_owner_2"))!.endedAt).toBe(NOW + 1000);
     expect((await rowOf(t, IDENTITIES.other.sid))!.endedAt).toBeUndefined();
+  });
+
+  // Review M-2: a suspension's endSessionsOf runs in one transaction, so a user's open rows are capped.
+  it(`a user has at most ${OPEN_SESSIONS_MAX} open rows: a new sid at the cap ends the oldest, and endSessionsOf then writes ${OPEN_SESSIONS_MAX}`, async () => {
+    const t = makeT();
+    const users = await seedUsers(t); // the owner's first open row: sess_owner, the oldest
+    for (let i = 1; i < OPEN_SESSIONS_MAX; i++)
+      expect(await t.withIdentity({ ...IDENTITIES.owner, sid: `sess_owner_${i}` }).mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    const open = async () => (await sessions(t)).filter((r) => r.userId === users.owner && r.endedAt === undefined);
+    expect(await open()).toHaveLength(OPEN_SESSIONS_MAX); // control: the cap reached, nothing ended yet
+    vi.setSystemTime(NOW + 1000);
+    expect(await t.withIdentity({ ...IDENTITIES.owner, sid: "sess_owner_new" }).mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    expect(await open()).toHaveLength(OPEN_SESSIONS_MAX);
+    expect((await rowOf(t, IDENTITIES.owner.sid))!.endedAt).toBe(NOW + 1000);
+    expect((await rowOf(t, "sess_owner_1"))!.endedAt).toBeUndefined();
+    expect((await rowOf(t, "sess_owner_new"))!.endedAt).toBeUndefined();
+    // A known sid at the cap only moves lastActiveAt.
+    expect(await t.withIdentity({ ...IDENTITIES.owner, sid: "sess_owner_1" }).mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    expect(await open()).toHaveLength(OPEN_SESSIONS_MAX);
+    expect(await t.run((ctx) => endSessionsOf(ctx.db, users.owner, NOW + 2000))).toBe(OPEN_SESSIONS_MAX);
+    expect(OPEN_SESSIONS_MAX).toBe(50);
   });
 });
 

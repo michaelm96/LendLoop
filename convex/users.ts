@@ -1,5 +1,6 @@
 import type { UserIdentity } from "convex/server";
 import { writeAudit } from "./lib/audit";
+import { OPEN_SESSIONS_MAX } from "./lib/cascade";
 import { LIMITS } from "./lib/domain";
 import { toMe } from "./lib/dto";
 import { isRecipientAddress } from "./lib/email";
@@ -39,8 +40,17 @@ export const ensure = identityMutation({
     if (userId instanceof Denied) return userId;
     // The caller's session row (identityMutation has refused an ended sid, so this never reopens one).
     const row = await sessionRow(db, sid);
-    if (row === null) await db.insert("sessions", { sid, userId, firstSeenAt: now, lastActiveAt: now });
-    else await db.patch(row._id, { lastActiveAt: now });
+    if (row !== null) {
+      await db.patch(row._id, { lastActiveAt: now });
+      return null;
+    }
+    // A new sid: end the user's oldest open row if they are at the cap (lib/cascade.ts#OPEN_SESSIONS_MAX).
+    const open = await db
+      .query("sessions")
+      .withIndex("by_user", (q) => q.eq("userId", userId).eq("endedAt", undefined))
+      .take(OPEN_SESSIONS_MAX);
+    if (open.length === OPEN_SESSIONS_MAX) await db.patch(open[0]._id, { endedAt: now });
+    await db.insert("sessions", { sid, userId, firstSeenAt: now, lastActiveAt: now });
     return null;
   },
 });

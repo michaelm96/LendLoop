@@ -1,6 +1,6 @@
 // The admin assertion (ASVS 7.4.2, 8.3.1): minted by the Next server, verified by Convex. Web Crypto only.
 import { describe, expect, it } from "vitest";
-import { ASSERTION_TTL_MS, argsHash, mintAssertion, verifyAssertion } from "../../convex/lib/assertion";
+import { ASSERTION_SKEW_MS, ASSERTION_TTL_MS, argsHash, mintAssertion, verifyAssertion } from "../../convex/lib/assertion";
 
 const KEY = "k".repeat(64);
 const NOW = Date.parse("2026-12-07T12:00:00.000Z");
@@ -50,6 +50,15 @@ describe("mintAssertion and verifyAssertion", () => {
     const token = await mint();
     expect((await verifyAssertion(KEY, token, await expect_(), NOW + 60_000)).ok).toBe(true);
     expect(await verifyAssertion(KEY, token, await expect_(), NOW + 60_001)).toEqual({ ok: false, reason: "expired" });
+  });
+
+  // Review M-8: a minting clock far ahead can't make an assertion live for longer than its TTL plus the allowed skew.
+  it("an exp further ahead than the TTL plus 5 s of clock skew is malformed; one at that bound verifies", async () => {
+    expect(ASSERTION_SKEW_MS).toBe(5_000);
+    const ahead = NOW + ASSERTION_SKEW_MS; // the minting clock 5 s ahead: exp is NOW + 65 s
+    expect((await verifyAssertion(KEY, await mint(ahead), await expect_(), NOW)).ok).toBe(true);
+    expect(await verifyAssertion(KEY, await mint(ahead + 1), await expect_(), NOW)).toEqual({ ok: false, reason: "malformed" });
+    expect(await verifyAssertion(KEY, await mint(NOW + 365 * 86_400_000), await expect_(), NOW)).toEqual({ ok: false, reason: "malformed" });
   });
 
   it("the wrong action, argsHash or sub is mismatch", async () => {
