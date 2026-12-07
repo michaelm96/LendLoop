@@ -68,6 +68,14 @@ export default clerkMiddleware(async (auth, req) => {
     }
   }
   if (!isProtected(req)) return;
+  // A server action from a signed-out browser gets 401, as Clerk's protect means to (protect.js: unauthorized() for a
+  // server action), not the redirect to Clerk's sign-in it sends because it also counts the action as a page request. A
+  // fetch can't follow that cross-origin redirect (connect-src): at sign-out, Clerk's own invalidateCacheAction POST
+  // reached the proxy after the session cookie had gone and raised a CSP violation (WebKit E2E, 2026-12-07).
+  if (req.headers.has("next-action") && (await auth()).userId === null) {
+    await logRefusal("proxy.action_unauthenticated", req);
+    return text(401, "Unauthorized");
+  }
   await auth.protect();
   const res = NextResponse.next();
   res.headers.set("Cache-Control", "no-store");
