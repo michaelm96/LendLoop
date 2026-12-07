@@ -2380,7 +2380,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Policy exceptions: 882 of 1,103 (7 Critical, 288 High, 400 Medium, 68 Low, 119 Negligible; 189 Critical/High fixed upstream, not in our pins), until 2026-12-27 (Critical, High), 2027-01-03 (Medium), 2027-01-05 (Low, Negligible). Open (Layer 4): ws (owner kept n8n 3.4.4). CI isn't enforced.",
+      "Policy exceptions: 882 of 1,105 (7 Critical, 288 High, 400 Medium, 68 Low, 119 Negligible; 189 Critical/High fixed upstream, not in our pins), until 2026-12-27 (Critical, High), 2027-01-03 (Medium), 2027-01-05 (Low, Negligible). Open (Layer 4): ws (owner kept n8n 3.4.4). CI isn't enforced.",
     evidence: [
       ".github/workflows/ci.yml#node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json",
       "tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails",
