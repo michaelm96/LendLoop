@@ -1,6 +1,9 @@
 import { defineConfig } from "@playwright/test";
 import { loadTestStack, testStackAssertionKey, TEST_STACK } from "./tests/test-stack";
 
+// Every directory and file the run writes is private (0700, 0600): traces hold session cookies, and the html and blob
+// reporters copy them into folders they recreate after global setup has made them private. Workers inherit it.
+process.umask(0o077);
 // The test stack only (U1): .env.test.local's URLs over .env.local's Clerk keys, or a refusal naming
 // scripts/test-stack.sh up. Playwright doesn't read env files itself.
 loadTestStack();

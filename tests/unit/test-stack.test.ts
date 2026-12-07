@@ -2,11 +2,12 @@
 // U1: E2E and integration runs go to their own compose project, lendloop-test (docker-compose.test.yml,
 // scripts/test-stack.sh), never to the dev stack: its own ports, volumes and secret files, and a guard that refuses a run
 // aimed at the dev Convex or a missing test stack, naming the fix.
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { TEST_STACK, envLocalProblem, loadTestStack, privateOutputDirs, sharedFromEnvLocal, testStackAssertionKey, testStackDown, testStackProblem } from "../test-stack";
+import { TEST_STACK, appendToError, envLocalProblem, loadTestStack, privateOutputDirs, sharedFromEnvLocal, testStackAssertionKey, testStackDown, testStackProblem } from "../test-stack";
 
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const BASE = read("docker-compose.yml");
@@ -251,16 +252,71 @@ describe("the E2E server's ADMIN_ASSERTION_KEY (7.4.2)", () => {
 describe("E2E builds into its own directory, so the owner's next build keeps the dev Convex", () => {
   // A trace keeps every typed value (account-page.spec.ts types passwords, the sign-in helpers TOTP codes) and the
   // session cookies, in a world-readable zip: only a spec that types no secret opts in.
-  // Screenshots and videos show typed values too. Every way to turn any of them on: a trace, video or screenshot option
-  // (global or project `use`, test.use), tracing.start, or a CLI flag in an npm script.
+  // Screenshots, videos and HARs hold typed values or cookies too. What the guard finds, in every Playwright config at the
+  // root, package.json, tests/test-stack.ts and every file under tests/e2e (nested too): a trace, video, screenshot,
+  // recordVideo or recordHar key (bare or quoted, or shorthand), tracing.start(Chunk), routeFromHAR, or a --trace, --video,
+  // --screenshot or --ui (UI mode records traces) flag. Not found: an option built elsewhere and spread in.
+  const RECORDING = new RegExp(
+    [
+      String.raw`["']?\b(trace|video|screenshot|recordVideo|recordHar)\b["']?\s*:`,
+      String.raw`[{,]\s*(trace|video|screenshot|recordVideo|recordHar)\s*(?=[,}])`,
+      String.raw`\btracing\.start`,
+      String.raw`\brouteFromHAR\b`,
+      String.raw`--(trace|video|screenshot|ui)\b`,
+    ].join("|"),
+    "g",
+  );
+  const recordingIn = (text: string) => [...text.matchAll(RECORDING)].map((m) => text.slice(text.lastIndexOf("\n", m.index) + 1).split("\n")[0].trim());
+  // Every recording line under `root` (a checkout), as `file: line`.
+  function recordingLines(root: string): string[] {
+    const configs = readdirSync(root).filter((f) => /^playwright\b.*\.[cm]?[jt]s$/.test(f));
+    const e2e = readdirSync(join(root, "tests/e2e"), { recursive: true, encoding: "utf8" }).map((f) => join("tests/e2e", f));
+    const files = [...configs, "package.json", "tests/test-stack.ts", ...e2e].filter((f) => statSync(join(root, f)).isFile());
+    return files.flatMap((f) => recordingIn(readFileSync(join(root, f), "utf8")).map((l) => `${f}: ${l}`));
+  }
+
   it("the global config records no trace; only automation.spec.ts opts in", () => {
     const use = /^ {2}use: (\{[^\n]*\}),$/m.exec(read("playwright.config.ts"))?.[1];
     expect(use).toBe('{ baseURL: imageUrl ?? "http://localhost:3000" }');
-    const RECORDING = /\b(trace|video|screenshot)\s*:|\btracing\.start\b|--(trace|video|screenshot)\b/;
-    const files = ["playwright.config.ts", "package.json", ...readdirSync(new URL("../e2e", import.meta.url)).map((f) => `tests/e2e/${f}`)];
-    const found = files.flatMap((f) => read(f).split("\n").filter((l) => RECORDING.test(l)).map((l) => `${f}: ${l.trim()}`));
-    expect(found).toEqual(['tests/e2e/automation.spec.ts: test.use({ trace: "retain-on-failure" });']);
-    expect(RECORDING.test("  projects: [{ name: 'x', use: { video: 'on' } }],")).toBe(true); // control: a project-level option counts
+    expect(recordingLines(fileURLToPath(new URL("../../", import.meta.url)))).toEqual(['tests/e2e/automation.spec.ts: test.use({ trace: "retain-on-failure" });']);
+  });
+
+  it("the guard reads every Playwright config at the root and every file under tests/e2e, nested too", () => {
+    const d = mkdtempSync(join(tmpdir(), "lendloop-guard-"));
+    try {
+      mkdirSync(join(d, "tests/e2e/nested/deeper"), { recursive: true });
+      writeFileSync(join(d, "package.json"), "{}");
+      writeFileSync(join(d, "tests/test-stack.ts"), "");
+      writeFileSync(join(d, "playwright.config.ts"), "use: { baseURL },\n");
+      writeFileSync(join(d, "playwright.ci.config.mjs"), "use: { trace: 'on' },\n");
+      writeFileSync(join(d, "tests/e2e/nested/deeper/x.spec.ts"), "test.use({ video: 'on' });\n");
+      expect(recordingLines(d)).toEqual(["playwright.ci.config.mjs: use: { trace: 'on' },", "tests/e2e/nested/deeper/x.spec.ts: test.use({ video: 'on' });"]);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["a project-level option", "  projects: [{ name: 'x', use: { video: 'on' } }],"],
+    ["a quoted key", `test.use({ "trace": "on" });`],
+    ["a single-quoted key", `use: { 'screenshot': 'only-on-failure' },`],
+    ["recordVideo", "const c = await browser.newContext({ recordVideo: { dir: 'v' } });"],
+    ["recordHar", "browser.newContext({ recordHar: { path: 'h.har' } })"],
+    ["a shorthand key", "const trace = 'on';\nexport default defineConfig({ use: { trace } });"],
+    ["a shorthand key over lines", "use: {\n  baseURL,\n  video\n},"],
+    ["tracing.start", "await context.tracing.start({ screenshots: true });"],
+    ["tracing.startChunk", "await context.tracing.startChunk();"],
+    ["routeFromHAR", "await page.routeFromHAR('h.har', { update: true });"],
+    ["--trace", `"test:e2e": "playwright test --trace on",`],
+    ["--ui", `"test:ui": "playwright test --ui",`],
+    ["--ui-port", `"test:ui": "playwright test --ui-port=0",`],
+  ])("the guard finds %s", (_form, text) => {
+    expect(recordingIn(text)).not.toEqual([]);
+  });
+
+  it("the guard passes what records nothing", () => {
+    for (const text of [`await page.screenshot({ path: "x.png" });`, `const traceId = "t";`, `headers: { "x-trace-probe": "1" }`, `{ method: "TRACE" }`])
+      expect(recordingIn(text), text).toEqual([]);
   });
 
   // A kept trace is a 0644 zip holding session cookies: its directory is 0700, made so after Playwright clears it.
@@ -282,9 +338,48 @@ describe("E2E builds into its own directory, so the owner's next build keeps the
       rmSync(d, { recursive: true, force: true });
     }
     const setup = read("tests/e2e/global-setup.ts");
-    // First thing in global setup, which runs after Playwright removes the output directories and before any test.
-    expect(setup).toMatch(/^export default async function globalSetup\(config: FullConfig\): Promise<void> \{\n {2}privateOutputDirs\(\[\.\.\.config\.projects\.map\(\(p\) => p\.outputDir\), AUTH_DIR\]\);/m);
+    // First thing in global setup, which runs after Playwright removes the output directories and before any test. The
+    // html and blob reporters' folders too: a report copies kept traces into them, and an earlier run may have left one.
+    expect(setup).toMatch(
+      /^export default async function globalSetup\(config: FullConfig\): Promise<void> \{\n {2}privateOutputDirs\(\[\.\.\.config\.projects\.map\(\(p\) => p\.outputDir\), "playwright-report", "blob-report", AUTH_DIR\]\);/m,
+    );
     expect(setup).not.toMatch(/mkdirSync\(AUTH_DIR/);
+  });
+
+  // Only regular files are set to 0600: a subdirectory set so could no longer be listed, and chmod follows a symlink, so a
+  // link in the directory would change its target, which may be anywhere.
+  it("privateOutputDirs leaves subdirectories and symlink targets alone", () => {
+    const d = mkdtempSync(join(tmpdir(), "lendloop-output-"));
+    try {
+      const dir = join(d, "test-results");
+      mkdirSync(join(dir, "a-test"), { recursive: true });
+      chmodSync(join(dir, "a-test"), 0o755);
+      writeFileSync(join(d, "outside.txt"), "x");
+      chmodSync(join(d, "outside.txt"), 0o644);
+      symlinkSync(join(d, "outside.txt"), join(dir, "link"));
+      privateOutputDirs([dir]);
+      expect(statSync(join(dir, "a-test")).mode & 0o777).toBe(0o755);
+      expect(statSync(join(d, "outside.txt")).mode & 0o777).toBe(0o644);
+    } finally {
+      rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  // The reporters remove and recreate their folders as they write (onEnd, after global setup), and storageState writes
+  // files 0644 under the default umask: the config sets umask 077, so every directory and file the run writes is private.
+  it("the Playwright config sets umask 077 before anything is written", () => {
+    expect(read("playwright.config.ts")).toMatch(/^process\.umask\(0o077\);\n(\/\/.*\n)*loadTestStack\(\);/m);
+  });
+
+  // A later loosening (a chmod by hand, a checkout, a change that writes with a looser mode) shows on the next unit run.
+  // Skipped where no E2E run has made the directory (CI).
+  const authDir = fileURLToPath(new URL("../../playwright/.auth", import.meta.url));
+  it.skipIf(!existsSync(authDir))("playwright/.auth, where a run left it, is 0700 with every file 0600", () => {
+    expect(read("tests/e2e/harness.ts")).toContain('export const AUTH_DIR = "playwright/.auth";');
+    const dir = authDir;
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    const loose = readdirSync(dir, { withFileTypes: true }).filter((f) => f.isFile() && (statSync(join(dir, f.name)).mode & 0o777) !== 0o600);
+    expect(loose.map((f) => f.name)).toEqual([]);
   });
 
   it("Playwright's webServer builds with NEXT_DIST_DIR=.next-e2e and never reuses a server already on port 3000", () => {
@@ -325,5 +420,22 @@ describe("testStackDown: the stack must answer, before Playwright builds or list
   it("names each URL that does not answer, and scripts/test-stack.sh up", () => {
     const down = testStackDown({ CONVEX_SELF_HOSTED_URL: "http://127.0.0.1:9", LENDLOOP_N8N_URL: "http://127.0.0.1:9" });
     expect(down).toBe("the test stack does not answer at http://127.0.0.1:9/version http://127.0.0.1:9/healthz; run scripts/test-stack.sh up");
+  });
+});
+
+// automation.spec.ts adds a cleanup failure to the test's own error. V8 formats `stack` lazily, from the message as it is
+// at the first read, so the line must be added once, whether or not anything read the stack before.
+describe("appendToError", () => {
+  it.each([
+    ["unread", false],
+    ["already read", true],
+  ])("adds the line once to the message and once to the stack (stack %s)", (_case, readFirst) => {
+    const e = new Error("boom");
+    if (readFirst) void e.stack;
+    appendToError(e, "Also: the loan is left open");
+    expect(e.message).toBe("boom\nAlso: the loan is left open");
+    expect(e.stack!.split("\n").slice(0, 2)).toEqual(["Error: boom", "Also: the loan is left open"]);
+    expect(e.stack!.match(/Also:/g)).toHaveLength(1);
+    expect(e.stack).toContain("test-stack.test.ts"); // the frames are kept
   });
 });

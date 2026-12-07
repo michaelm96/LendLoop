@@ -7,7 +7,7 @@ import { test as base, errors, expect, type Page } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
 import { NOREPLY, addressesIn, clearMail, compose, convexData, convexImport, convexRun, mailStays, mailTo, message, n8nReady, outboxFor, restore, runOverdue, until, waitForMail, type Reminder } from "../integration/helpers";
-import { testStackProblem } from "../test-stack";
+import { appendToError, testStackProblem } from "../test-stack";
 import { convexAs, cspViolations, openApp, readRun, runUser, statePath, tokenOf, type Role } from "./harness";
 
 // `as(role, path)` opens the app in that user's saved session; every context closes after the test (as in flows.spec.ts).
@@ -263,9 +263,7 @@ test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests
       if (failure === undefined) throw new Error(leftover, { cause: e });
       if (!(failure instanceof Error)) throw new AggregateError([failure, e], leftover);
       // Once, in the message, and in the stack's copy of it, which is what the report prints.
-      const head = `${failure.name}: ${failure.message}`;
-      failure.message += `\nAlso: ${leftover}`;
-      if (failure.stack?.startsWith(head)) failure.stack = `${failure.name}: ${failure.message}${failure.stack.slice(head.length)}`;
+      appendToError(failure, `Also: ${leftover}`);
     }
   }
 });

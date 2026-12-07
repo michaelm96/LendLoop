@@ -3,6 +3,7 @@
 node_modules/
 .next/
 playwright-report/
+blob-report/
 test-results/
 .superpowers/
 

@@ -140,14 +140,25 @@ export async function assertTestStackUp(suite: string): Promise<void> {
   );
 }
 
-// Playwright's output directories and playwright/.auth, private: a kept trace (automation.spec.ts) is a 0644 zip holding
-// the run users' session cookies, and storageState writes the saved sessions 0644 too. A 0700 directory keeps them from
-// other local users. Created, or tightened if it exists, with every file already in it set to 0600. Global setup calls
-// it: Playwright removes the output directories just before global setup, so any earlier call would be undone.
+// Playwright's output directories, its html and blob reports' and playwright/.auth, private: a kept trace
+// (automation.spec.ts) is a zip holding the run users' session cookies, a report copies it, and playwright/.auth holds the
+// saved sessions. A 0700 directory keeps them from other local users. Created, or tightened if it exists (an earlier run or
+// checkout may have left it loose), with every regular file already in it set to 0600. Global setup calls it: Playwright
+// removes the output directories just before global setup, so any earlier call would be undone. The reporters recreate
+// their folders after it, which playwright.config.ts's umask covers.
 export function privateOutputDirs(dirs: Iterable<string>): void {
   for (const dir of new Set(dirs)) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
     for (const f of readdirSync(dir, { withFileTypes: true })) if (f.isFile()) chmodSync(join(dir, f.name), 0o600);
   }
+}
+
+// Adds a line to an error's message and to the stack's copy of it, once. V8 formats `stack` lazily, from the message as it
+// is at the first read: read before the change, or the line would show twice.
+export function appendToError(e: Error, line: string): void {
+  const stack = e.stack;
+  const head = `${e.name}: ${e.message}`;
+  e.message += `\n${line}`;
+  if (stack?.startsWith(head)) e.stack = `${e.name}: ${e.message}${stack.slice(head.length)}`;
 }

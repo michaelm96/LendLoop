@@ -10,7 +10,7 @@ import { deleteRunUsers } from "./global-teardown";
 import { AUTH_DIR, PROBE_PREFIX, ROLES, clerkApi, convexAs, newPassword, newSecret, openApp, readRun, signIn, statePath, tokenOf, writeRun, type Run } from "./harness";
 
 export default async function globalSetup(config: FullConfig): Promise<void> {
-  privateOutputDirs([...config.projects.map((p) => p.outputDir), AUTH_DIR]); // before any test writes a trace or a session
+  privateOutputDirs([...config.projects.map((p) => p.outputDir), "playwright-report", "blob-report", AUTH_DIR]); // before any test writes a trace or a session
   await assertTestStackUp("e2e"); // playwright.config.ts already refused anything but the test stack
   await clerkSetup({ publishableKey: process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, secretKey: process.env.CLERK_SECRET_KEY, dotenv: false });
   // Unique per run, so leftover Convex rows and tools from earlier runs can't collide with this one.
