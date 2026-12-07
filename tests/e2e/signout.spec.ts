@@ -111,8 +111,13 @@ test("signing out from the Sign out control clears site data and the page can't 
   await expectStorageCleared(page, storage);
   expect(await page.evaluate(() => localStorage.getItem("e2e-marker"))).toBeNull(); // and still gone on /, after Clerk loaded
   expect(await page.evaluate(() => caches.keys())).toEqual([]);
-  // Observed: single-session sign-out removes the session from the client, so Clerk reports "removed", not "ended".
-  expect((await clerkApi().sessions.getSession(sessionId)).status).toBe("removed");
+  // Observed: single-session sign-out removes the session from the client, so Clerk reports "removed", not "ended", or
+  // answers 404 once it has purged it (Clerk-side timing: 1 run in 4 on 2026-12-07, and before in task 2). Either way
+  // the session is gone; anything else fails.
+  const after = await clerkApi()
+    .sessions.getSession(sessionId)
+    .then((s) => s.status, (e: unknown) => ((e as { status?: number }).status === 404 ? "purged" : Promise.reject(e)));
+  expect(["removed", "purged"]).toContain(after);
   // Revoked (7.4.1): Clerk mints no new token for the session. Observed: 404 resource_not_found, "Session not found".
   // Residual: a token captured before sign-out stays valid until its exp, up to 60 s (spike P17).
   const refused = { status: 404, errors: [{ code: "resource_not_found" }] };
