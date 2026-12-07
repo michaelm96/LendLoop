@@ -97,7 +97,7 @@ describe("the session row", () => {
   });
 
   // Review M-2: a suspension's endSessionsOf runs in one transaction, so a user's open rows are capped.
-  it(`a user has at most ${OPEN_SESSIONS_MAX} open rows: a new sid at the cap ends the oldest, and endSessionsOf then writes ${OPEN_SESSIONS_MAX}`, async () => {
+  it(`a user has at most ${OPEN_SESSIONS_MAX} open rows: a new sid at the cap ends the oldest, here the least active too, and endSessionsOf then writes ${OPEN_SESSIONS_MAX}`, async () => {
     const t = makeT();
     const users = await seedUsers(t); // the owner's first open row: sess_owner, the oldest
     for (let i = 1; i < OPEN_SESSIONS_MAX; i++)
@@ -115,6 +115,25 @@ describe("the session row", () => {
     expect(await open()).toHaveLength(OPEN_SESSIONS_MAX);
     expect(await t.run((ctx) => endSessionsOf(ctx.db, users.owner, NOW + 2000))).toBe(OPEN_SESSIONS_MAX);
     expect(OPEN_SESSIONS_MAX).toBe(50);
+  });
+
+  // Review M-2: the row ended is the one least likely to be a device still in use, and the eviction is logged.
+  it("the cap ends the least recently active open row, not the oldest (the older of two on a tie), and logs session.evicted with the subject and sid", async () => {
+    const t = makeT();
+    const users = await seedUsers(t); // sess_owner, the oldest row, active at NOW
+    for (let i = 1; i < OPEN_SESSIONS_MAX; i++) {
+      const lastActiveAt = i === 20 || i === 30 ? NOW - 5000 : NOW - 1000; // 20 and 30 tie as the idlest; 20 is older
+      await t.run((ctx) => ctx.db.insert("sessions", { sid: `sess_owner_${i}`, userId: users.owner, firstSeenAt: NOW - 9000 + i, lastActiveAt }));
+    }
+    logs.length = 0;
+    vi.setSystemTime(NOW + 1000);
+    expect(await t.withIdentity({ ...IDENTITIES.owner, sid: "sess_owner_new" }).mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    const ended = (await sessions(t)).filter((r) => r.userId === users.owner && r.endedAt !== undefined);
+    expect(ended.map((r) => [r.sid, r.endedAt])).toEqual([["sess_owner_20", NOW + 1000]]);
+    const evicted = logs.filter((l) => l.event === "session.evicted");
+    expect(evicted).toEqual([expect.objectContaining({ level: "warn", subject: IDENTITIES.owner.subject, sid: "sess_owner_20", requestId: expect.any(String) })]);
+    // The same call's allow line shares its requestId.
+    expect(logs.find((l) => l.event === "authz.allow")?.requestId).toBe(evicted[0].requestId);
   });
 });
 

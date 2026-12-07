@@ -4,6 +4,7 @@ import { OPEN_SESSIONS_MAX } from "./lib/cascade";
 import { LIMITS } from "./lib/domain";
 import { toMe } from "./lib/dto";
 import { isRecipientAddress } from "./lib/email";
+import { log } from "./lib/log";
 import { AppError } from "./lib/errors";
 import { Denied, identityMutation, userQuery } from "./lib/functions";
 import { cleanText, hasLink } from "./lib/validation";
@@ -44,12 +45,17 @@ export const ensure = identityMutation({
       await db.patch(row._id, { lastActiveAt: now });
       return null;
     }
-    // A new sid: end the user's oldest open row if they are at the cap (lib/cascade.ts#OPEN_SESSIONS_MAX).
+    // A new sid: at the cap (lib/cascade.ts#OPEN_SESSIONS_MAX), end the user's least recently active open row, the
+    // oldest on a tie. Only Convex ends it: that device's Clerk session stays signed in (Layer 4 PR 2).
     const open = await db
       .query("sessions")
       .withIndex("by_user", (q) => q.eq("userId", userId).eq("endedAt", undefined))
       .take(OPEN_SESSIONS_MAX);
-    if (open.length === OPEN_SESSIONS_MAX) await db.patch(open[0]._id, { endedAt: now });
+    if (open.length === OPEN_SESSIONS_MAX) {
+      const idlest = open.reduce((a, b) => (b.lastActiveAt < a.lastActiveAt ? b : a));
+      await db.patch(idlest._id, { endedAt: now });
+      log("warn", "session.evicted", { requestId, subject: identity.subject, sid: idlest.sid });
+    }
     await db.insert("sessions", { sid, userId, firstSeenAt: now, lastActiveAt: now });
     return null;
   },
