@@ -2289,7 +2289,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "unverified",
     reason:
-      "leaveSession clears local, session and Cache Storage in our code, then /signed-out adds Clear-Site-Data (WebKit once skipped it): Sign out, other tab, ban, end with no tab open, server down; E2E in 3 browsers. Untested: expiry (same path; needs owner-approved Clerk change), cache directive; Layer 4.",
+      "leaveSession clears local, session, Cache Storage in our code, then /signed-out adds Clear-Site-Data (WebKit once skipped it): Sign out, other tab, ban, no tab open, /signed-out unreachable; E2E, 3 browsers. Untested: expiry (same path; needs owner-approved Clerk change), cache directive; Layer 4.",
     evidence: [
       "components/SessionEndWatcher.tsx#export async function leaveSession",
       "components/SignOut.tsx#await signOut(leaveSession);",
