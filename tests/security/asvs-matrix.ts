@@ -1242,7 +1242,7 @@ export const MATRIX: Record<string, Row> = {
       "convex/lib/cascade.ts#await endSessionsOf(db, u._id, c.now)",
       "tests/e2e/signout.spec.ts#Revoked (7.4.1): Clerk mints no new token for the session",
       "docs/spike/layer0-results.md#P17",
-      "docs/security/sessions.md#Only the app's Sign out control writes to the list",
+      "docs/security/sessions.md#Only the app's Sign out control and a suspension write to the list",
       "tests/integration/auth-probes.int.test.ts#sid is the Clerk session id and stays the same across a token refresh",
     ],
   },
@@ -1250,7 +1250,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "hosting",
     reason:
-      "Disabling: a suspension ends every Convex session at once and an admin's always bans in Clerk (a direct admin.suspendUser call lacks the server-minted assertion). Deleting a Clerk user removes its sessions (C1), but a token minted before works ≤60 s (P17); production note: Clerk events.",
+      "Disabling: a suspension ends every Convex session at once and an admin's also bans in Clerk, retried if that fails (a direct admin.suspendUser call lacks the assertion). Deleting a Clerk user removes its sessions (C1), but a token minted before works ≤60 s (P17); production note: Clerk events.",
     evidence: [
       "convex/lib/cascade.ts#await endSessionsOf(db, u._id, c.now)",
       "tests/convex/admin.test.ts#suspension ends every open session of the target",
@@ -1293,7 +1293,7 @@ export const MATRIX: Record<string, Row> = {
   "7.4.5": {
     status: "owned",
     reason:
-      "Covers ending an individual user's sessions: suspension (the Convex flag stops their tokens at once) plus the Clerk ban (revokes their sessions), by owner decision 2026-12-02; LendLoop has no all-users termination, and a direct admin.suspendUser call skips the ban (Layer 4).",
+      "Covers ending an individual user's sessions: suspension (the Convex flag stops their tokens at once) plus the Clerk ban (revokes their sessions), by owner decision 2026-12-02; LendLoop has no all-users termination; a direct admin.suspendUser call is refused (no server-minted assertion).",
     evidence: ["tasks/todo.md#Covered in Layer 1 by account suspension through the Clerk ban", "app/(signed-in)/admin/actions.ts#users.banUser", "tests/e2e/flows.spec.ts#suspension locks the user out"],
   },
   "7.5.1": {
@@ -1317,7 +1317,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Admin actions (suspend, remove a listing, Trusted Lender) need the admin role and an active session but no step-up: Clerk reverification plus a signed single-use assertion is Layer 4, and TOTP step-up is unproven (P6 covered only a password user).",
+      "Admin actions (suspend, remove a listing, Trusted Lender) need the admin role, an active session and a server-minted single-use assertion, but no step-up: Clerk reverification is Layer 4, and TOTP step-up is unproven (P6 covered only a password user).",
     evidence: ["tasks/todo.md#Admin step-up (Clerk reverification plus a signed single-use assertion)", "docs/spike/layer0-results.md#P6"],
   },
   "7.6.1": {
@@ -1353,7 +1353,7 @@ export const MATRIX: Record<string, Row> = {
   "8.1.3": {
     status: "owned",
     reason:
-      "authorization.md lists each contextual attribute in a security decision: the client address (the / limit), method and file extension, the token's iat, nbf and exp, its sts, sid once Layer 4 uses it, per-user call rates and the n8n envelope's time; no time of day, location or device.",
+      "authorization.md lists each contextual attribute in a security decision: the client address (the / limit), method and file extension, the token's iat, nbf and exp, its sts and sid (an ended session is refused), per-user call rates and the n8n envelope's time; no time of day, location or device.",
     evidence: ["docs/security/authorization.md#Contextual attributes", "proxy.ts#allow(clientIp(", "lib/publicLimit.ts#export function allow"],
   },
   "8.1.4": {
@@ -2287,18 +2287,22 @@ export const MATRIX: Record<string, Row> = {
   "14.2.8": { status: "N/A", reason: "LendLoop accepts no user-submitted file, so there is no file metadata to strip (V5 is N/A).", evidence: [] },
   "14.3.1": {
     status: "gap",
-    cause: "app",
+    cause: "unverified",
     reason:
-      "Every session end in an open tab (Sign out, another tab, a ban, the MFA-setup link) reaches /signed-out: Clear-Site-Data \"cache\", \"storage\" and a full load; storage and heap cleared in Chromium, Firefox and WebKit E2E. Not covered: expiry, no tab or server; cache effect; cross-site visits; Layer 4.",
+      "leaveSession clears local, session and Cache Storage in our code, then /signed-out adds Clear-Site-Data (WebKit once skipped it): Sign out, other tab, ban, end with no tab open, server down; E2E in 3 browsers. Untested: expiry (same path; needs owner-approved Clerk change), cache directive; Layer 4.",
     evidence: [
+      "components/SessionEndWatcher.tsx#export async function leaveSession",
+      "components/SignOut.tsx#await signOut(leaveSession);",
       "app/signed-out/route.ts#Clear-Site-Data",
-      "components/SessionEndWatcher.tsx#window.location.replace(\"/signed-out\")",
       "tests/e2e/signout.spec.ts#signing out from the Sign out control clears site data and the page can't come back",
+      "tests/e2e/signout.spec.ts#The server unreachable at sign-out (14.3.1)",
       "tests/e2e/signout.spec.ts#signing out in one tab sends the other tab to /signed-out with storage cleared",
       "tests/e2e/signout.spec.ts#a ban sends the signed-in tab to /signed-out within one token refresh",
-      "tests/e2e/signout.spec.ts#the MFA-setup page's sign-out link lands on /signed-out with storage cleared",
+      "tests/e2e/signout.spec.ts#a session that ended while no tab was open is cleared on the next load",
+      "tests/e2e/signout.spec.ts#a load signed in as a session other than the marker's clears storage once, and stays signed in",
       "tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data",
       "playwright.config.ts#testMatch: /signout\\.spec\\.ts/",
+      "docs/security/sessions.md#Who clears.",
       `${DC}#Client storage after a session ends (14.3.1)`,
     ],
   },

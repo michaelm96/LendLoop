@@ -26,6 +26,10 @@ test("the root layout mounts the session-end watcher inside ClerkProvider, with 
   const watcher = read("components/SessionEndWatcher.tsx");
   expect(watcher).toContain("useAuth({ treatPendingAsSignedOut: false })");
   expect(watcher).toContain('window.location.replace("/signed-out")');
+  // leaveSession clears storage in our own code before it navigates (WebKit once kept localStorage through /signed-out),
+  // and the Sign out control hands it to Clerk in place of Clerk's own navigation, so there is one /signed-out load.
+  expect(watcher).toMatch(/localStorage\.clear\(\);[\s\S]*caches\.delete[\s\S]*clearStorage\(\);[^\n]*\n\s*window\.location\.replace\("\/signed-out"\)/);
+  expect(read("components/SignOut.tsx")).toContain("await signOut(leaveSession);");
   expect(read("playwright.config.ts")).toContain(
     [
       "  projects: [",
@@ -35,4 +39,13 @@ test("the root layout mounts the session-end watcher inside ClerkProvider, with 
       "  ],",
     ].join("\n"),
   );
+});
+
+// Review M-6: app/layout.tsx turns Clerk's post-session-change router.refresh() off through an internal prop. The pin
+// above checks only our source; this checks the installed @clerk/nextjs still reads the prop and gates the refresh on it,
+// so a Clerk upgrade that renames or drops it fails here, not only in the Firefox and WebKit sign-out E2E.
+test("the installed @clerk/nextjs client ClerkProvider still gates router.refresh() on __internal_invokeMiddlewareOnAuthStateChange", () => {
+  const src = readFileSync(new URL("../../node_modules/@clerk/nextjs/dist/esm/app-router/client/ClerkProvider.js", import.meta.url), "utf8");
+  expect(src).toMatch(/const \{[^}]*\b__internal_invokeMiddlewareOnAuthStateChange = true\b[^}]*\} = props;/);
+  expect(src).toMatch(/window\.__internal_onAfterSetActive = \(\) => \{\s*if \(__internal_invokeMiddlewareOnAuthStateChange\) \{\s*return router\.refresh\(\);/);
 });

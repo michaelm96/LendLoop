@@ -1,8 +1,10 @@
 // Sign-out ends the session at Convex (ASVS 7.4.1) and clears client storage (ASVS 14.3.1). Every sign-out goes through
 // the app's Sign out control (components/SignOut.tsx): users.endSession first, so a token captured before sign-out is
-// refused at once, then Clerk's signOut to /signed-out. The user menu's own sign-out item is hidden, so it can't skip
-// endSession. /signed-out's Clear-Site-Data and full page load drop what the signed-in pages left in the browser, and
-// components/SessionEndWatcher.tsx sends a tab there whenever its session ends some other way. Tests run in file order.
+// refused at once, then Clerk's signOut, which calls leaveSession (components/SessionEndWatcher.tsx): it clears
+// localStorage, sessionStorage and Cache Storage in the app's own code, then loads /signed-out, whose Clear-Site-Data
+// and full page load are the second layer. The user menu's own sign-out item is hidden, so it can't skip endSession.
+// The watcher calls leaveSession whenever a tab's session ends some other way, or a load finds the marker of a session
+// that ended while no tab was open. Tests run in file order.
 // This file runs in Chromium, Firefox and WebKit (playwright.config.ts), each project with its own signout role.
 import { execFileSync } from "node:child_process";
 import { clerk } from "@clerk/testing/playwright";
@@ -47,7 +49,8 @@ function signedOutLoads(page: Page): Response[] {
 }
 
 // The page ended on / with Clerk signed out, after exactly one full load of /signed-out with its headers.
-async function expectSignedOutThrough(page: Page, loads: Response[], timeout?: number): Promise<void> {
+// signedIn "active": the session was another one's, so Clerk is still signed in on /.
+async function expectSignedOutThrough(page: Page, loads: Response[], timeout?: number, signedIn?: "active"): Promise<void> {
   await page.waitForURL((u) => u.pathname === "/", { timeout });
   await clerk.loaded({ page });
   // Filtered now, not in the listener: a redirect's redirectedTo() is set only once the next request starts.
@@ -57,7 +60,8 @@ async function expectSignedOutThrough(page: Page, loads: Response[], timeout?: n
   expect(res.status()).toBe(200);
   expect(await res.headerValue("clear-site-data")).toBe('"cache", "storage"');
   expect(await res.headerValue("cache-control")).toBe("no-store");
-  expect(await page.evaluate(() => window.Clerk.user)).toBeNull();
+  if (signedIn) await expect.poll(() => page.evaluate(() => window.Clerk.session?.status)).toBe("active");
+  else expect(await page.evaluate(() => window.Clerk.user)).toBeNull();
 }
 
 // The operator CLI, as global-setup.ts runs it: an args array, so no shell.
@@ -114,17 +118,15 @@ test("signing out from the Sign out control clears site data and the page can't 
   const refused = { status: 404, errors: [{ code: "resource_not_found" }] };
   await expect(clerkApi().sessions.getToken(sessionId)).rejects.toMatchObject(refused);
 
-  // Back: no signed-in page comes back. Observed (2026-12-07): Chromium and Firefox end on Clerk's hosted sign-in (inferred:
-  // back to /listings, whose fresh round trip to the server sends the signed-out browser there); WebKit cancels the back
-  // navigation and the page stays on /, signed out. Playwright runs Chromium without bfcache, and with no HTTP cache while routes are
-  // registered, so this says nothing about bfcache or the "cache" directive.
-  if (test.info().project.name === "webkit") {
-    await expect(page.goBack()).rejects.toThrow("Provisional navigation canceled");
-    expect(new URL(page.url()).pathname).toBe("/");
-  } else {
-    await page.goBack();
-    await page.waitForURL((u) => u.pathname === "/sign-in");
-  }
+  // Back: no signed-in page comes back. leaveSession replaced /listings' history entry with /signed-out, so Back goes to
+  // the entry before it, / signed out (observed in all three browsers, 2026-12-07). Before, Clerk's own push to
+  // /signed-out raced the watcher's replace, so Back landed on Clerk's sign-in or on / (the image run's Chromium timeout).
+  // Playwright runs Chromium without bfcache, and with no HTTP cache while routes are registered, so this says nothing
+  // about bfcache or the "cache" directive.
+  await page.goBack();
+  expect(new URL(page.url()).pathname).toBe("/");
+  await clerk.loaded({ page });
+  expect(await page.evaluate(() => window.Clerk.user)).toBeNull();
   await expect(page.getByRole("navigation", { name: "Main" })).toHaveCount(0);
   expect(await flushedCspViolations(page)).toEqual([]);
   await context.close();
@@ -161,9 +163,26 @@ test("signing back in after sign-out gives a working session", async ({ browser 
   await page.goto("/listings");
   await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
   const old = await freshToken(page);
+  await markStorage(page);
+  // control: the watcher keeps this session's id as the signed-in marker
+  expect(await page.evaluate(() => localStorage.getItem("lendloop-session"))).toBe(jwtClaims(old.jwt).sid);
+  await page.evaluate(async () => void (await (await caches.open("e2e")).put("/e2e-marker", new Response("1"))));
+
+  // The server unreachable at sign-out (14.3.1): leaveSession clears storage in the browser before it navigates, so it
+  // doesn't need /signed-out's response.
+  await page.route("**/signed-out", (r) => r.abort());
+  const failed = page.waitForEvent("requestfailed", (r) => new URL(r.url()).pathname === "/signed-out");
   await signOutButton(page).click();
-  await page.waitForURL((u) => u.pathname === "/");
-  await clerk.loaded({ page });
+  await failed;
+  await page.unroute("**/signed-out");
+  // Read from a same-origin page that runs none of the app's code (served by the test), so nothing else could have
+  // cleared it since.
+  const probe = await context.newPage();
+  await probe.route("**/e2e-probe", (r) => r.fulfill({ contentType: "text/html", body: "<!doctype html><title>probe</title>" }));
+  await probe.goto("/e2e-probe");
+  expect(await probe.evaluate(() => [localStorage.getItem("e2e-marker"), localStorage.getItem("lendloop-session")])).toEqual([null, null]);
+  expect(await probe.evaluate(() => caches.keys())).toEqual([]);
+  await probe.close();
 
   expect(await signIn(page, role())).toEqual({ ok: true, sessionStatus: "active", task: null });
   await page.goto("/listings");
@@ -273,6 +292,73 @@ test("the MFA-setup page's sign-out link lands on /signed-out with storage clear
   await context.close();
 });
 
+test("a session that ended while no tab was open is cleared on the next load", async ({ browser }) => {
+  test.setTimeout(90_000); // may wait for a fresh TOTP window
+  const context = await browser.newContext();
+  const storage = await signedOutStorage(context);
+  const page = await context.newPage();
+  expect(await signIn(page, role())).toEqual({ ok: true, sessionStatus: "active", task: null });
+  await page.goto("/listings");
+  await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
+  await page.evaluate(async () => {
+    localStorage.setItem("e2e-marker", "1");
+    await (await caches.open("e2e")).put("/e2e-marker", new Response("1"));
+  });
+  const sessionId = await page.evaluate(() => window.Clerk.session!.id);
+  await page.close(); // no tab open from here on
+
+  await clerkApi().sessions.revokeSession(sessionId);
+  // Its last session token stays valid for up to 60 s; drop it, as its expiry would, so the next load starts signed out
+  // and only the marker can send it to /signed-out (a load that starts signed in would be the watcher's other path).
+  await context.clearCookies({ name: /^__session/ });
+
+  const next = await context.newPage();
+  const loads = signedOutLoads(next);
+  await next.goto("/");
+  // The /signed-out document started (its init-script report), so the URL check below can't match the first /.
+  await expect.poll(() => storage.get(next)?.length ?? 0, { timeout: 15_000 }).toBeGreaterThan(0);
+  await expectSignedOutThrough(next, loads);
+  await expectStorageCleared(next, storage);
+  expect(await next.evaluate(() => [localStorage.getItem("e2e-marker"), localStorage.getItem("lendloop-session")])).toEqual([null, null]);
+  expect(await next.evaluate(() => caches.keys())).toEqual([]);
+  // Settled: no second trip to /signed-out once the marker is gone.
+  await next.waitForTimeout(2_000);
+  expect(loads.filter((r) => r.request().redirectedTo() === null)).toHaveLength(1);
+  expect(await flushedCspViolations(next)).toEqual([]);
+  await context.close();
+});
+
+test("a load signed in as a session other than the marker's clears storage once, and stays signed in", async ({ browser }) => {
+  const context = await browser.newContext({ storageState: statePath(role()) });
+  const storage = await signedOutStorage(context);
+  const page = await context.newPage();
+  await openApp(page, "/");
+  await expect.poll(() => page.evaluate(() => window.Clerk.session?.status)).toBe("active");
+  const sessionId = await page.evaluate(() => window.Clerk.session!.id);
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("lendloop-session"))).toBe(sessionId); // control
+  // What a browser holds after an earlier session ended with no tab open, and another sign-in happened on Clerk's page.
+  await page.evaluate(() => {
+    localStorage.setItem("lendloop-session", "sess_ended_earlier");
+    localStorage.setItem("e2e-marker", "1");
+  });
+
+  const loads = signedOutLoads(page);
+  await page.reload();
+  await expect.poll(() => storage.get(page)?.length ?? 0, { timeout: 15_000 }).toBeGreaterThan(0); // /signed-out started
+  await expectSignedOutThrough(page, loads, undefined, "active");
+  expect(await page.evaluate(() => localStorage.getItem("e2e-marker"))).toBeNull();
+  await expect.poll(() => storage.get(page)).toEqual([{ local: 0, session: 0 }]);
+  // The marker now names this session, so the next load stays put.
+  await expect.poll(() => page.evaluate(() => localStorage.getItem("lendloop-session"))).toBe(sessionId);
+  await page.reload();
+  await clerk.loaded({ page });
+  await page.waitForTimeout(2_000);
+  expect(loads.filter((r) => r.request().redirectedTo() === null)).toHaveLength(1);
+  expect(new URL(page.url()).pathname).toBe("/");
+  expect(await flushedCspViolations(page)).toEqual([]);
+  await context.close();
+});
+
 test("a visit to /signed-out while signed in does not sign the user out", async ({ browser }) => {
   const context = await browser.newContext({ storageState: statePath(role()) });
   const page = await context.newPage();
@@ -301,14 +387,18 @@ test("the suspended panel's Sign out also clears site data", async ({ browser })
     // The suspension ended this session in Convex (7.4.2): the open page is refused at once and asks to sign in again.
     await expect(page.getByRole("main").getByRole("alert")).toContainText("Please sign in again.");
     // Signing in again (the operator's suspension leaves Clerk alone) meets the suspension: the suspended panel.
-    const again = await (await browser.newContext()).newPage();
+    const againContext = await browser.newContext();
+    const storage = await signedOutStorage(againContext);
+    const again = await againContext.newPage();
     expect(await signIn(again, role())).toEqual({ ok: true, sessionStatus: "active", task: null });
     await again.goto("/tools");
     const loads = signedOutLoads(again);
     const alert = again.getByRole("main").getByRole("alert"); // not Next's route announcer, also an alert
     await expect(alert).toContainText("Your account is suspended.");
+    await markStorage(again);
     await alert.getByRole("button", { name: "Sign out" }).click();
     await expectSignedOutThrough(again, loads);
+    await expectStorageCleared(again, storage);
     expect(await flushedCspViolations(again)).toEqual([]);
     await again.context().close();
   } finally {
