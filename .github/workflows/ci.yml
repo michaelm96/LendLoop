@@ -57,8 +57,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22.23.5
-          # No npm cache: signatures and attestations are checked against what the registry serves now. A days-old
-          # cached copy failed `npm audit signatures` with EMISSINGSIGNATUREKEY on 2026-12-06 while a fresh fetch passed.
+          cache: npm
       # Fails on any high or critical advisory in the lockfile, dev dependencies included.
       - run: npm audit --audit-level=high
       # Install scripts are not needed to check registry signatures and provenance.
