@@ -458,7 +458,7 @@ Each plan is written against `master` after the previous PR merges, from the des
 |---|---|---|---|
 | 2 | "PR 2: sessions and admin" | `docs/superpowers/plans/YYYY-MM-DD-lendloop-layer4-pr2-sessions-admin.md` | PR 1b merged. The second-factor claim's dashboard change needs the owner's yes at that point. Carried from PR 1b (14.3.1, owner decision 2026-12-07): when Convex refuses a call because the session ended there while Clerk is still active, sign out and clear (`signOut(leaveSession)`), without signing out on a transient expired-token refusal; E2E: operator suspension, then the open tab's storage is empty. |
 | 3 | "PR 3: signing v2 and n8n" | `…-layer4-pr3-signing.md` | PR 2 merged (the assertion key joins rotation) |
-| 4 | "PR 4: logging and data" | `…-layer4-pr4-logging-data.md` | PR 3 merged |
+| 4 | "PR 4: logging and data" | `…-layer4-pr4-logging-data.md` | PR 3 merged. Carried from PR 1b (review M-1): retention deletes each sid's `endSession` rate-limit row with its session row; measure a 500-row sessions pass with limiter resets on the live backend first (a reverted attempt put 500 component calls in one transaction, unmeasured), and lower the step's batch if needed. |
 | 5 | "PR 5: protocol probes" | `…-layer4-pr5-probes.md` | PR 4 merged |
 | 6 | "PR 6: UI part 2" | `…-layer4-pr6-ui.md` | PR 5 merged (the owner moved it last, 2026-12-07) |
 

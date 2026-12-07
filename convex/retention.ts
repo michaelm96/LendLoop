@@ -19,8 +19,7 @@ import { log } from "./lib/log";
 import { RETENTION as R } from "./lib/retention";
 
 // `at` is the run's start time, which every cutoff is measured from; `now` is this step's own time, for what it writes.
-type Ctx = { db: DatabaseWriter; at: number; now: number; today: string; requestId: string; resetLimit: ResetLimit };
-type ResetLimit = (name: "endSession", key: string) => Promise<void>;
+type Ctx = { db: DatabaseWriter; at: number; now: number; today: string; requestId: string };
 
 async function drop(db: DatabaseWriter, rows: { _id: Id<TableNames> }[]): Promise<number> {
   for (const r of rows) await db.delete(r._id);
@@ -100,8 +99,7 @@ async function noOpenActivity(db: DatabaseWriter, u: Doc<"users">): Promise<bool
 //   tools             cursor read and write 2 + 1 page + 500 × (loan check + delete)              = 1,003 (1,004 after a reset)
 //   outbox            3 scans + 500 deletes                                                       =   503
 //   reminders, automationEvents, auditEvents: 1 scan + 500 deletes each                           =   501
-//   sessions          2 scans + 500 × (delete + the sid's endSession bucket: read and delete)    = 1,502 (above the
-//                     ~1,000 target, well under 4,096; the bucket would otherwise outlive the row, review M-1)
+//   sessions          2 scans + 500 deletes                                                       =   502
 //   users             cursor 2 + 1 page + 100 anonymized × (3 checks + patch) + 200 blocked × 3   = 1,003 (1,004 after a reset)
 //                     + one per listing soft-removed: stops once 100 are, so at most 99 + one user's own count (R65)
 // Tools run again only after a pass deleted a whole page (n === perTable, R75). A pass that meets a tool a loan still
@@ -158,18 +156,12 @@ const STEPS = {
   auditEvents: async ({ db, at }: Ctx) =>
     drop(db, await db.query("auditEvents").withIndex("by_at", (q) => q.lt("at", at - R.auditMs)).take(R.perTable)),
   // Ended 8 days ago, or idle past Clerk's session lifetime. gte(endedAt, 0) keeps open rows (endedAt unset sorts first)
-  // out of the ended range; a row in both ranges is gone from the second read, as this transaction deleted it. Each
-  // row's endSession rate-limit bucket (keyed by sid) goes with it, from either range: a refused endSession leaves a
-  // bucket on a row that then ages out idle.
-  sessions: async ({ db, at, resetLimit }: Ctx) => {
-    const dropSessions = async (rows: Doc<"sessions">[]) => {
-      for (const r of rows) await resetLimit("endSession", r.sid);
-      return drop(db, rows);
-    };
+  // out of the ended range; a row in both ranges is gone from the second read, as this transaction deleted it.
+  sessions: async ({ db, at }: Ctx) => {
     const ended = await db.query("sessions").withIndex("by_ended", (q) => q.gte("endedAt", 0).lt("endedAt", at - R.endedSessionMs)).take(R.perTable);
-    const n = await dropSessions(ended);
+    const n = await drop(db, ended);
     if (n === R.perTable) return n;
-    return n + (await dropSessions(await db.query("sessions").withIndex("by_last_active", (q) => q.lt("lastActiveAt", at - R.idleSessionMs)).take(R.perTable - n)));
+    return n + (await drop(db, await db.query("sessions").withIndex("by_last_active", (q) => q.lt("lastActiveAt", at - R.idleSessionMs)).take(R.perTable - n)));
   },
   // Inactive users. The range holds no anonymized row (by_anon_last_seen), so none is touched again.
   users: ({ db, at, now, today, requestId }: Ctx) => {
@@ -222,13 +214,13 @@ const vCounts = v.object({
   users: v.number(),
 });
 type Counts = Infer<typeof vCounts>;
-type SysCtx = { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string; resetLimit: ResetLimit };
+type SysCtx = { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string };
 
 async function advance(c: SysCtx, step: Step, counts: Counts, runId: string, at: number, pass: number): Promise<null> {
   // Never later than this step's own clock, so a hand-run step can't move a cutoff forward.
   let n: number;
   try {
-    n = await STEPS[step]({ db: c.db, at: Math.min(at, c.now), now: c.now, today: c.today, requestId: runId, resetLimit: c.resetLimit });
+    n = await STEPS[step]({ db: c.db, at: Math.min(at, c.now), now: c.now, today: c.today, requestId: runId });
   } catch (e) {
     // The wrapper logs the failure under this call's own requestId; this line also names the run (M4, ASVS 16.2.1).
     log("error", "retention.step_failed", { requestId: c.requestId, runId, step, errorName: e instanceof Error ? e.name : typeof e });
