@@ -159,7 +159,7 @@ export const MATRIX: Record<string, Row> = {
   "1.2.5": {
     status: "owned",
     reason:
-      "No LendLoop runtime code runs an OS command (Convex runs in isolates, the Next server spawns nothing), n8n's Code nodes may require only crypto, and the operator scripts take only fixed flags, matched literally, read .env and two env vars, pattern-check the keys and pipe Convex env values on stdin.",
+      "No LendLoop runtime code runs an OS command (Convex runs in isolates, the Next server spawns nothing), n8n's Code nodes may require only crypto, and the operator scripts take only fixed flags, matched literally, read files under secrets/, pattern-check the keys and pipe Convex env values on stdin.",
     evidence: [
       "infra/n8n/n8n-task-runners.json#\"NODE_FUNCTION_ALLOW_BUILTIN\": \"crypto\"",
       "tests/unit/workflow-exports.test.ts#every Code node is JavaScript and requires nothing but crypto",
@@ -617,7 +617,7 @@ export const MATRIX: Record<string, Row> = {
   "3.6.1": {
     status: "owned",
     reason:
-      "SRI isn't possible for Clerk's scripts (versions float; its SDK sets no integrity) or Cloudflare's challenge, so risky-components.md records a decision for each external resource; the CSP lets no external stylesheet or font load.",
+      "SRI isn't possible for Clerk's scripts (its SDK sets no integrity, even on the pinned versions) or Cloudflare's challenge, so risky-components.md records a decision for each external resource; the CSP lets no external stylesheet or font load.",
     evidence: [
       "docs/security/risky-components.md#External scripts without SRI",
       "lib/csp.ts#export function cspDirectives",
@@ -829,7 +829,7 @@ export const MATRIX: Record<string, Row> = {
     status: "inherited",
     reason:
       "Users change their password on Clerk's account page, which the user menu on every signed-in page opens ('Manage account'), and Clerk's prebuilt components put the change behind reverification (Clerk docs).",
-    evidence: [CLERK_USER_BUTTON, CLERK_REVERIFICATION, "app/(signed-in)/layout.tsx#<UserButton />"],
+    evidence: [CLERK_USER_BUTTON, CLERK_REVERIFICATION, "app/(signed-in)/layout.tsx#<UserButton appearance={userButtonAppearance} />"],
   },
   "6.2.3": {
     status: "gap",
@@ -1230,29 +1230,41 @@ export const MATRIX: Record<string, Row> = {
   },
   "7.4.1": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "Sign-out removes the Clerk session (tested), but a token captured before it stays valid at Convex up to 60 s (P17), with no list of ended sessions; sid reaches Convex and is stable across refresh (C1 probe), the key such a list needs (Layer 4); production note: a deny check fed by Clerk's events.",
+      "The app's Sign out ends the session at Convex (by sid): a token captured before it is refused at once (E2E 2026-12-07), as after a suspension. Ended elsewhere (Clerk account page, password change, deletion, Clerk-only ban), a captured token works ≤60 s (P17); production note: Clerk events.",
     evidence: [
+      "convex/lib/authz.ts#checkSession",
+      "convex/users.ts#export const endSession",
+      "components/SignOut.tsx#endSession()",
+      "tests/convex/sessions.test.ts#a query or mutation from an ended sid is refused UNAUTHENTICATED with reason session_ended",
+      "tests/e2e/signout.spec.ts#a token captured before sign-out is refused by Convex at once",
+      "convex/lib/cascade.ts#await endSessionsOf(db, u._id, c.now)",
       "tests/e2e/signout.spec.ts#Revoked (7.4.1): Clerk mints no new token for the session",
       "docs/spike/layer0-results.md#P17",
-      "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03",
+      "docs/security/sessions.md#Only the app's Sign out control and a suspension write to the list",
       "tests/integration/auth-probes.int.test.ts#sid is the Clerk session id and stays the same across a token refresh",
     ],
   },
   "7.4.2": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "Deleting a Clerk user removes its sessions (404s; C1 probe), but an earlier token works until exp: after anonymizeUser, functions needing a users row refuse it, yet users.ensure can reactivate the row (carry 38); disabling is tested, but a direct admin.suspendUser call skips the Clerk ban; Layer 4.",
+      "Disabling: a suspension ends every Convex session at once and an admin's also bans in Clerk, retried if that fails (a direct admin.suspendUser call lacks the assertion). Deleting a Clerk user removes its sessions (C1), but a token minted before works ≤60 s (P17); production note: Clerk events.",
     evidence: [
-      "convex/lib/authz.ts#assertNotSuspended",
-      "tests/convex/admin.test.ts#suspended user is refused on their very next call",
-      "app/(signed-in)/admin/actions.ts#users.banUser",
+      "convex/lib/cascade.ts#await endSessionsOf(db, u._id, c.now)",
+      "tests/convex/admin.test.ts#suspension ends every open session of the target",
+      "tests/convex/admin.test.ts#the operator's suspension ends the target's sessions too",
       "tests/e2e/flows.spec.ts#suspension locks the user out",
+      "app/(signed-in)/admin/actions.ts#users.banUser",
+      "convex/lib/functions.ts#async function spendAssertion",
+      "tests/convex/admin.test.ts#an admin mutation without a valid assertion is refused FORBIDDEN and audited",
+      "tests/convex/admin.test.ts#a replayed assertion is refused assertion_replayed",
+      "tests/e2e/flows.spec.ts#an admin calling admin.suspendUser straight from the browser is refused",
       "README.md#Delete the user in the Clerk dashboard first",
       "tests/integration/auth-probes.int.test.ts#deleting the Clerk user ends its session",
-      "convex/users.ts#is reactivated with fresh data",
+      "convex/users.ts#An operator's erasure",
+      "tests/convex/users.test.ts#ensure refuses a row",
       "docs/security/data-classification.md#An erasure race",
     ],
   },
@@ -1271,16 +1283,17 @@ export const MATRIX: Record<string, Row> = {
   "7.4.4": {
     status: "owned",
     reason:
-      "Every signed-in page carries Clerk's user menu with Sign out, in the layout's header outside EnsureUser, so it stays reachable while suspended or on an error; E2E signs out through it.",
+      "Every signed-in page carries the app's Sign out button in the layout's header, outside EnsureUser, so it stays reachable while suspended or on an error (the suspended panel has one too); E2E signs out through it.",
     evidence: [
       "app/(signed-in)/layout.tsx#sign-out stays reachable on every page",
-      "tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back",
+      "app/(signed-in)/layout.tsx#<SignOut />",
+      "tests/e2e/signout.spec.ts#signing out from the Sign out control clears site data and the page can't come back",
     ],
   },
   "7.4.5": {
     status: "owned",
     reason:
-      "Covers ending an individual user's sessions: suspension (the Convex flag stops their tokens at once) plus the Clerk ban (revokes their sessions), by owner decision 2026-12-02; LendLoop has no all-users termination, and a direct admin.suspendUser call skips the ban (Layer 4).",
+      "Covers ending an individual user's sessions: suspension (the Convex flag stops their tokens at once) plus the Clerk ban (revokes their sessions), by owner decision 2026-12-02; LendLoop has no all-users termination; a direct admin.suspendUser call is refused (no server-minted assertion).",
     evidence: ["tasks/todo.md#Covered in Layer 1 by account suspension through the Clerk ban", "app/(signed-in)/admin/actions.ts#users.banUser", "tests/e2e/flows.spec.ts#suspension locks the user out"],
   },
   "7.5.1": {
@@ -1304,7 +1317,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Admin actions (suspend, remove a listing, Trusted Lender) need the admin role and an active session but no step-up: Clerk reverification plus a signed single-use assertion is Layer 4, and TOTP step-up is unproven (P6 covered only a password user).",
+      "Admin actions (suspend, remove a listing, Trusted Lender) need the admin role, an active session and a server-minted single-use assertion, but no step-up: Clerk reverification is Layer 4, and TOTP step-up is unproven (P6 covered only a password user).",
     evidence: ["tasks/todo.md#Admin step-up (Clerk reverification plus a signed single-use assertion)", "docs/spike/layer0-results.md#P6"],
   },
   "7.6.1": {
@@ -1340,7 +1353,7 @@ export const MATRIX: Record<string, Row> = {
   "8.1.3": {
     status: "owned",
     reason:
-      "authorization.md lists each contextual attribute in a security decision: the client address (the / limit), method and file extension, the token's iat, nbf and exp, its sts, sid once Layer 4 uses it, per-user call rates and the n8n envelope's time; no time of day, location or device.",
+      "authorization.md lists each contextual attribute in a security decision: the client address (the / limit), method and file extension, the token's iat, nbf and exp, its sts and sid (an ended session is refused), per-user call rates and the n8n envelope's time; no time of day, location or device.",
     evidence: ["docs/security/authorization.md#Contextual attributes", "proxy.ts#allow(clientIp(", "lib/publicLimit.ts#export function allow"],
   },
   "8.1.4": {
@@ -1624,12 +1637,13 @@ export const MATRIX: Record<string, Row> = {
   // document backs them, so no inherited row rests on them, and an undocumented platform internal is "inherited, unverified".
   "11.1.1": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "secrets-and-rotation.md's key management policy takes each LendLoop key through NIST SP 800-57's lifecycle, generation to destruction, and names its holders, but the host's .env is a third holder of every shared secret (the HMAC keys after setup, compose's at each start); Layer 4, production note.",
+      "secrets-and-rotation.md runs each key through SP 800-57's lifecycle and names its holders; the HMAC keys leave the host after setup, so only Convex and n8n hold them, but the host is a third holder of compose's shared secrets (the secrets/ files, plus redundant compose.env copies); production note.",
     evidence: [
       `${SECRETS}#runs its own keys through the key lifecycle of`,
-      `${SECRETS}#That copy goes past ASVS's limit.`,
+      "tests/unit/env-split.test.ts#setup-automation removes the HMAC keys from the host after installing them on the dev stack, and keeps them on the test stack",
+      "tests/unit/env-split.test.ts#re-running setup on the dev stack with no keys on the host generates a fresh pair and installs it on both sides in the same run",
       `${SECRETS}#four of them as the files compose hands n8n, its runners and Postgres; both are holders`,
       `${SECRETS}#This is the cut-over the scripts allow today`,
       "https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final",
@@ -1978,15 +1992,15 @@ export const MATRIX: Record<string, Row> = {
   "13.1.4": {
     status: "owned",
     reason:
-      "secrets-and-rotation.md names each secret LendLoop's security depends on, with its purpose, store, readers and leak impact, and sets a rotation schedule weighted by that impact (shortest for the HMAC keys, held in three places).",
-    evidence: [`${SECRETS}#Recommended for production; the production note repeats it.`, `${SECRETS}#Each is held in three places`],
+      "secrets-and-rotation.md names each secret LendLoop's security depends on, with its purpose, store, readers and leak impact, and sets a rotation schedule weighted by that impact (shortest for the HMAC keys, held in two places).",
+    evidence: [`${SECRETS}#Recommended for production; the production note repeats it.`, `${SECRETS}#Each is held in two places`],
   },
   "13.2.1": {
     status: "gap",
     cause: "app",
     reason:
       "Next.js calls Convex with the user's own short-lived JWT and Convex and n8n sign each request with a fresh nonce, but on unchanging keys, and the Postgres password, runner token, Clerk secret key and admin key are static (Mailpit takes none); Layer 4 (key rotation), production note.",
-    evidence: ["app/(signed-in)/admin/actions.ts#{ token }", "convex/lib/signing.ts#export async function verifySignature", KEY_ROTATION],
+    evidence: ["app/(signed-in)/admin/actions.ts#convexServerOptions(token)", "convex/lib/signing.ts#export async function verifySignature", KEY_ROTATION],
   },
   "13.2.2": {
     status: "gap",
@@ -2051,9 +2065,9 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "hosting",
     reason:
-      "Secrets sit in .env (mode 600), .env.local, the Convex env and n8n's encrypted credentials, never in source (tests and gitleaks check), but no vault or HSM creates, guards or destroys them, on spec §7's known-gaps list for the production note.",
+      "Secrets sit in secrets/ (env files at mode 600 in a 700 directory), .env.local, the Convex env and n8n's encrypted credentials, never in source (tests and gitleaks check), but no vault or HSM creates, guards or destroys them, on spec §7's known-gaps list for the production note.",
     evidence: [
-      "scripts/gen-secrets.sh#chmod 600 .env",
+      'scripts/gen-secrets.sh#chmod 600 "$env"',
       "tests/unit/workflow-exports.test.ts#no hmacSecret or password key holds a value",
       `${SECRETS}#No secrets manager or hardware module creates, guards or destroys them`,
       `${SPEC}#13.3.1 (vault)`,
@@ -2061,15 +2075,18 @@ export const MATRIX: Record<string, Row> = {
   },
   "13.3.2": {
     status: "gap",
-    cause: "app",
+    cause: "vendor",
     reason:
-      "Containers get only the secrets they name (files for n8n, its runners and Postgres), but Next.js loads compose's .env too, so locally its server holds INSTANCE_SECRET, both HMAC keys, N8N_ENCRYPTION_KEY and the Postgres passwords; Convex's functions read every env var; Layer 4, production note.",
+      "Containers get only the secrets they name; compose's values and the admin key sit in secrets/ (700; env files 600, 4 secret files 644), not a file Next.js loads; but Convex's backend takes INSTANCE_SECRET as an env var, its functions read all env vars, one host file holds compose's; production note.",
     evidence: [
+      "tests/unit/env-split.test.ts#no compose secret name appears in any file Next.js loads",
+      'scripts/gen-secrets.sh#chmod 644 "$file"',
+      "tests/unit/env-split.test.ts#gen-secrets writes secrets/compose.env and secrets/convex-admin.env at mode 600",
       "docker-compose.yml#N8N_ENCRYPTION_KEY_FILE: /run/secrets/n8n-encryption-key",
       `${C6_PINS}#compose secret files (13.3.2)`,
       "tests/unit/migrate-c6.test.ts#--add-missing on a C6 stack writes each secret file byte-for-byte from .env",
       "scripts/gen-secrets.sh#chmod 600 .env.local",
-      "tests/unit/migrate-c6.test.ts#on a fresh checkout writes .env, with the layout marker, the secret files and their marker, and .env.local at mode 600",
+      "tests/unit/migrate-c6.test.ts#on a fresh checkout writes secrets/compose.env, with the layout marker, the secret files and their marker, and .env.local at mode 600",
       "docker-compose.yml#N8N_BLOCK_ENV_ACCESS_IN_NODE: \"true\"",
       "tests/unit/compose-retention.test.ts#Code nodes cannot read the container's environment",
       OBSERVED_C6B,
@@ -2092,28 +2109,30 @@ export const MATRIX: Record<string, Row> = {
     evidence: [`${SECRETS}#So a new key reuses the old key ID, and the two can never be valid at once.`, KEY_ROTATION],
   },
   "13.4.1": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      ".git is never served (next dev gave 404); Convex gets bundled functions only; the app image holds only Next's build output, no .git or sources, but its / answers 500 (server-side Convex URL built in as 127.0.0.1:3210), so the app runs from the checkout, which it can read; Layer 4, production note.",
+      "The production path is the app image: its final stage holds only Next's build output, no .git or sources (pinned), and serves the app (full E2E suite against it, 2026-12-07: 99 passed, 1 skipped). Convex gets bundled functions only; .git is never served (next dev gave 404).",
     evidence: [
       OBSERVED,
-      "README.md#which inside the container is the container itself, so",
       "Dockerfile#COPY --from=build /app/.next/standalone ./",
-      "tests/unit/dockerfile.test.ts#passes every check: pinned bases, public build arguments only, final stage of build output, non-root",
-      "README.md#npm run build && npm run start",
+      "tests/unit/dockerfile.test.ts#passes every check: pinned bases, public build arguments only, final stage of build output without npm, corepack or yarn, non-root",
+      "docker-compose.yml#CONVEX_SERVER_URL=http://convex-backend",
+      "tests/unit/convex-server.test.ts#no server file calls fetchQuery or fetchMutation without convexServerOptions",
+      "docs/production-note.md#The full E2E suite passed against the image on the test stack on 2026-12-07: 99 passed, 1 skipped",
     ],
   },
   "13.4.2": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "The README runs next start, whose error responses carry no stack and whose pages no dev overlay (E2E tested), Convex redacts errors to clients (REDACT_LOGS_TO_CLIENT) and n8n's diagnostics are off, but production modes (the Next host, Convex's hosted service) are hosting settings; production note.",
+      "The app image (production path) runs Next with NODE_ENV=production; it and next start send errors with no stack and pages with no dev overlay (E2E tested on both). Convex redacts client errors and n8n's diagnostics are off; hosted Next and Convex modes are hosting settings; production note.",
     evidence: [
+      "Dockerfile#ENV NODE_ENV=production",
       "docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"",
       "docker-compose.yml#N8N_DIAGNOSTICS_ENABLED: \"false\"",
       "README.md#npm run build && npm run start",
       "tests/e2e/headers.spec.ts#error responses show no stack and no dev overlay",
+      "README.md#PLAYWRIGHT_BASE_URL=http://127.0.0.1:13000 npm run test:e2e",
     ],
   },
   "13.4.3": {
@@ -2153,7 +2172,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Next.js gives every page its version (16.4.6) as window.next.version, which no setting removes, and n8n's editor page names n8n@3.4.1 (localhost only); Mailpit's version now needs its login (seen on a C6 stack); production note (a vendor shortfall for Next; keep n8n off public networks).",
+      "Next.js gives every page its version (16.4.6) as window.next.version, which no setting removes, and n8n's editor page names its version (localhost only); Mailpit's version now needs its login (seen on a C6 stack); production note (a vendor shortfall for Next; keep n8n off public networks).",
     evidence: [
       "node_modules/next/dist/client/app-bootstrap.js#const version = \"16.4.6\"",
       "next.config.ts#poweredByHeader: false",
@@ -2194,7 +2213,7 @@ export const MATRIX: Record<string, Row> = {
       "LendLoop sends tokens and personal data only in headers and bodies (Convex auth, signed POST bodies, a query-free webhook URL), but Clerk's handshake redirect puts the session token, and on dev the dev-browser token, in a URL query (installed source); production note.",
     evidence: [
       "convex/lib/outbox.ts#export function webhookUrl",
-      "app/(signed-in)/admin/actions.ts#{ token }",
+      "app/(signed-in)/admin/actions.ts#convexServerOptions(token)",
       "node_modules/@clerk/backend/dist/chunk-IC2F3MMT.mjs#url.searchParams.append(constants.QueryParameters.Session, this.authenticateContext.sessionToken);",
       `${DC}#Tokens in URLs, from installed source.`,
     ],
@@ -2270,12 +2289,22 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Menu and suspended-panel sign-outs reach /signed-out: Clear-Site-Data \"cache\", \"storage\" and a full load (storage, heap cleared in Chromium E2E, menu path). Not covered: expiry, ban, no server; MFA-setup link; other tabs; cache effect; other browsers; cross-site visits clear storage only; Layer 4.",
+      "A Convex-only end (CLI suspension, 50-row cap, admin suspension whose Clerk ban failed) leaves the open tab's storage on \"Please sign in again\", even after reload: fix in Layer 4 PR 2. No tab open: cleared on next load. WebKit skipped Clear-Site-Data in 2+ runs. Untested: expiry, cache directive.",
     evidence: [
+      "components/SessionEndWatcher.tsx#export async function leaveSession",
+      "components/SignOut.tsx#await signOut(leaveSession);",
       "app/signed-out/route.ts#Clear-Site-Data",
-      "tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back",
+      "tests/e2e/signout.spec.ts#signing out from the Sign out control clears site data and the page can't come back",
+      "tests/e2e/signout.spec.ts#The server unreachable at sign-out (14.3.1)",
+      "tests/e2e/signout.spec.ts#signing out in one tab sends the other tab to /signed-out with storage cleared",
+      "tests/e2e/signout.spec.ts#a ban sends the signed-in tab to /signed-out within one token refresh",
+      "tests/e2e/signout.spec.ts#a session that ended while no tab was open is cleared on the next load",
+      "tests/e2e/signout.spec.ts#a load signed in as a session other than the marker's clears storage once, and stays signed in",
       "tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data",
+      "playwright.config.ts#testMatch: /signout\\.spec\\.ts/",
+      "docs/security/sessions.md#Who clears.",
       `${DC}#Client storage after a session ends (14.3.1)`,
+      `${DC}#A session ended at Convex only`,
     ],
   },
   "14.3.2": {
@@ -2313,11 +2342,15 @@ export const MATRIX: Record<string, Row> = {
     evidence: [`${RISKY}#Update and remediation time frames`, ".github/workflows/ci.yml#npm audit --audit-level=high"],
   },
   "15.1.2": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "package-lock.json pins all 540 npm packages with integrity hashes, all from registry.npmjs.org, and compose pins each image by digest, but no SBOM lists what the images bundle; tracked in Layer 4 (SBOM).",
-    evidence: ["package-lock.json", `${RISKY}#All 540 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
+      "Every CI run makes a CycloneDX SBOM with Syft of the lockfile (540 packages, integrity-hashed, all from registry.npmjs.org), every digest-pinned image and the pinned Clerk script packages, kept as the run's artifact; a test holds the job's image list to compose and the Dockerfile.",
+    evidence: [
+      ".github/workflows/ci.yml#supply-chain:",
+      "tests/unit/advisory-gate.test.ts#scans every image docker-compose.yml runs and every base image the Dockerfile builds from, and no other",
+      `${RISKY}#All 540 packages in`,
+      `${RISKY}#Observed (2026-12-06)`,
+    ],
   },
   "15.1.3": {
     status: "gap",
@@ -2347,8 +2380,28 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "npm audit finds no advisory in the lockfile (none at any severity on 2026-12-03; CI fails on high, weekly too), but no image or the unpinned Clerk script is ever scanned, so whether they meet the time frames is unknown; Layer 4 (image scanning).",
-    evidence: [`${RISKY}#reported 0 vulnerabilities at every severity`, ".github/workflows/ci.yml#npm audit --audit-level=high", `${RISKY}#no image was scanned for known vulnerabilities`],
+      "Policy exceptions: 882 of 1,105 (7 Critical, 288 High, 400 Medium, 68 Low, 119 Negligible; 189 Critical/High fixed upstream, not in our pins), until 2026-12-27 (Critical, High), 2027-01-03 (Medium), 2027-01-05 (Low, Negligible). Open (Layer 4): ws (owner kept n8n 3.4.4). CI isn't enforced.",
+    evidence: [
+      ".github/workflows/ci.yml#node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json",
+      "tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails",
+      "tests/unit/advisory-gate.test.ts#an expired exception fails; an unexpired one passes",
+      "tests/unit/advisory-gate.test.ts#an exception more than 30 days out is malformed",
+      "tests/unit/advisory-gate.test.ts#a re-rate upward fails, naming both",
+      "tests/unit/advisory-gate.test.ts#15.2.1's reason gives the ledger's exception counts",
+      "tests/unit/advisory-gate.test.ts#an image SBOM without an operating-system component",
+      "tests/unit/advisory-gate.test.ts#every Syft and Grype line, and every loop over what they scan",
+      "tests/unit/advisory-gate.test.ts#the app image's runtime stage holds no npm, corepack or yarn",
+      "tests/unit/dockerfile.test.ts#started as node with no shell",
+      `${RISKY}#A component with no fix in time`,
+      "tests/unit/advisory-gate.test.ts#an image whose SBOM came back empty fails the run",
+      "tests/unit/advisory-gate.test.ts#a report whose database was built more than 7 days before today fails",
+      "tests/unit/advisory-gate.test.ts#next.config.ts sets both names from that file",
+      `${RISKY}#Detection, on every CI run`,
+      `${RISKY}#Observed (2026-12-06)`,
+      `${RISKY}#Observed (2026-12-07)`,
+      ".github/workflows/ci.yml#npm audit --audit-level=high",
+      "README.md#CI results are not enforced",
+    ],
   },
   "15.2.2": {
     status: "gap",
@@ -2379,17 +2432,21 @@ export const MATRIX: Record<string, Row> = {
     ],
   },
   "15.2.4": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      "All 540 npm packages resolve to registry.npmjs.org with integrity hashes, CI checks registry signatures and no internal package name exists to confuse, but what the images bundle, pinned only by image digest, was never inventoried; Layer 4 (SBOM).",
-    evidence: [".github/workflows/ci.yml#npm audit signatures", `${RISKY}#All 540 packages in`, "tasks/todo.md#osv-scanner, an SBOM"],
+      "All 540 npm packages resolve to registry.npmjs.org with integrity hashes, CI checks registry signatures, no internal package name exists to confuse, every image is pinned by digest to its publisher's registry, and CI inventories each image's contents (SBOM).",
+    evidence: [
+      ".github/workflows/ci.yml#npm audit signatures",
+      `${RISKY}#All 540 packages in`,
+      ".github/workflows/ci.yml#SBOM of each pinned image",
+      "tests/unit/advisory-gate.test.ts#scans every image docker-compose.yml runs and every base image the Dockerfile builds from, and no other",
+    ],
   },
   "15.2.5": {
     status: "gap",
-    cause: "app",
+    cause: "vendor",
     reason:
-      "Code nodes run in a runner container (no env, only crypto, no eval); it, n8n, Postgres and Mailpit have no route out; n8n's DB role isn't a superuser (pinned; seen on C6b), but the admin key runs anything, and .env.local hands it to the Next.js server, where any package can read it; production note.",
+      "Code nodes run in a runner container (no env, only crypto, no eval); it, n8n, Postgres and Mailpit have no route out; n8n's DB role isn't a superuser; only the Convex CLI gets the admin key (scripts/convex.sh), never Next.js; but that key runs any function, by Convex's design; production note.",
     evidence: [
       "docker-compose.yml#N8N_RUNNERS_MODE: external",
       "infra/n8n/n8n-task-runners.json#--disallow-code-generation-from-strings",
@@ -2399,7 +2456,9 @@ export const MATRIX: Record<string, Row> = {
       OBSERVED_C6,
       OBSERVED_C6B,
       `${RISKY}#so the audit table is append-only to LendLoop's code but not to the key's holder`,
-      ".env.local.example#CONVEX_SELF_HOSTED_ADMIN_KEY=",
+      "tests/unit/env-split.test.ts#every script that runs npx convex loads secrets/convex-admin.env",
+      "tests/unit/env-split.test.ts#no compose secret name appears in any file Next.js loads",
+      "scripts/convex.sh#never from .env.local, which Next.js loads",
     ],
   },
   "15.3.1": {
@@ -2569,8 +2628,8 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Convex logs each call's token outcome (missing, invalid or pending is an authz.deny) and audits a first sign-in, but sign-in happens at Clerk, whose logging of successes, failures and factors was not checked (inherited, unverified); Layer 4.",
-    evidence: ["convex/lib/functions.ts#reason: \"session_pending\"", "convex/users.ts#user.first_seen"],
+      "Convex logs each call's token outcome (missing, invalid, pending, without a sid or from an ended session is an authz.deny) and audits a first sign-in, but sign-in happens at Clerk, whose logging of successes, failures and factors was not checked (inherited, unverified); Layer 4.",
+    evidence: ["convex/lib/authz.ts#new SessionError(identity.subject, \"session_pending\")", "convex/lib/functions.ts#reason: e.reason", "convex/users.ts#user.first_seen"],
   },
   "16.3.2": {
     status: "gap",

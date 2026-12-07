@@ -6,7 +6,8 @@
 import { test as base, errors, expect, type Page } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import { addDays } from "../../convex/lib/dates";
-import { NOREPLY, addressesIn, clearMail, compose, mailStays, mailTo, message, n8nReady, outboxFor, restore, until, waitForMail } from "../integration/helpers";
+import { NOREPLY, addressesIn, clearMail, compose, convexData, convexImport, convexRun, mailStays, mailTo, message, n8nReady, outboxFor, restore, runOverdue, until, waitForMail, type Reminder } from "../integration/helpers";
+import { appendToError, testStackProblem } from "../test-stack";
 import { convexAs, cspViolations, openApp, readRun, runUser, statePath, tokenOf, type Role } from "./harness";
 
 // `as(role, path)` opens the app in that user's saved session; every context closes after the test (as in flows.spec.ts).
@@ -24,6 +25,12 @@ const test = base.extend<{ as: (role: Role, path?: string) => Promise<Page> }>({
     expect(opened.flatMap(cspViolations)).toEqual([]); // the CSP guard in openApp
   },
 });
+
+// A failed test keeps its trace in test-results/ (gitignored): the reminder-line flake has no known cause yet. Only this
+// spec, which types dates and tool names, never a password or a code (the global config sets no trace). The trace still
+// holds the run users' Clerk session cookies, the Clerk testing token and Convex auth JWTs: global setup makes
+// test-results/ 0700 (privateOutputDirs), and teardown deletes the users.
+test.use({ trace: "retain-on-failure" });
 
 const LENDER = "notify-lender";
 const BORROWER = "notify-borrower";
@@ -203,4 +210,60 @@ test("n8n stopped when the request is made: the request succeeds at once, and ex
   const [loan] = await myLoans(borrowerPage, tool);
   expect((await delivered(loan.id, "request_created")).attempts).toBeGreaterThanOrEqual(2);
   await mailStays(lender.email, tool.name, 1, 10_000);
+});
+
+test(`an overdue loan's borrower sees "Reminder sent to borrower" on My requests after the overdue workflow runs`, async ({ as }) => {
+  // This test imports a loan and runs n8n: never on the dev stack (playwright.config.ts already refused it; checked again).
+  expect(testStackProblem(process.env, true)).toBeNull();
+  // Poll bounds: runOverdue 240 s (its CLI timeout) + rowShows 47 s = 287 s; plus 50 s for the CLI import and reads, the
+  // UI and the hooks = 337 s.
+  test.setTimeout(340_000);
+  const [lenderId, borrowerId] = [runUser(LENDER).convexId, runUser(BORROWER).convexId];
+  if (lenderId === undefined || borrowerId === undefined) throw new Error("global-setup recorded no Convex id for the notify users");
+  const tool = await lenderTool(await as(LENDER), "Notify Overdue Jack");
+  const borrowerPage = await as(BORROWER);
+  // Everything from the import on is inside the try, so the loan is closed on any failure (intermittent failure: a failure
+  // between the import and the try left an open overdue loan, reminded daily). The finally finds it by tool, as the
+  // failure may be the read that would have named it.
+  let failure: unknown;
+  try {
+    // Overdue the way tests/integration/automation.int.test.ts makes it (seedOverdueLoan): an approved loan that ended two
+    // days ago (Convex's today), imported with the test stack's admin key; here between this run's real users, so the
+    // borrower can see it.
+    convexImport("loans", [
+      { toolId: tool.id, lenderId, borrowerId, startDate: addDays(tool.today, -4), endDate: addDays(tool.today, -2), status: "approved", decidedAt: Date.now(), version: 2 },
+    ]);
+    const [loan] = await myLoans(borrowerPage, tool);
+    if (loan === undefined) throw new Error("the imported loan is not in the borrower's requests");
+    // Control: the row is there and has no reminder line until the run below.
+    await borrowerPage.goto("/requests");
+    const row = borrowerPage.getByRole("main").getByRole("listitem").filter({ hasText: tool.name });
+    await expect(row).toHaveCount(1);
+    await expect(row).not.toContainText("Reminder sent to borrower");
+    const run = runOverdue(); // the real lendloopOverdue1, through its Manual Trigger
+    expect([run.exitCode, run.status, run.execution, run.errorRuns]).toEqual([0, "success", undefined, []]);
+    expect(run.list?.loans.map((l) => l.loanId)).toContain(loan.id);
+    // The send reached Convex as sent before the page is asked (intermittent failure: a failed send only timed out the
+    // UI wait below). A failed or stuck one fails here, naming its status.
+    const forDate = run.list!.forDate;
+    const reminders = convexData<Reminder>("reminders").filter((r) => r.loanId === loan.id && r.forDate === forDate);
+    expect(reminders.map((r) => r.status), `the reminders row for the loan on ${forDate}`).toEqual(["sent"]);
+    await rowShows(borrowerPage, "/requests", tool, "Reminder sent to borrower");
+  } catch (e) {
+    failure = e;
+    throw e;
+  } finally {
+    // Left open, this stack would remind it daily. A cleanup failure never replaces the test's own error: it is added to
+    // it, naming the tool whose loan is left open, so the leftover is in the report either way.
+    try {
+      for (const l of convexData<{ _id: string; toolId: string; status: string }>("loans").filter((l) => l.toolId === tool.id && l.status === "approved"))
+        convexRun("internal/admin:closeLoan", { loanId: l._id, outcome: "returned" });
+    } catch (e) {
+      const leftover = `could not close the overdue loan of "${tool.name}" (close it by hand: internal/admin:closeLoan): ${(e as Error).message}`;
+      if (failure === undefined) throw new Error(leftover, { cause: e });
+      if (!(failure instanceof Error)) throw new AggregateError([failure, e], leftover);
+      // Once, in the message, and in the stack's copy of it, which is what the report prints.
+      appendToError(failure, `Also: ${leftover}`);
+    }
+  }
 });

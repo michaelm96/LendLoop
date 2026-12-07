@@ -3,6 +3,7 @@
 node_modules/
 .next/
 playwright-report/
+blob-report/
 test-results/
 .superpowers/
 
@@ -24,5 +25,10 @@ playwright/.auth/
 # pg_dump backups (scripts/migrate-c6.sh): they hold n8n credentials and run data
 backups/
 
-# compose secret files (scripts/gen-secrets.sh): copies of .env values
+# compose's values (compose.env), the Convex admin key (convex-admin.env) and the compose secret files
+# (scripts/gen-secrets.sh, scripts/migrate-env-split.sh)
 /secrets/
+
+# the test stack (scripts/test-stack.sh): the same files for it, and E2E's build (.env.test* is covered by .env*)
+/secrets-test/
+/.next-e2e/

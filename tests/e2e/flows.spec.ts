@@ -10,7 +10,8 @@ import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
 import { convexImport } from "../integration/helpers";
-import { clerkApi, convexAs, cspViolations, deniedCode, openApp, readRun, runUser, signIn, statePath, tokenOf, totp, type Role } from "./harness";
+import { TEST_STACK } from "../test-stack";
+import { appOrigin, clerkApi, convexAs, cspViolations, deniedCode, openApp, readRun, runUser, signIn, statePath, tokenOf, totp, type Role } from "./harness";
 
 // `as(role, path)` opens the app in that user's saved session (`null`: signed out); every context closes after the test.
 const test = base.extend<{ as: (role: Role | null, path?: string) => Promise<Page> }>({
@@ -55,10 +56,9 @@ test("public page shows tool name and category but not the owner", async ({ as, 
   await form.getByRole("button", { name: "Add listing" }).click();
   await expect(form.getByRole("status")).toHaveText("Listing added.");
 
-  // Through the user menu: sign-out ends on a full page load (/signed-out, then /), which would destroy the
-  // page.evaluate that clerk.signOut runs in.
-  await page.locator(".cl-userButtonTrigger").click();
-  await page.locator(".cl-userButtonPopoverActionButton__signOut").click();
+  // Through the app's Sign out control (the user menu's own sign-out item is hidden: it would skip users.endSession).
+  // Sign-out ends on a full page load (/signed-out, then /), which would destroy a page.evaluate running clerk.signOut.
+  await page.getByRole("banner").getByRole("button", { name: "Sign out" }).click();
   await page.waitForURL((u) => u.pathname === "/");
   await clerk.loaded({ page });
   expect(await page.evaluate(() => window.Clerk.user)).toBeNull();
@@ -163,8 +163,9 @@ test("suspension locks the user out", async ({ as }) => {
   const users = admin.getByRole("table", { name: "All users" });
   const row = users.getByRole("row").filter({ hasText: target.firstName });
 
-  // The Clerk ban stops this session's token refresh, so take a token first: it stays valid in Convex until exp
-  // (P17), which is why the Convex flag must be the authoritative lock.
+  // The Clerk ban stops this session's token refresh, so take a token first: Clerk-wise it stays valid until exp (P17),
+  // which is why Convex must lock the user out itself. The suspension ends the user's sessions in Convex (7.4.2), so
+  // this token is refused at once.
   const preBan = await tokenOf(await as("borrower-1"));
   const exp = (JSON.parse(Buffer.from(preBan.split(".")[1], "base64url").toString()) as { exp: number }).exp * 1000;
 
@@ -177,8 +178,8 @@ test("suspension locks the user out", async ({ as }) => {
 
   expect(Date.now()).toBeLessThan(exp - 2_000); // so a denial below is the suspension, not an expired token
   const suspended = convexAs(preBan);
-  expect(await deniedCode(suspended.query(api.users.me, {}))).toBe("ACCOUNT_SUSPENDED");
-  expect(await suspended.mutation(api.tools.create, { name: `Suspended ${runId()}`, ...toolFields })).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
+  expect(await deniedCode(suspended.query(api.users.me, {}))).toBe("UNAUTHENTICATED"); // its session was ended
+  expect(await suspended.mutation(api.tools.create, { name: `Suspended ${runId()}`, ...toolFields })).toEqual({ ok: false, code: "UNAUTHENTICATED" });
 
   // A fresh sign-in is refused by the ban, at the TOTP step (observed; the ticket itself is accepted).
   const banned = await as(null);
@@ -194,12 +195,33 @@ test("suspension locks the user out", async ({ as }) => {
   expect((await convexAs(await tokenOf(back)).query(api.users.me, {})).displayName).toBe(target.firstName);
 });
 
-test("non-admin cannot use the suspend server action", async ({ as }) => {
-  // The action id changes per build: read it from the build's own manifest.
-  const manifest = JSON.parse(readFileSync(".next/server/server-reference-manifest.json", "utf8")) as {
+// A server action's id changes per build: read it from the build's own manifest.
+function actionIdOf(name: string): string {
+  const manifest = JSON.parse(readFileSync(`${TEST_STACK.distDir}/server/server-reference-manifest.json`, "utf8")) as {
     node: Record<string, { exportedName: string; filename: string }>;
   };
-  const [actionId] = Object.entries(manifest.node).find(([, a]) => a.exportedName === "suspendUserAction" && a.filename.endsWith("admin/actions.ts"))!;
+  return Object.entries(manifest.node).find(([, a]) => a.exportedName === name && a.filename.endsWith("admin/actions.ts"))![0];
+}
+
+// Calls a server action from the page, as the browser's own React would, and returns its result (React Flight row 1).
+async function callAction(page: Page, actionId: string, args: unknown[]): Promise<{ status: number; result: unknown }> {
+  const { status, body } = await page.evaluate(
+    async ({ actionId, args }) => {
+      const res = await fetch("/admin", {
+        method: "POST",
+        headers: { "Next-Action": actionId, Accept: "text/x-component", "Content-Type": "text/plain;charset=UTF-8" },
+        body: JSON.stringify(args),
+      });
+      return { status: res.status, body: await res.text() };
+    },
+    { actionId, args },
+  );
+  const row1 = body.split("\n").find((l) => l.startsWith("1:"));
+  return { status, result: row1 === undefined ? body : JSON.parse(row1.slice(2)) };
+}
+
+test("non-admin cannot use the suspend server action", async ({ as }) => {
+  const actionId = actionIdOf("suspendUserAction");
   const target = runUser("borrower-2");
 
   // The borrower's own session, on the page that hosts the action; the UI hides admin controls from a non-admin.
@@ -224,6 +246,75 @@ test("non-admin cannot use the suspend server action", async ({ as }) => {
   const admin = convexAs(await tokenOf(await as("admin")));
   const { page: rows } = await admin.query(api.admin.listUsers, { paginationOpts: { numItems: 50, cursor: null } });
   expect(rows.find((u) => u.id === target.convexId)?.suspended).toBe(false);
+});
+
+// 7.4.2: admin mutations take an assertion only the Next server can mint, so the admin's own token is not enough.
+test("an admin calling admin.suspendUser straight from the browser is refused", async ({ as }) => {
+  const target = runUser("borrower-2");
+  const page = await as("admin", "/admin");
+  // The admin's own session token, from the browser, and Convex's HTTP API: no server action, so no assertion.
+  const admin = convexAs(await page.evaluate(() => window.Clerk.session!.getToken({ skipCache: true }).then((t) => t!)));
+  const args = { userId: target.convexId! as Id<"users">, reason: "E2E direct browser call" };
+  expect(await admin.mutation(api.admin.suspendUser, args)).toEqual({ ok: false, code: "FORBIDDEN" });
+  // A made-up assertion fares no better.
+  expect(await admin.mutation(api.admin.suspendUser, { ...args, assertion: `${btoa("{}")}.${"0".repeat(64)}` })).toEqual({ ok: false, code: "FORBIDDEN" });
+  const { page: rows } = await admin.query(api.admin.listUsers, { paginationOpts: { numItems: 50, cursor: null } }); // control: the token works
+  expect(rows.find((u) => u.id === target.convexId)?.suspended).toBe(false);
+  expect((await clerkApi().users.getUser(target.clerkId)).banned).toBe(false);
+});
+
+test("a double-clicked Suspend suspends once", async ({ as }) => {
+  test.setTimeout(120_000);
+  const target = runUser("borrower-4"); // after the concurrency test, its only other user
+  const page = await as("admin", "/admin");
+  const row = page.getByRole("table", { name: "All users" }).getByRole("row").filter({ hasText: target.firstName });
+  await expect(row).toContainText("Active");
+  // Two submissions at once, as a double click past the button's own guard would send them: two server actions, each
+  // with its own fresh assertion, racing in Convex.
+  const actionId = actionIdOf("suspendUserAction");
+  const both = await Promise.all([0, 1].map(() => callAction(page, actionId, [target.convexId, "E2E double click"])));
+  expect(both.map((b) => b.status)).toEqual([200, 200]); // no 500
+  const results = both.map((b) => b.result);
+  expect(results).toContainEqual({ ok: true, clerk: "done" });
+  expect(results).toContainEqual({ ok: false, code: "CONFLICT", clerk: "skipped" });
+  // Once: the user is suspended and banned, and the page shows no error.
+  await expect(row).toContainText("Suspended");
+  await expect(page.getByRole("heading", { level: 1, name: "Admin" })).toBeVisible();
+  expect((await clerkApi().users.getUser(target.clerkId)).banned).toBe(true);
+  // The real button, clicked twice fast: the second click is swallowed, so the page answers once, with no error.
+  await row.getByRole("button", { name: `Unsuspend ${target.firstName}` }).dblclick();
+  await expect(row.getByRole("status")).toHaveText("User unsuspended.");
+  await expect(row).toContainText("Active");
+  expect((await clerkApi().users.getUser(target.clerkId)).banned).toBe(false);
+});
+
+test("Trusted Lender goes through its server action", async ({ as }) => {
+  const target = runUser("borrower-5");
+  const page = await as("admin", "/admin");
+  const box = page.getByRole("checkbox", { name: `Trusted Lender: ${target.firstName}` });
+  const row = page.getByRole("table", { name: "All users" }).getByRole("row").filter({ hasText: target.firstName });
+  const admin = convexAs(await tokenOf(page));
+  const trusted = async () => (await admin.query(api.admin.listUsers, { paginationOpts: { numItems: 50, cursor: null } })).page.find((u) => u.id === target.convexId)?.trustedLender;
+  expect(await trusted()).toBe(false);
+  await box.check();
+  await expect(row.getByRole("status")).toHaveText("Marked as Trusted Lender.");
+  expect(await trusted()).toBe(true);
+  await box.uncheck();
+  await expect(row.getByRole("status")).toHaveText("Trusted Lender removed.");
+  expect(await trusted()).toBe(false);
+});
+
+test("an admin removes a listing through its server action", async ({ as }) => {
+  const tool = await lenderTool(await as("lender"), "Admin Removal");
+  const page = await as("admin", "/admin");
+  const row = page.getByRole("table", { name: "All listings" }).getByRole("row").filter({ hasText: tool.name });
+  await row.getByRole("textbox", { name: /^Reason/ }).fill("E2E removal");
+  await row.getByRole("button", { name: `Remove listing ${tool.name}` }).click();
+  await expect(page.getByRole("region", { name: "Listings" }).getByRole("status")).toHaveText(`Removed ${tool.name}.`);
+  await expect(row).toHaveCount(0);
+  const admin = convexAs(await tokenOf(page));
+  const { page: live } = await admin.query(api.tools.browse, { paginationOpts: { numItems: 50, cursor: null } });
+  expect(live.find((t) => t.id === tool.id)).toBeUndefined();
 });
 
 test("a borrower cannot approve their own request, and a non-party cannot see it", async ({ as }) => {
@@ -299,7 +390,7 @@ test("MFA session task: a new user without TOTP lands on MFA setup and reaches n
   // The app itself stays shut: the proxy treats a pending session as signed out, and Clerk routes it to the task.
   await page.goto("/tools");
   await expect(page.getByText("Two-step verification setup")).toBeVisible();
-  await expect(page).not.toHaveURL(/localhost:3000\/tools/);
+  await expect(page).not.toHaveURL((url) => url.origin === appOrigin() && url.pathname === "/tools");
   await expect(page.getByRole("heading", { name: "Browse tools" })).toHaveCount(0);
 
   // Enrol TOTP in this same session (what the setup screen does), and the app opens without signing in again.

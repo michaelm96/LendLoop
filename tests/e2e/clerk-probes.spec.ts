@@ -9,6 +9,7 @@ import { test, expect, type Page, type Response } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
 import {
   PROBE_PREFIX,
+  appOrigin,
   clerkApi,
   convexAs,
   deleteProbeUsers,
@@ -643,7 +644,7 @@ test("3.3.5: Clerk's cookies stay under 4096 bytes with the name and email claim
         return s ? jwtClaims(s).name === firstName && jwtClaims(s).email === email : false;
       })
       .toBe(true);
-    const sizes = (await page.context().cookies("http://localhost:3000")).map((c) => ({ name: c.name, bytes: Buffer.byteLength(c.name) + Buffer.byteLength(c.value) }));
+    const sizes = (await page.context().cookies(appOrigin())).map((c) => ({ name: c.name, bytes: Buffer.byteLength(c.name) + Buffer.byteLength(c.value) }));
     largest[label] = sizes.reduce((x, y) => (y.bytes > x.bytes ? y : x));
     await page.context().close();
   }

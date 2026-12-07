@@ -10,9 +10,9 @@ import type { DatabaseWriter } from "../../convex/_generated/server";
 import schema from "../../convex/schema";
 import { anonymizeAccount } from "../../convex/lib/cascade";
 import { TERMINAL_STATUSES } from "../../convex/lib/domain";
-import { RETENTION } from "../../convex/lib/retention";
+import { CLERK_SESSION_LIFETIME_MS, RETENTION } from "../../convex/lib/retention";
 import { nextPass } from "../../convex/retention";
-import { as, auditRows, makeT, modules, seedUsers, type T, type Users } from "./setup";
+import { as, auditRows, makeT, mintedAs, modules, seedUsers, type T, type Users } from "./setup";
 
 const DAY = 86_400_000;
 const NOW = Date.UTC(2026, 11, 10, 12); // seeding time
@@ -73,6 +73,7 @@ const row = {
   outbox: (db: DatabaseWriter, w: W, status: Doc<"outbox">["status"], ts: number) =>
     db.insert("outbox", { eventKey: `k${++seq}`, kind: "request_created", loanId: w.loanId, recipientId: w.users.owner, status, attempts: 1, nextAttemptAt: ts }),
   nonce: (db: DatabaseWriter, ts: number) => db.insert("usedNonces", { nonce: `n${++seq}`, expiresAt: ts }),
+  adminNonce: (db: DatabaseWriter, ts: number) => db.insert("adminNonces", { nonce: `a${++seq}`, exp: ts }),
 };
 
 async function retain(t: T, at = RUN) {
@@ -84,7 +85,7 @@ const get = <N extends TableNames>(t: T, id: Id<N>) => t.run((ctx) => ctx.db.get
 const exists = async <N extends TableNames>(t: T, id: Id<N>) => (await get(t, id)) !== null;
 const count = (t: T, table: TableNames) => t.run(async (ctx) => (await ctx.db.query(table).collect()).length);
 const runRows = async (t: T) => (await auditRows(t)).filter((r) => r.action === "retention.run");
-const ZERO = { loans: 0, reminders: 0, automationEvents: 0, outbox: 0, tools: 0, auditEvents: 0, anonymized: 0 };
+const ZERO = { loans: 0, reminders: 0, automationEvents: 0, outbox: 0, tools: 0, auditEvents: 0, sessions: 0, anonymized: 0 };
 type Key = keyof typeof ZERO;
 const parse = (reason: string | undefined) => Object.fromEntries(reason!.split(" ").map((kv) => [kv.split("=")[0], Number(kv.split("=")[1])]));
 const lastCounts = async (t: T) => parse((await runRows(t)).at(-1)!.reason);
@@ -128,6 +129,13 @@ describe("cutoffs: a row exactly at the cutoff is kept, one 1 ms older is delete
     expect(await get(w.t, kept)).toEqual(before);
     expect(await isAnonymized(w.t, gone)).toBe(true);
     expect(await lastCounts(w.t)).toEqual({ ...ZERO, anonymized: 1 });
+  });
+
+  // Review M-7: deleting a session row while Clerk still honours its sid would let an ended sid in again.
+  it("both session periods are Clerk's 7-day session lifetime plus a day, so a row outlives the session it records", () => {
+    expect(CLERK_SESSION_LIFETIME_MS).toBe(7 * DAY);
+    expect(RETENTION.endedSessionMs).toBe(CLERK_SESSION_LIFETIME_MS + DAY);
+    expect(RETENTION.idleSessionMs).toBe(CLERK_SESSION_LIFETIME_MS + DAY);
   });
 
   it("the age limits are the plan's", () => {
@@ -240,7 +248,7 @@ describe("inactive users (spec §6.8)", () => {
     const auditBefore = (await auditRows(w.t)).length;
     await retain(w.t);
     const after = (await get(w.t, u))!;
-    const expected: Partial<Doc<"users">> = { ...before, role: "user", trustedLender: false, anonymizedAt: after.anonymizedAt };
+    const expected: Partial<Doc<"users">> = { ...before, role: "user", trustedLender: false, anonymizedAt: after.anonymizedAt, anonymizedBy: "retention" };
     for (const k of ["email", "displayName", "suspensionReason"] as const) delete expected[k];
     expect(after).toEqual(expected);
     expect(after.anonymizedAt! - RUN).toBeGreaterThanOrEqual(0);
@@ -279,7 +287,7 @@ describe("inactive users (spec §6.8)", () => {
     const u = await seedUsers(t);
     const toolId = await addTool(t, u.other);
     // The real admin path: suspension hides the listing but leaves removedAt unset (spec §4.8).
-    expect(await as(t, "admin").mutation(api.admin.suspendUser, { userId: u.other, reason: "fraud" })).toMatchObject({ ok: true });
+    expect(await as(t, "admin").mutation(api.admin.suspendUser, await mintedAs("admin", "admin.users.suspend", { userId: u.other, reason: "fraud" }))).toMatchObject({ ok: true });
     expect(await get(t, toolId)).not.toHaveProperty("removedAt");
     await t.run((ctx) => ctx.db.patch(u.other, { lastSeenAt: OLD })); // the Clerk ban froze lastSeenAt
     const suspendedAt = (await get(t, u.other))!.suspendedAt;
@@ -352,6 +360,16 @@ describe("inactive users (spec §6.8)", () => {
     await retain(t);
     expect(await get(t, u)).toEqual(before);
     expect(await lastCounts(t)).toEqual(ZERO);
+  });
+
+  it.each([
+    ["operator", "operator"],
+    ["system", "retention"],
+  ] as const)("anonymizeAccount for actor %s sets anonymizedBy %s", async (actor, by) => {
+    const w = await world();
+    const u = await addUser(w.t, {});
+    await w.t.run((ctx) => anonymizeAccount(ctx.db, u, { now: RUN, today: "2026-12-10", requestId: "r-by", actor }));
+    expect(await get(w.t, u)).toMatchObject({ anonymizedAt: RUN, anonymizedBy: by });
   });
 
   it("anonymizeAccount attributes a cascade it runs for the system to actor system, with no actorId and no removedBy", async () => {
@@ -473,7 +491,8 @@ describe("passes (R75): a full delete step runs again in the same run, up to RET
     ["one under the cap on the last pass → the next step, no backlog", "outbox", P - 1, M, { step: "reminders", pass: 1, backlog: false }],
     ["a full batch on the pass before the last → one more pass", "tools", P, M - 1, { step: "tools", pass: M, backlog: false }],
     ["a full batch on the last pass → the next step, with a backlog", "reminders", P, M, { step: "automationEvents", pass: 1, backlog: true }],
-    ["auditEvents full on the last pass → users, with a backlog", "auditEvents", P, M, { step: "users", pass: 1, backlog: true }],
+    ["auditEvents full on the last pass → sessions, with a backlog", "auditEvents", P, M, { step: "sessions", pass: 1, backlog: true }],
+    ["sessions full on the last pass → users, with a backlog", "sessions", P, M, { step: "users", pass: 1, backlog: true }],
     ["users with its cap full → the end of the chain", "users", RETENTION.anonymizations, 1, { step: undefined, pass: 1, backlog: false }],
     ["users never runs again, even on a count equal to perTable", "users", P, 1, { step: undefined, pass: 1, backlog: false }],
   ] as const)("%s", (_label, step, n, pass, expected) => {
@@ -496,7 +515,7 @@ describe("passes (R75): a full delete step runs again in the same run, up to RET
     await handRun(w.t, M);
     expect(await count(w.t, "reminders")).toBe(1); // waits for the next run
     expect(backlog()).toEqual([{ at: expect.any(String), level: "warn", event: "retention.backlog", requestId: "run-p", step: "reminders", passes: M }]);
-    expect(chain()).toEqual([["reminders", 500], ["automationEvents", 0], ["auditEvents", 0], ["users", 0]]);
+    expect(chain()).toEqual([["reminders", 500], ["automationEvents", 0], ["auditEvents", 0], ["sessions", 0], ["users", 0]]);
     expect(await lastCounts(w.t)).toEqual({ ...ZERO, reminders: 500 });
   });
 
@@ -618,7 +637,7 @@ describe("the chain (R61)", () => {
         action: "retention.run",
         targetType: "retention",
         decision: "allow",
-        reason: "loans=1 reminders=1 automationEvents=1 outbox=1 tools=1 auditEvents=1 anonymized=1",
+        reason: "loans=1 reminders=1 automationEvents=1 outbox=1 tools=1 auditEvents=1 sessions=0 anonymized=1",
       },
     ]);
     const steps = logs.filter((l) => l.event === "retention.step");
@@ -629,6 +648,7 @@ describe("the chain (R61)", () => {
       ["reminders", 1],
       ["automationEvents", 1],
       ["auditEvents", 1],
+      ["sessions", 0],
       ["users", 1],
     ]);
     for (const l of steps) expect(l).toMatchObject({ level: "info", requestId: rows[0].requestId });
@@ -638,7 +658,7 @@ describe("the chain (R61)", () => {
   it("a run with nothing to do still writes its row, all zeros", async () => {
     const w = await world();
     await retain(w.t);
-    expect((await runRows(w.t)).map((r) => r.reason)).toEqual(["loans=0 reminders=0 automationEvents=0 outbox=0 tools=0 auditEvents=0 anonymized=0"]);
+    expect((await runRows(w.t)).map((r) => r.reason)).toEqual(["loans=0 reminders=0 automationEvents=0 outbox=0 tools=0 auditEvents=0 sessions=0 anonymized=0"]);
   });
 
   it("a second run deletes nothing new and writes one more run row", async () => {
@@ -659,7 +679,7 @@ describe("the chain (R61)", () => {
     await retain(w.t, RUN + 1);
     expect(await snap()).toEqual(before);
     expect((await runRows(w.t)).map((r) => parse(r.reason))).toEqual([
-      { loans: 1, reminders: 1, automationEvents: 1, outbox: 1, tools: 1, auditEvents: 1, anonymized: 1 },
+      { loans: 1, reminders: 1, automationEvents: 1, outbox: 1, tools: 1, auditEvents: 1, sessions: 0, anonymized: 1 },
       ZERO,
     ]);
   });
@@ -969,5 +989,33 @@ describe("purgeNonces", () => {
     await bulk(w.t, 1000, (db, i) => row.nonce(db, P - 1 - i));
     await purge(w.t);
     expect(await count(w.t, "usedNonces")).toBe(0);
+  });
+
+  it("retention purges expired adminNonces: exp === now is kept (its assertion still verifies then), now − 1 is deleted", async () => {
+    const w = await world();
+    const ids = await w.t.run(async (ctx) => ({
+      exact: await row.adminNonce(ctx.db, P),
+      expired: await row.adminNonce(ctx.db, P - 1),
+      fresh: await row.adminNonce(ctx.db, P + 60_000),
+    }));
+    const audit = (await auditRows(w.t)).length;
+    await purge(w.t);
+    expect({ exact: await exists(w.t, ids.exact), expired: await exists(w.t, ids.expired), fresh: await exists(w.t, ids.fresh) }).toEqual({
+      exact: true,
+      expired: false,
+      fresh: true,
+    });
+    expect((await auditRows(w.t)).length).toBe(audit);
+    expect(logs.filter((l) => l.event === "retention.purge_nonces")).toEqual([expect.objectContaining({ count: 0, adminCount: 1 })]);
+  });
+
+  it("adminNonces have their own cap of 1000 a run, beside usedNonces'", async () => {
+    const w = await world();
+    await bulk(w.t, 1001, (db, i) => row.adminNonce(db, P - 1 - i));
+    await bulk(w.t, 1000, (db, i) => row.nonce(db, P - 1 - i));
+    await purge(w.t);
+    expect([await count(w.t, "adminNonces"), await count(w.t, "usedNonces")]).toEqual([1, 0]);
+    await purge(w.t, P + 1);
+    expect(await count(w.t, "adminNonces")).toBe(0);
   });
 });

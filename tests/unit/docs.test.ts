@@ -14,8 +14,8 @@ const DOCS = ["README.md", ...SECURITY, "docs/automation.md", "docs/production-n
 // An ASVS ID counts only as itself: 3.4.1 is not inside 13.4.1 or 3.4.10, and "12.3.x" names no row.
 const mentionsId = (md: string, id: string) => new RegExp(`(?<![\\d.])${id.replace(/\./g, "\\.")}(?!\\.?\\d)`).test(md);
 
-// Written by the E2E setup, so a fresh checkout doesn't have them.
-const UNTRACKED_OK = ["playwright/.auth/"];
+// Written by the E2E setup and the secret scripts (gitignored), so a fresh checkout doesn't have them.
+const UNTRACKED_OK = ["playwright/.auth/", "secrets/", "secrets-test/"];
 const ROOT_ENTRIES = new Set(readdirSync(ROOT));
 const EXT = /\.(ts|tsx|mjs|js|json|md|yml|yaml|sh|tsv)$/;
 const LINE_CITE = /\.(ts|tsx|mjs|js|json|md|yml|yaml|sh|tsv):\d+/;
@@ -74,7 +74,7 @@ describe("docs", () => {
     const section = read("README.md").split(/^## /m).find((s) => s.startsWith("Environment variables"));
     expect(section).toBeDefined();
     const names = new Set<string>();
-    for (const f of [".env.example", ".env.local.example"]) for (const m of read(f).matchAll(/^([A-Z0-9_]+)=/gm)) names.add(m[1]);
+    for (const f of ["compose.env.example", ".env.local.example"]) for (const m of read(f).matchAll(/^([A-Z0-9_]+)=/gm)) names.add(m[1]);
     for (const m of read("docker-compose.yml").matchAll(/\$\{([A-Z0-9_]+)/g)) names.add(m[1]);
     const sources = ["app", "components", "lib", "convex"].flatMap((d) =>
       readdirSync(new URL(`${d}/`, ROOT), { recursive: true, encoding: "utf8" })
@@ -153,5 +153,28 @@ describe("docs", () => {
 
   it("control: fenced blocks are skipped and spans are found", () => {
     expect(tokens("a `x` b\n```bash\nnpm ci `y`\n```\n`z`")).toEqual(["x", "z"]);
+  });
+
+  it("every pg_dump command in the README runs under umask 077: the dump holds n8n's credential store", () => {
+    const cmds = read("README.md").split("\n").filter((l) => l.includes("pg_dump -"));
+    expect(cmds.length).toBeGreaterThan(0);
+    for (const c of cmds) expect(c, c).toMatch(/^\(umask 077; .*\)$/);
+  });
+
+  // The split changes no image, so without an up after it the owner's n8n stays on the image it runs (3.4.1, not 3.4.4).
+  it("the README's split block applies the pinned images after the split, then runs the smoke test", () => {
+    const block = [...read("README.md").matchAll(/^```bash\n([\s\S]*?)^```/gm)].map((m) => m[1]).find((b) => b.includes("scripts/migrate-env-split.sh --yes"));
+    const commands = (block ?? "").split("\n").map((l) => l.replace(/\s+#.*$/, "").trim());
+    const at = (c: string) => commands.indexOf(c);
+    expect(at("bash scripts/migrate-env-split.sh --yes")).toBeGreaterThan(at(commands.find((c) => c.includes("pg_dump"))!));
+    expect(at("scripts/compose up -d --wait")).toBeGreaterThan(at("bash scripts/migrate-env-split.sh --yes"));
+    expect(at("bash scripts/smoke-infra.sh")).toBeGreaterThan(at("scripts/compose up -d --wait"));
+  });
+
+  it("the README writes the Convex admin key from a checked variable, never a $(...) inside printf's arguments", () => {
+    const line = read("README.md").split("\n").find((l) => l.includes("CONVEX_SELF_HOSTED_ADMIN_KEY=%s"))!;
+    expect(line).toMatch(/\[ -n "\$key" \]/);
+    expect(line).toMatch(/umask 077/);
+    expect(line).not.toMatch(/printf[^)]*\$\(/);
   });
 });

@@ -3,6 +3,7 @@ import { auth } from "@clerk/nextjs/server";
 import { fetchQuery } from "convex/nextjs";
 import TopBar from "../components/TopBar";
 import { api } from "../convex/_generated/api";
+import { convexServerOptions } from "../lib/convexServer";
 import { CATEGORY_LABEL } from "../lib/labels";
 import { btn, btnPrimary, card, emptyState, link, muted, pageWidth, sectionTitle } from "../lib/ui";
 
@@ -12,7 +13,7 @@ const SHOWN = 24;
 // Rendered per request, because the CSP nonce is per response (ASVS 3.4.3).
 export default async function Home() {
   // listPublic is a publicQuery returning { name, category } only: no owner details (spec §4).
-  const tools = await fetchQuery(api.tools.listPublic);
+  const tools = await fetchQuery(api.tools.listPublic, {}, convexServerOptions());
   // Signed in, links into the app replace the sign-in controls. A pending session (MFA not set up) counts as signed
   // out, as in proxy.ts: auth()'s treatPendingAsSignedOut defaults to true.
   const signedIn = (await auth()).userId !== null;

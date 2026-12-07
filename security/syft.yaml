@@ -1,0 +1,5 @@
+# Syft's whole configuration in CI (.github/workflows/ci.yml passes -c, so no .syft.yaml in the checkout is read).
+check-for-app-update: false
+javascript:
+  # the lockfile's dev dependencies too, as npm audit: the build and test tooling runs on developers' machines and in CI
+  include-dev-dependencies: true

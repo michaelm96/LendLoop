@@ -2,16 +2,17 @@
 // P9 recipe, provisions its Convex row with users.ensure, saves its session, and makes e2e-admin an admin with the
 // operator CLI. Every Clerk id is written to the run file as soon as it exists, so a failure still cleans up.
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
 import { clerkSetup } from "@clerk/testing/playwright";
 import { chromium, type FullConfig } from "@playwright/test";
 import { api } from "../../convex/_generated/api";
+import { assertTestStackUp, privateOutputDirs } from "../test-stack";
 import { deleteRunUsers } from "./global-teardown";
 import { AUTH_DIR, PROBE_PREFIX, ROLES, clerkApi, convexAs, newPassword, newSecret, openApp, readRun, signIn, statePath, tokenOf, writeRun, type Run } from "./harness";
 
 export default async function globalSetup(config: FullConfig): Promise<void> {
+  privateOutputDirs([...config.projects.map((p) => p.outputDir), "playwright-report", "blob-report", AUTH_DIR]); // before any test writes a trace or a session
+  await assertTestStackUp("e2e"); // playwright.config.ts already refused anything but the test stack
   await clerkSetup({ publishableKey: process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY, secretKey: process.env.CLERK_SECRET_KEY, dotenv: false });
-  mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
   // Unique per run, so leftover Convex rows and tools from earlier runs can't collide with this one.
   const runId = Date.now().toString(36);
   const run: Run = { runId, users: {} };
@@ -46,9 +47,10 @@ export default async function globalSetup(config: FullConfig): Promise<void> {
       await browser.close();
     }
 
-    // Operator CLI, with the exact stored email; an args array, so no shell. Admins exist only after users.ensure.
-    const final = readRun(); // signIn persisted each user's last TOTP window
-    execFileSync("npx", ["convex", "run", "internal/admin:setRole", JSON.stringify({ email: final.users.admin!.email, role: "admin" })], {
+    // Operator CLI (scripts/convex.sh: the test Convex's admin key), with the exact stored email; an args array, so no
+    // shell. Admins exist only after users.ensure.
+    const final = readRun();
+    execFileSync("bash", ["scripts/convex.sh", "run", "internal/admin:setRole", JSON.stringify({ email: final.users.admin!.email, role: "admin" })], {
       stdio: ["ignore", "ignore", "inherit"],
     });
 

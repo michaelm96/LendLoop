@@ -7,3 +7,5 @@
 6e63f6c349316db25002d0d45f60037dcb879242:docs/spike/layer0-results.md:generic-api-key:202
 # Every value in .env.example is empty; the rule matched across the line break into the next variable's name.
 ff04f2def4ad866919c95ac37ea98bfa48f6ce77:.env.example:generic-api-key:3
+# A placeholder Clerk key ("sk_test_" plus one character) in a test of setup-automation's refusal; not a key (2026-12-07).
+d4fd1e7628ed197c2e78eeffd36d44157d1fecd4:tests/unit/env-split.test.ts:generic-api-key:367

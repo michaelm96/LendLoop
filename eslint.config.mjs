@@ -52,6 +52,7 @@ const eslintConfig = defineConfig([
   globalIgnores([
     // Default ignores of eslint-config-next:
     ".next/**",
+    ".next-e2e/**", // E2E's build (playwright.config.ts)
     "convex/_generated/**",
     "out/**",
     "build/**",

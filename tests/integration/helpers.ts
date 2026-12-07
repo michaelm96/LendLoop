@@ -1,5 +1,5 @@
 // Compose-stack plumbing for the integration tests and tests/e2e/automation.spec.ts (Task 8). The HMAC keys are read
-// from .env here and nowhere else, held in memory and never printed: callers name a key, they never see it. Every
+// from the test stack's secrets-test/compose.env here and nowhere else, held in memory and never printed: callers name a key, they never see it. Every
 // external command gets an args array (no shell). Mailpit is shared and noisy (R17), so a test reads its emails only
 // through mailTo, scoped to its own recipient AND a marker it controls (a unique tool name in the subject).
 import { execFileSync, spawnSync } from "node:child_process";
@@ -13,12 +13,18 @@ import { SIGNATURE_HEADER, buildBody, hmacHex } from "../../convex/lib/signing";
 import { clerkApi, convexAs, newPassword, newSecret } from "../e2e/harness";
 import { addressesInRaw } from "./raw-mail";
 
-// The stack's published ports. The env overrides exist only to run against a second compose project on other ports.
-export const N8N = process.env.LENDLOOP_N8N_URL ?? "http://127.0.0.1:5678";
+// The test stack's URLs and env file, from .env.test.local (loadTestStack in tests/test-stack.ts). No default: every
+// default would be the dev stack's (127.0.0.1:5678, secrets/compose.env), so an unset one stops the run here.
+function stackEnv(name: string): string {
+  const v = process.env[name];
+  if (v === undefined || v === "") throw new Error(`${name} is not set: these helpers run on the test stack only (tests/test-stack.ts loads .env.test.local); run scripts/test-stack.sh up`);
+  return v;
+}
+export const N8N = stackEnv("LENDLOOP_N8N_URL");
 export const NOTIFY_URL = `${N8N}/webhook/lendloop-notify`;
-export const SITE = process.env.LENDLOOP_CONVEX_SITE_URL ?? "http://127.0.0.1:3211"; // Convex HTTP actions
-const CONVEX = process.env.CONVEX_SELF_HOSTED_URL ?? "http://127.0.0.1:3210";
-const MAILPIT = `${process.env.LENDLOOP_MAILPIT_URL ?? "http://127.0.0.1:8025"}/api/v1`;
+export const SITE = stackEnv("LENDLOOP_CONVEX_SITE_URL"); // Convex HTTP actions
+const CONVEX = stackEnv("CONVEX_SELF_HOSTED_URL");
+const MAILPIT = `${stackEnv("LENDLOOP_MAILPIT_URL")}/api/v1`;
 export const C2N_ID = "c2n-1"; // fixed: setup-automation.sh refuses any other key id
 export const N2C_ID = "n2c-1";
 export const OPS = "ops@lendloop.test";
@@ -39,13 +45,16 @@ export async function until<T>(what: string, timeoutMs: number, probe: () => T |
   }
 }
 
-// ---- .env keys and signed requests ----
+// ---- the env file's keys and signed requests ----
 export type KeyName = "LENDLOOP_C2N_KEY" | "LENDLOOP_N2C_KEY";
 let keys: Map<string, string> | undefined;
-// The HMAC keys and Mailpit's password from .env, all hex. The last line wins, as in setup-automation.sh.
+// The HMAC keys and Mailpit's password from the stack's env file, all hex: secrets-test/compose.env, which the guard
+// (tests/test-stack.ts) requires, and where scripts/test-stack.sh keeps the keys. The last line wins, as in
+// setup-automation.sh.
+const ENV_FILE = stackEnv("LENDLOOP_ENV_FILE");
 function fromEnvFile(name: KeyName | "MAILPIT_UI_PASSWORD"): string | undefined {
   keys ??= new Map(
-    readFileSync(".env", "utf8")
+    readFileSync(ENV_FILE, "utf8")
       .split("\n")
       .map((l) => /^(LENDLOOP_[A-Z0-9_]+_KEY|MAILPIT_UI_PASSWORD)=([0-9a-f]+)$/.exec(l.trim()))
       .filter((m) => m !== null)
@@ -55,7 +64,7 @@ function fromEnvFile(name: KeyName | "MAILPIT_UI_PASSWORD"): string | undefined 
 }
 function key(name: KeyName): string {
   const k = fromEnvFile(name);
-  if (k === undefined || !/^[0-9a-f]{64}$/.test(k)) throw new Error(`${name} is not set in .env: run scripts/gen-automation-keys.sh`);
+  if (k === undefined || !/^[0-9a-f]{64}$/.test(k)) throw new Error(`${name} is not set in ${ENV_FILE}: run scripts/test-stack.sh up`);
   return k;
 }
 
@@ -98,7 +107,7 @@ export type Mail = { ID: string; From: Addr; To: Addr[]; Subject: string; Snippe
 export type Message = { From: Addr; To: Addr[]; Cc: Addr[] | null; Bcc: Addr[] | null; ReplyTo: Addr[] | null; Subject: string; Text: string };
 
 // Mailpit asks for a login since C6 (user lendloop, scripts/gen-secrets.sh). A stack set up before it has no password in
-// .env and no login, so nothing is sent.
+// its env file and no login, so nothing is sent.
 async function mailpit(path: string, init?: RequestInit): Promise<Response> {
   const password = fromEnvFile("MAILPIT_UI_PASSWORD");
   const auth: Record<string, string> = password === undefined ? {} : { authorization: `Basic ${Buffer.from(`lendloop:${password}`).toString("base64")}` };
@@ -147,7 +156,7 @@ export const compose = (...args: string[]) => cmd("docker", ["compose", ...args]
 const convexUp = () =>
   until("Convex /version", 120_000, async () => {
     try {
-      return (await fetch(`${CONVEX}/version`)).ok ? true : undefined;
+      return (await fetch(`${CONVEX}/version`, { signal: AbortSignal.timeout(5_000) })).ok ? true : undefined;
     } catch {
       return undefined;
     }
@@ -167,19 +176,30 @@ export const healthy = (service: string) =>
   until(`${service} to be healthy`, 120_000, () => (compose("ps", "--format", "{{.Health}}", service).trim() === "healthy" ? true : undefined));
 
 export const ALL_SERVICES = ["convex-backend", "n8n", "n8n-runners", "mailpit"];
-// Starts what is stopped and waits for health (a no-op for running services); Convex also until /version answers.
+// The host's way in answers again: a container's own health check passes before its proxy reaches it.
+const answers = (what: string, probe: () => Promise<unknown>) =>
+  until(`${what} to answer`, 120_000, () => probe().then(() => true, () => undefined));
+// Starts what is stopped and waits for health (a no-op for running services), then until each restored service answers
+// from the host: Convex on /version, n8n on /healthz and Mailpit's API, both through their proxies (intermittent failure:
+// the overdue reminder test ran right after the outage test's restore, before n8n and Mailpit answered).
 export async function restore(...services: string[]): Promise<void> {
   compose("up", "-d", "--wait", ...services);
   if (services.includes("convex-backend")) await convexUp();
+  if (services.includes("n8n"))
+    await answers("n8n /healthz", async () => {
+      if (!(await fetch(`${N8N}/healthz`, { signal: AbortSignal.timeout(5_000) })).ok) throw new Error("not yet");
+    });
+  if (services.includes("mailpit")) await answers("Mailpit's API", () => mailpit("/info", { signal: AbortSignal.timeout(5_000) }));
 }
 
-// ---- Convex CLI (the deployment admin key from .env.local) ----
+// ---- Convex CLI: scripts/convex.sh, with the test Convex's admin key from secrets-test/convex-admin.env ----
+const convex = (...args: string[]) => cmd("bash", ["scripts/convex.sh", ...args]);
 export function convexRun<T = unknown>(fn: string, args: Record<string, unknown> = {}): T {
-  const out = cmd("npx", ["convex", "run", fn, JSON.stringify(args)]).trim();
+  const out = convex("run", fn, JSON.stringify(args)).trim();
   return (out === "" ? null : JSON.parse(out)) as T;
 }
 export const convexData = <T>(table: string, limit = 300): T[] =>
-  cmd("npx", ["convex", "data", table, "--limit", String(limit), "--format", "jsonLines"])
+  convex("data", table, "--limit", String(limit), "--format", "jsonLines")
     .split("\n")
     .filter((l) => l.trim() !== "")
     .map((l) => JSON.parse(l) as T);
@@ -189,7 +209,7 @@ export function convexImport(table: string, docs: object[]): void {
   try {
     const file = join(dir, `${table}.jsonl`);
     writeFileSync(file, docs.map((d) => JSON.stringify(d)).join("\n") + "\n");
-    cmd("npx", ["convex", "import", "--table", table, "--append", file]);
+    convex("import", "--table", table, "--append", file);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -327,8 +347,14 @@ export async function apiUser(label: string, runId: string, created: string[]): 
   user.convexId = row._id;
   return user;
 }
-// A fresh session token each call (they live 60 s), so a long test never sends an expired one.
-export const as = async (u: Pick<ApiUser, "sessionId">): Promise<ConvexHttpClient> => convexAs((await clerkApi().sessions.getToken(u.sessionId, "")).jwt);
+// A fresh session token each call (they live 60 s), so a long test never sends an expired one. Convex refuses a token
+// without a string sid (no_sid, convex/lib/authz.ts), so fail loudly here, naming the cause, if Clerk ever drops it.
+export async function as(u: Pick<ApiUser, "sessionId">): Promise<ConvexHttpClient> {
+  const jwt = (await clerkApi().sessions.getToken(u.sessionId, "")).jwt;
+  const claims = JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8")) as { sid?: unknown };
+  if (typeof claims.sid !== "string") throw new Error("the Backend-API session token carries no string sid: Convex would refuse it (no_sid)");
+  return convexAs(jwt);
+}
 
 // An approved loan that ended `overdueDays` days ago (two by default), between two imported users with unique @lendloop.test emails (probe b:
 // `npx convex import --append`, ids read back by unique email and tool name). Nothing is enqueued: no request emails.

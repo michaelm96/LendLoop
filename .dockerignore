@@ -11,3 +11,13 @@ playwright-report
 test-results
 tests
 secrets
+secrets-test
+.next-e2e
+# CI's supply-chain job downloads its scanners and writes their output in the checkout before docker build
+syft
+grype
+sbom
+reports
+# the test runners' configs: they import tests/, which is left out above, and next build type-checks them
+playwright.config.ts
+vitest*.config.ts

@@ -116,18 +116,18 @@ In order of risk. Each step links to its section below.
 **Production builds and modes** (13.4.1, 13.4.2, 13.4.4, 13.4.6, 15.2.3)
 - **Today.**
   - **What already holds.**
+    - The production path is the build-output image, which adds only Next's build output: no `.git` and no sources (`Dockerfile#COPY --from=build /app/.next/standalone ./`). The app's runtime (the squashed filesystem) has no npm, corepack or yarn; their bytes remain in the base image's layers. It serves the app: its server reaches Convex by compose service name (`docker-compose.yml#CONVEX_SERVER_URL=http://convex-backend:3210`). The full E2E suite passed against the image on the test stack on 2026-12-07: 99 passed, 1 skipped (the opt-in probe), 0 failed (README, Tests), with the image built from the PR's sign-out fixes (commit 1e40bd5). `npm run start` stays the local way to run LendLoop from a checkout.
     - `.git` is never served, and Convex receives bundled functions only.
-    - `next start` serves no stack traces and no dev overlay (tested end to end).
+    - The image's server and `next start` serve no stack traces and no dev overlay (tested end to end against both).
     - Convex redacts errors to clients (`docker-compose.yml#REDACT_LOGS_TO_CLIENT: "true"`).
     - n8n's diagnostics are off.
   - **What doesn't, yet.**
-    - The app runs from a full checkout.
     - The overdue workflow keeps a test Manual Trigger.
     - Mailpit is a development tool.
     - Next.js puts its version (16.4.6) in every page as `window.next.version`, and no setting removes it (vendor).
     - The Convex dashboard answers `TRACE` with 200 and its own page (vendor).
 - **Change.**
-  - Deploy the build-output image, which holds only Next's build output (`Dockerfile#COPY --from=build /app/.next/standalone ./`). The image doesn't serve the app yet: its server-side Convex URL is set at build time to `http://127.0.0.1:3210`, which inside the container is the container itself, so `/` answers 500. Closure task C7b, planned for Layer 4, is the fix that makes the image serve the app (`docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md#C7b is the controller-inserted fix that makes the C7 image serve the app.`).
+  - Deploy the build-output image, with `CONVEX_SERVER_URL` set to the production Convex's address as the Next host reaches it.
   - Remove the Manual Trigger from the production overdue workflow, and drop Mailpit.
   - Keep the Convex dashboard and n8n's editor off public networks.
   - Check how the production front answers `TRACE`.
@@ -175,6 +175,8 @@ In order of risk. Each step links to its section below.
   - Record the values, and the risk reasoning behind them, in `docs/security/sessions.md`.
 
   If Clerk Pro is not bought, the alternative is an app-level limit keyed on the session id: `sid` reaches Convex (verified in the C1 probe).
+
+  If the lifetime is ever set above 7 days, raise `CLERK_SESSION_LIFETIME_MS` in `convex/lib/retention.ts` with it first: retention deletes a session row 8 days after it ended or went idle, and a sid whose row is gone is accepted again while Clerk still honours it.
 - **Why.** Today's values are a plan default, not a choice made from a risk analysis.
 
 **Clerk's cookies on the production instance** (3.3.1, 3.3.3)
@@ -283,19 +285,18 @@ The Clerk probes could not settle these four (`docs/security/sessions.md#Pre-lau
 ## Secrets
 
 **A vault or KMS** (13.3.1, 13.3.3, 13.3.2, 11.1.1, 15.2.5, 13.2.2)
-- **Today.** Secrets sit in `.env` (mode 600), `.env.local`, the Convex env and n8n's encrypted credentials, and never in source.
-  - Compose hands n8n, its runners and Postgres their secrets as files. But `.env` still holds every value those files copy, so each HMAC key has a third holder besides Convex and n8n (11.1.1).
-  - Next.js loads the root `.env` too, the same file compose reads. So locally the Next.js server process holds every secret in `.env`, including `INSTANCE_SECRET`, which is enough to make a Convex admin key, both HMAC keys, `N8N_ENCRYPTION_KEY` and the Postgres passwords. It needs none of them (13.3.2). This holds under `next dev` and `next start` alike. The build deletes the copy of `.env` that Next writes into its standalone output, and the Docker image carries none, since `.dockerignore` drops `.env*` (inferred from that file). Moving compose's values to a file Next.js never loads is planned for Layer 4.
-  - `CONVEX_SELF_HOSTED_ADMIN_KEY` sits in `.env.local`, which the Next.js server process can read.
+- **Today.** Secrets sit in `secrets/compose.env` and `secrets/convex-admin.env` (mode 600, in `secrets/` at 700), `.env.local` (the Clerk secret key), the Convex env and n8n's encrypted credentials, and never in source.
+  - Compose hands n8n, its runners and Postgres their secrets as files, but `secrets/compose.env` still holds every value those files copy, plus `INSTANCE_SECRET` and Mailpit's login (13.3.2).
+  - Next.js loads none of them: compose reads its file through `scripts/compose`, the Convex CLI its admin key through `scripts/convex.sh`, and there is no root `.env` (`tests/unit/env-split.test.ts`). The HMAC keys leave the host once setup has installed them (11.1.1).
   - The Convex admin key and `CLERK_SECRET_KEY` each carry full rights (13.2.2).
   - Every key is used in ordinary process memory, not in a vault or HSM (13.3.3).
   - The secret-file modes were checked on Docker Desktop only. Native Linux hosts are untested.
 - **Change.**
   - Keep every secret in the host's secret manager or a KMS, and inject each one into only the service that uses it.
-  - Delete the `.env` copies once provisioning is done.
+  - Delete the `secrets/compose.env` copy once provisioning is done.
   - Keep the Clerk secret key on the Next.js host only, and the Convex admin key in the deploy pipeline only: never on the app host.
   - Check file owners and modes on the production host's operating system.
-- **Why.** Today one file holds every compose secret, Next.js loads it, and any package in the Next.js server could read the keys that run anything on Convex.
+- **Why.** Today one host file holds every compose secret and another the Convex admin key, which runs anything on Convex. Next.js loads neither, but anyone who can read the host's `secrets/` holds them all.
 
 **The rotation schedule** (13.2.1)
 - **Today.** Nothing expires. Rotation is a manual cut-over (`docs/security/secrets-and-rotation.md#Rotating the signing keys`), and the HMAC key IDs are fixed, so an old key and a new one can't be valid at once.
@@ -401,7 +402,7 @@ These are already on the roadmap (`tasks/todo.md#Layer 4: L3 hardening`).
 - **CSP violation reporting** (3.4.7).
 - **Key rotation and signing v2** (11.2.2, 13.2.1, 13.3.4): a previous-key window, with the route inside the signed envelope.
 - **Compose's secrets out of Next's environment** (13.3.2): compose's values in a file Next.js never loads, or only in `secrets/` and a vault.
-- **The rest of supply-chain CI** (15.1.2, 15.2.4): osv-scanner, an SBOM and a `convex codegen` drift check.
+- **The rest of supply-chain CI** (15.1.2, 15.2.4): done in Layer 4. CI's `supply-chain` job SBOMs the lockfile, the images and the Clerk scripts and gates their advisories (Syft and Grype, not osv-scanner), and the `convex codegen` drift check runs on the test stack before merging (README, Tests), because codegen needs a deployment.
 - **The `fva` probe** (6.3.4, 10.3.4): try a scalar second-factor claim through Clerk's session-token customization (`tasks/todo.md#Left: try a scalar second-factor claim`).
 - **Optional:** TLS between services inside compose, with a Caddy internal CA (`tasks/todo.md#Optional: TLS between services inside compose (Caddy internal CA)`).
 
@@ -410,11 +411,10 @@ These are already on the roadmap (`tasks/todo.md#Layer 4: L3 hardening`).
 The owner moved these on 2026-12-04, to submit sooner; the decision is final. Each is a line in `tasks/todo.md#Layer 4: L3 hardening`, and every matrix row named here says Layer 4. The closure tasks named here are described in `docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md`.
 
 **Level 1 rows still `gap (app)`:**
-- 13.4.1: the build-output image (C7b): today its `/` answers 500, as the server-side Convex URL set at build time is `http://127.0.0.1:3210`.
+- 13.4.1: the build-output image (C7b): done in Layer 4; the image serves the app (README, Tests).
 - 7.4.1: the ended-session list (part of C5b).
-- 14.3.1: clearing client storage at every session end (C11).
-- 7.4.2: refusing to reactivate an operator-anonymized account, and a suspension path that can't skip the Clerk ban (part of C5a).
-- 15.2.1: image scanning (C13).
+- 14.3.1: clearing client storage at every session end (C11). Still open after PR 1b: a session ended at Convex only (CLI suspension, the 50-row cap, an admin suspension whose Clerk ban failed) leaves the open tab's storage; planned for Layer 4 PR 2.
+- 7.4.2: refusing to reactivate an operator-anonymized account (Layer 4 Task 7), and a suspension path that can't skip the Clerk ban, which also ends the user's sessions (Task 8): done; still a gap for a token minted before a Clerk deletion, up to 60 s, which the Clerk session events below would close (End captured tokens at sign-out).
 
 **Level 2 work:**
 - Client error reporting (C3; 16.3.4, 16.5.4).

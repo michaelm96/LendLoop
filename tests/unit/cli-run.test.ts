@@ -2,8 +2,27 @@
 // The parts of tests/integration/helpers.ts that need no stack (R16): cliRun, which reads a run from `n8n execute
 // --rawOutput`, and executionsHolding's SQL guard and query. child_process is mocked, so nothing reaches docker.
 import { execFileSync } from "node:child_process";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { cliRun, executionsHolding } from "../integration/helpers";
+
+// The helpers take the test stack's URLs and env file from the environment, with no dev-stack default: set here, before
+// the import above runs (vi.hoisted), to the test stack's values. Nothing is reached.
+const STACK = vi.hoisted(() => {
+  const env = {
+    LENDLOOP_N8N_URL: "http://127.0.0.1:15678",
+    LENDLOOP_CONVEX_SITE_URL: "http://127.0.0.1:13211",
+    CONVEX_SELF_HOSTED_URL: "http://127.0.0.1:13210",
+    LENDLOOP_MAILPIT_URL: "http://127.0.0.1:18025",
+    LENDLOOP_ENV_FILE: "secrets-test/compose.env",
+  };
+  const before = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, env);
+  return { env, before };
+});
+afterAll(() => {
+  for (const [k, v] of Object.entries(STACK.before)) if (v === undefined) delete process.env[k];
+  else process.env[k] = v;
+});
 
 vi.mock("node:child_process", async (original) => ({ ...(await original<typeof import("node:child_process")>()), execFileSync: vi.fn() }));
 const exec = vi.mocked(execFileSync);
@@ -56,5 +75,19 @@ describe("executionsHolding", () => {
     expect(sql).toMatch(/ from execution_data d left join execution_entity e on e\.id = d\."executionId" /);
     expect(sql).toContain(`select d."executionId", e.id is not null and e."deletedAt" is null from`);
     expect(sql).toContain(`where strpos(d.data, 'a.b+c_d@example.com') > 0`);
+  });
+});
+
+describe("the helpers refuse to run without the test stack's env", () => {
+  it.each(Object.keys(STACK.env).flatMap((name) => [[name, "unset"], [name, "empty"]]))("importing them with %s %s throws, naming it and scripts/test-stack.sh up", async (name, how) => {
+    const saved = process.env[name];
+    if (how === "unset") delete process.env[name];
+    else process.env[name] = "";
+    vi.resetModules();
+    try {
+      await expect(import("../integration/helpers")).rejects.toThrow(new RegExp(`^${name} is not set: .*scripts/test-stack\\.sh up$`));
+    } finally {
+      process.env[name] = saved;
+    }
   });
 });

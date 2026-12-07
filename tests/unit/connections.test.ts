@@ -123,6 +123,7 @@ const PINS: Record<string, () => string> = {
   "Convex user functions | Bucket loanAction": () => bucket("loanAction"),
   "Convex user functions | Bucket adminAction": () => bucket("adminAction"),
   "Convex user functions | Bucket ensure": () => bucket("ensure"),
+  "Convex user functions | Bucket endSession": () => bucket("endSession"),
   "Convex user functions | Page size": () => `at most ${LIMITS.pageMax}`,
   "tools.listPublic | Tools returned": () => `at most ${constIn("convex/tools.ts", "LIST_MAX")}`,
   "tools.listPublic | Tools read": () => `at most ${n(constIn("convex/tools.ts", "PUBLIC_SCAN_LIMIT"))}`,
@@ -134,7 +135,7 @@ const PINS: Record<string, () => string> = {
   "retention.run | Deletions per table per pass": () => `at most ${RETENTION.perTable}`,
   "retention.run | Passes per step per run": () => `at most ${RETENTION.maxPasses}`,
   "retention.run | Anonymizations a run": () => `at most ${RETENTION.anonymizations}`,
-  "retention.purgeNonces | Nonces deleted a run": () => `at most ${n(RETENTION.nonces)}`,
+  "retention.purgeNonces | Nonces deleted a run": () => `at most ${n(RETENTION.nonces)} of each kind (n8n and admin assertion)`,
   "admin.health | Rows counted per status": () => `at most ${n(constIn("convex/lib/dto.ts", "HEALTH_COUNT_CAP"))}`,
   "Loan activity (convex/lib/dto.ts) | Events read per loan": () => `at most ${constIn("convex/lib/dto.ts", "ACTIVITY_SCAN")}`,
 };
@@ -217,5 +218,17 @@ describe("connections.md settings are pinned to their sources", () => {
   it("control: the jitter pin reads both ends of every backoff step", () => {
     expect(jitter()).toBe("±10 %");
     expect(retryDelay(5, 1 - Number.EPSILON) / BACKOFF_MS[4]).toBeCloseTo(1.1);
+  });
+});
+
+// The test stack's host ports, as "Communication needs" lists them: exactly the ones docker-compose.test.yml publishes,
+// and every one on 127.0.0.1.
+describe("connections.md names the test stack's ports", () => {
+  it("lists exactly the host ports docker-compose.test.yml publishes, all on 127.0.0.1", () => {
+    const published = [...read("docker-compose.test.yml").matchAll(/"([^":]+):(\d+):\d+"/g)];
+    expect(published.map((m) => m[1])).toEqual(published.map(() => "127.0.0.1"));
+    const sentence = capture(/(The test stack, compose project `lendloop-test`[^\n]*?with its own volumes and networks\.)/, DOC, "connections.md");
+    const listed = [...sentence.replace(/`[^`]*`/g, "").matchAll(/\b(\d{5})\b/g)].map((m) => m[1]);
+    expect(listed.sort()).toEqual(published.map((m) => m[2]).sort());
   });
 });

@@ -6,7 +6,7 @@ import type { NotificationKind } from "../../convex/schema";
 import { TERMINAL_STATUSES } from "../../convex/lib/domain";
 import { ACTIVITY_SCAN } from "../../convex/lib/dto";
 import { enqueueNotification } from "../../convex/lib/notify";
-import { IDENTITIES, auditRows, makeT, seedUsers, type T } from "./setup";
+import { IDENTITIES, auditRows, makeT, minted, seedUsers, type T } from "./setup";
 
 // Freeze only Date so "today" is deterministic; convex-test still needs real setTimeout.
 beforeEach(() => {
@@ -25,9 +25,9 @@ const PEOPLE = {
   lender: IDENTITIES.owner,
   borrower: IDENTITIES.other,
   admin: IDENTITIES.admin,
-  stranger: { subject: "user_stranger", name: "Sam Stranger", email: "stranger@example.test", sts: "active" },
-  b2: { subject: "user_b2", name: "Bea Two", email: "b2@example.test", sts: "active" },
-  b3: { subject: "user_b3", name: "Cal Three", email: "b3@example.test", sts: "active" },
+  stranger: { subject: "user_stranger", name: "Sam Stranger", email: "stranger@example.test", sts: "active", sid: "sess_user_stranger" },
+  b2: { subject: "user_b2", name: "Bea Two", email: "b2@example.test", sts: "active", sid: "sess_user_b2" },
+  b3: { subject: "user_b3", name: "Cal Three", email: "b3@example.test", sts: "active", sid: "sess_user_b3" },
 } as const;
 type P = keyof typeof PEOPLE;
 type Status = Doc<"loans">["status"];
@@ -1040,7 +1040,7 @@ describe("views: myRequests and incoming", () => {
     const { t, ids } = await setup();
     for (const fn of [api.loans.myRequests, api.loans.incoming]) {
       expect(await denyCode(t.query(fn, page(5)))).toEqual({ code: "UNAUTHENTICATED" });
-      expect(await denyCode(t.withIdentity({ subject: "ghost", sts: "active" }).query(fn, page(5)))).toEqual({ code: "NOT_PROVISIONED" });
+      expect(await denyCode(t.withIdentity({ subject: "ghost", sts: "active", sid: "sess_ghost" }).query(fn, page(5)))).toEqual({ code: "NOT_PROVISIONED" });
     }
     await setSuspended(t, ids.borrower, 5);
     expect(await denyCode(act(t, "borrower").query(api.loans.myRequests, page(5)))).toEqual({ code: "ACCOUNT_SUSPENDED" });
@@ -1186,7 +1186,7 @@ describe("closedAt (Layer 2 retention groundwork)", () => {
     // A cascade (admin.removeListing) goes through transition too: declines requested, cancels future approved.
     const cReq = await seed("requested", "2026-12-12", "2026-12-14", { toolId: tool2 });
     const cApp = await seed("approved", "2026-12-20", "2026-12-22", { toolId: tool2 });
-    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId: tool2, reason: "spam" })).toMatchObject({ ok: true });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, await minted(PEOPLE.admin.subject, "admin.tools.remove", { toolId: tool2, reason: "spam" }))).toMatchObject({ ok: true });
     expect(await getLoan(t, cReq)).toMatchObject({ status: "declined", closedAt: NOWISH });
     expect(await getLoan(t, cApp)).toMatchObject({ status: "cancelled", closedAt: NOWISH });
     // The approved loan from the top is still open.

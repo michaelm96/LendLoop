@@ -3,7 +3,7 @@ import type { Id } from "../../convex/_generated/dataModel";
 import { addDays, todayUtc } from "../../convex/lib/dates";
 import type { LoanStatus } from "../../convex/lib/domain";
 import type { ErrorCode } from "../../convex/lib/errors";
-import { caller, type T, type Users } from "../convex/setup";
+import { IDENTITIES, caller, minted, type T, type Users } from "../convex/setup";
 
 export type Role = "anonymous" | "owner" | "other" | "admin";
 export type Outcome = "allow" | `deny:${ErrorCode}`;
@@ -16,7 +16,10 @@ export type Row = {
   owner: Outcome;
   other: Outcome;
   admin: Outcome;
-  invoke: (t: T, who: Role, fx: Fixtures) => Promise<unknown>;
+  // Admin mutations only: the admin calling with no assertion, as a browser calling Convex directly would (7.4.2).
+  adminNoAssertion?: Outcome;
+  // assert: false sends an admin mutation without its assertion (the adminNoAssertion column).
+  invoke: (t: T, who: Role, fx: Fixtures, assert?: boolean) => Promise<unknown>;
 };
 
 const toolInput = { name: "Drill", category: "power_tools", condition: "good", description: "Cordless drill" } as const;
@@ -57,6 +60,12 @@ const suspendedOutsider = (t: T, by: Id<"users">) =>
       suspensionReason: "matrix fixture",
     }),
   );
+// Admin mutations take a server-minted assertion (convex/lib/assertion.ts): every caller gets a valid one for itself, as
+// the Next server would mint it, so the role decides; assert false sends none.
+const adminArgs = async <A extends Record<string, unknown>>(who: Role, action: string, args: A, assert = true) =>
+  assert && who !== "anonymous" ? minted(IDENTITIES[who].subject, action, args) : args;
+const ASSERTED =
+  "Called only through the admin page's server actions: the call carries a single-use assertion the Next server minted (HMAC-SHA256 with ADMIN_ASSERTION_KEY) for this admin, this action and exactly these args, valid 60 s; it is checked after the role and adminAction, before the target is read, and without a valid one the call is FORBIDDEN and audited (reason assertion_malformed, _bad_signature, _expired, _mismatch or _replayed; 7.4.2).";
 const ADMIN_ONLY = "Admin only (role read from the users table on every call); every other caller gets FORBIDDEN before the target is read.";
 const USER_CASCADE =
   "their own requested loans are cancelled (lender notified), requested loans on their tools are declined (borrower notified), approved loans with today < startDate on either side are cancelled (counterparty notified), loans in progress are untouched";
@@ -66,12 +75,23 @@ export const MATRIX: Row[] = [
     fn: "users.ensure",
     kind: "mutation",
     rule:
-      "Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName (\"Neighbor\" if unusable or holding a link, R45), email, lastSeenAt. Creates every new row with role user (trustedLender false) and never changes an existing row's role, trustedLender or suspension fields. Works while suspended. Returns null.",
+      "Any verified identity. Upserts only the caller's own row (by tokenIdentifier) from token claims: displayName (\"Neighbor\" if unusable or holding a link, R45), email, lastSeenAt. Creates every new row with role user (trustedLender false) and never changes an existing row's role, trustedLender or suspension fields. Also upserts the caller's own session row (the token's sid: firstSeenAt on insert, lastActiveAt every call); an ended sid is refused UNAUTHENTICATED (session_ended), so ensure never reopens one. Works while suspended. Returns null.",
     anonymous: "deny:UNAUTHENTICATED",
     owner: "allow",
     other: "allow",
     admin: "allow",
     invoke: (t, who) => caller(t, who).mutation(api.users.ensure, {}),
+  },
+  {
+    fn: "users.endSession",
+    kind: "mutation",
+    rule:
+      "Any verified identity with a sid (no users row needed, works while suspended; limited by its own endSession bucket, keyed by the sid, so a spent ensure bucket or another session of the same user cannot stop a sign-out). Sign-out (components/SignOut.tsx): sets endedAt on the caller's own session row only (by the token's sid), inserting it already ended if missing (when the caller has a users row), so every later call with that sid is refused UNAUTHENTICATED (session_ended, ASVS 7.4.1). Idempotent: an ended sid is let through and keeps its first endedAt. Returns null.",
+    anonymous: "deny:UNAUTHENTICATED",
+    owner: "allow",
+    other: "allow",
+    admin: "allow",
+    invoke: (t, who) => caller(t, who).mutation(api.users.endSession, {}),
   },
   {
     fn: "users.me",
@@ -230,12 +250,13 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.removeListing",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} Soft-removes any live tool (missing NOT_FOUND, already removed CONFLICT) with a reason of 1-200 characters, cleaned (else INVALID_INPUT), recording removedAt, removedBy and removalReason. In the same transaction: requested loans on the tool are declined (borrower notified), approved loans with today < startDate are cancelled (both parties notified), loans in progress are untouched; one loans.cascade_tool_removed audit row per closed loan. Returns the declined and cancelled counts.`,
+    rule: `${ADMIN_ONLY} ${ASSERTED} Soft-removes any live tool (missing NOT_FOUND, already removed CONFLICT) with a reason of 1-200 characters, cleaned (else INVALID_INPUT), recording removedAt, removedBy and removalReason. In the same transaction: requested loans on the tool are declined (borrower notified), approved loans with today < startDate are cancelled (both parties notified), loans in progress are untouched; one loans.cascade_tool_removed audit row per closed loan. Returns the declined and cancelled counts.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
     admin: "allow",
-    invoke: async (t, who, fx) => caller(t, who).mutation(api.admin.removeListing, { toolId: await ownedTool(t, fx), reason: "spam" }),
+    adminNoAssertion: "deny:FORBIDDEN",
+    invoke: async (t, who, fx, assert) => caller(t, who).mutation(api.admin.removeListing, await adminArgs(who, "admin.tools.remove", { toolId: await ownedTool(t, fx), reason: "spam" }, assert)),
   },
   {
     fn: "admin.listLoans",
@@ -260,32 +281,35 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.setTrustedLender",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} Sets or clears a user's trustedLender flag (missing user NOT_FOUND, anonymized user CONFLICT). The flag is a badge only and grants no permission.`,
+    rule: `${ADMIN_ONLY} ${ASSERTED} Sets or clears a user's trustedLender flag (missing user NOT_FOUND, anonymized user CONFLICT). The flag is a badge only and grants no permission.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
     admin: "allow",
-    invoke: (t, who, fx) => caller(t, who).mutation(api.admin.setTrustedLender, { userId: fx.users.owner, trusted: true }),
+    adminNoAssertion: "deny:FORBIDDEN",
+    invoke: async (t, who, fx, assert) => caller(t, who).mutation(api.admin.setTrustedLender, await adminArgs(who, "admin.users.setTrusted", { userId: fx.users.owner, trusted: true }, assert)),
   },
   {
     fn: "admin.suspendUser",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND) and not be anonymized (CONFLICT), must not be the caller and must have role user (FORBIDDEN: only the operator suspends an admin), and must not already be suspended (CONFLICT); reason 1-200 characters, cleaned (INVALID_INPUT). Sets suspendedAt, suspendedBy and suspensionReason, so the target is denied ACCOUNT_SUSPENDED on their next call. In the same transaction ${USER_CASCADE}; their listings are hidden by the owner filter, not removed; one loans.cascade_suspend audit row per closed loan. Returns clerkUserId (for the Clerk ban) and the counts.`,
+    rule: `${ADMIN_ONLY} ${ASSERTED} The target must exist (NOT_FOUND) and not be anonymized (CONFLICT), must not be the caller and must have role user (FORBIDDEN: only the operator suspends an admin), and must not already be suspended (CONFLICT); reason 1-200 characters, cleaned (INVALID_INPUT). Sets suspendedAt, suspendedBy and suspensionReason and ends every open session of the target (ASVS 7.4.2), so a token they already hold is refused UNAUTHENTICATED (session_ended) and a new sign-in is denied ACCOUNT_SUSPENDED. In the same transaction ${USER_CASCADE}; their listings are hidden by the owner filter, not removed; one loans.cascade_suspend audit row per closed loan. Returns clerkUserId (for the Clerk ban) and the counts.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
     admin: "allow",
-    invoke: (t, who, fx) => caller(t, who).mutation(api.admin.suspendUser, { userId: fx.users.owner, reason: "spam" }),
+    adminNoAssertion: "deny:FORBIDDEN",
+    invoke: async (t, who, fx, assert) => caller(t, who).mutation(api.admin.suspendUser, await adminArgs(who, "admin.users.suspend", { userId: fx.users.owner, reason: "spam" }, assert)),
   },
   {
     fn: "admin.unsuspendUser",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND), not be anonymized (CONFLICT), have role user (FORBIDDEN: an admin's suspension is lifted by the operator), be suspended (CONFLICT) and not have been suspended by the operator (FORBIDDEN: only the operator lifts its own suspensions). Clears the suspension: access and listings come back; loans closed by the suspension stay closed. Returns clerkUserId (for the Clerk unban).`,
+    rule: `${ADMIN_ONLY} ${ASSERTED} The target must exist (NOT_FOUND), not be anonymized (CONFLICT), have role user (FORBIDDEN: an admin's suspension is lifted by the operator), be suspended (CONFLICT) and not have been suspended by the operator (FORBIDDEN: only the operator lifts its own suspensions). Clears the suspension: access and listings come back; loans closed by the suspension stay closed. Returns clerkUserId (for the Clerk unban).`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
     admin: "allow",
-    invoke: async (t, who, fx) => caller(t, who).mutation(api.admin.unsuspendUser, { userId: await suspendedOutsider(t, fx.users.admin) }),
+    adminNoAssertion: "deny:FORBIDDEN",
+    invoke: async (t, who, fx, assert) => caller(t, who).mutation(api.admin.unsuspendUser, await adminArgs(who, "admin.users.unsuspend", { userId: await suspendedOutsider(t, fx.users.admin) }, assert)),
   },
   {
     fn: "admin.confirmSuspended",
@@ -320,7 +344,7 @@ export const OPERATOR_FUNCTIONS: OperatorFn[] = [
   },
   {
     fn: "internal.admin.suspendUser",
-    rule: `Suspends the one non-anonymized user with exactly that email (NOT_FOUND or CONFLICT as for setRole), admins included. Already suspended CONFLICT; reason 1-200 characters, cleaned (INVALID_INPUT). In the same transaction ${USER_CASCADE}; their listings are hidden. One loans.cascade_suspend audit row per closed loan. Returns userId and clerkUserId; the Clerk ban is a manual step.`,
+    rule: `Suspends the one non-anonymized user with exactly that email (NOT_FOUND or CONFLICT as for setRole), admins included. Already suspended CONFLICT; reason 1-200 characters, cleaned (INVALID_INPUT). Ends every open session of the target, as the admin path does. In the same transaction ${USER_CASCADE}; their listings are hidden. One loans.cascade_suspend audit row per closed loan. Returns userId and clerkUserId; the Clerk ban is a manual step.`,
   },
   {
     fn: "internal.admin.unsuspendUser",
@@ -404,19 +428,19 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
     fn: "retention.run",
     kind: "systemMutation",
     trigger: "Cron retention, daily at 03:00 UTC.",
-    rule: "Starts one retention run (spec §6.8, ASVS 14.2.7): runs the loans step itself and schedules retention.step for the rest, one transaction per step (R61), in the order loans, tools, outbox, reminders, automationEvents, auditEvents, users. Every cutoff is measured from this call's time, and \"older than\" is strictly before the cutoff. Loans step: closed loans (declined, cancelled, returned, notReturned) closed more than 180 days ago, by closedAt, or by _creationTime when closedAt is unset (rows closed before Layer 2), at most 500 per pass across the four statuses (a full pass runs again, R75). Requested and approved loans are never deleted. Its requestId names the whole run.",
+    rule: "Starts one retention run (spec §6.8, ASVS 14.2.7): runs the loans step itself and schedules retention.step for the rest, one transaction per step (R61), in the order loans, tools, outbox, reminders, automationEvents, auditEvents, sessions, users. Every cutoff is measured from this call's time, and \"older than\" is strictly before the cutoff. Loans step: closed loans (declined, cancelled, returned, notReturned) closed more than 180 days ago, by closedAt, or by _creationTime when closedAt is unset (rows closed before Layer 2), at most 500 per pass across the four statuses (a full pass runs again, R75). Requested and approved loans are never deleted. Its requestId names the whole run.",
   },
   {
     fn: "retention.step",
     kind: "systemMutation",
     trigger: "Scheduled by retention.run, and by each step for the next one.",
-    rule: "One pass of one retention step per call, carrying the run's start time, requestId, the counts so far and the pass number (optional, missing means 1, so a step scheduled before R75 still validates); the start time is never taken later than the step's own clock. tools: removed tools whose removedAt is more than 30 days old and that no loan references (any status), at most 500 per pass; live tools are never deleted. outbox: delivered or skipped rows settled more than 30 days ago and dead rows more than 90 days ago (by nextAttemptAt, the settle time), at most 500 per pass; pending and sending rows are never deleted. reminders (by recordedAt) and automationEvents (by at): more than 90 days old, at most 500 each per pass. auditEvents: more than 365 days old (by at), at most 500 per pass; nothing else deletes audit rows. A pass of one of these delete steps (loans, tools, outbox, reminders, automationEvents, auditEvents) that reaches 500 runs the same step again as a new pass in the same run, with the counts summed, up to 200 passes (R75); a full 200th pass logs retention.backlog (the run's requestId, the step and passes) and the chain moves on. users: non-anonymized users last seen more than 365 days ago with no requested or approved loan on either side and no live listing are anonymized through the operator's cascade (email, displayName and suspensionReason cleared, role user, trustedLender false, anonymizedAt set; actor system), at most 100 per run (one pass); anonymized users are never read again. A suspended owner's listings are hidden, not live, so they don't block (R65): the cascade soft-removes them (removalReason account_anonymized, one tools.cascade_anonymize row each, actor system); the step stops once a run's anonymizations have removed 100 listings. The tools and users scans read a page (500 tools, 300 users) from a cursor kept in retentionCursors and wrap to the start at the cutoff or the end, so blocked rows can't starve the rows behind them; a stored cursor the backend refuses is reset to the start in the same run and logged as retention.cursor_reset with the cursor name. Each pass logs retention.step with its count; a failing pass also logs retention.step_failed with its own requestId and the run's. The users step, last, writes the run's one audit row: action retention.run, actor system, targetType retention, reason `loans=<n> reminders=<n> automationEvents=<n> outbox=<n> tools=<n> auditEvents=<n> anonymized=<n>`, written even when all are 0. A failing pass stops the chain: earlier passes stay committed and no run row is written.",
+    rule: "One pass of one retention step per call, carrying the run's start time, requestId, the counts so far (their sessions count optional, so a step scheduled before the sessions step existed still validates) and the pass number (optional, missing means 1, so a step scheduled before R75 still validates); the start time is never taken later than the step's own clock. tools: removed tools whose removedAt is more than 30 days old and that no loan references (any status), at most 500 per pass; live tools are never deleted. outbox: delivered or skipped rows settled more than 30 days ago and dead rows more than 90 days ago (by nextAttemptAt, the settle time), at most 500 per pass; pending and sending rows are never deleted. reminders (by recordedAt) and automationEvents (by at): more than 90 days old, at most 500 each per pass. auditEvents: more than 365 days old (by at), at most 500 per pass; nothing else deletes audit rows. sessions: rows ended more than 8 days ago (by endedAt; open rows never match) and rows whose lastActiveAt is more than 8 days old (Clerk's 7-day session lifetime plus a day), at most 500 per pass across both. A pass of one of these delete steps (loans, tools, outbox, reminders, automationEvents, auditEvents, sessions) that reaches 500 runs the same step again as a new pass in the same run, with the counts summed, up to 200 passes (R75); a full 200th pass logs retention.backlog (the run's requestId, the step and passes) and the chain moves on. users: non-anonymized users last seen more than 365 days ago with no requested or approved loan on either side and no live listing are anonymized through the operator's cascade (email, displayName and suspensionReason cleared, role user, trustedLender false, anonymizedAt set; actor system), at most 100 per run (one pass); anonymized users are never read again. A suspended owner's listings are hidden, not live, so they don't block (R65): the cascade soft-removes them (removalReason account_anonymized, one tools.cascade_anonymize row each, actor system); the step stops once a run's anonymizations have removed 100 listings. The tools and users scans read a page (500 tools, 300 users) from a cursor kept in retentionCursors and wrap to the start at the cutoff or the end, so blocked rows can't starve the rows behind them; a stored cursor the backend refuses is reset to the start in the same run and logged as retention.cursor_reset with the cursor name. Each pass logs retention.step with its count; a failing pass also logs retention.step_failed with its own requestId and the run's. The users step, last, writes the run's one audit row: action retention.run, actor system, targetType retention, reason `loans=<n> reminders=<n> automationEvents=<n> outbox=<n> tools=<n> auditEvents=<n> sessions=<n> anonymized=<n>`, written even when all are 0. A failing pass stops the chain: earlier passes stay committed and no run row is written.",
   },
   {
     fn: "retention.purgeNonces",
     kind: "systemMutation",
     trigger: "Cron nonce-purge, hourly at :30.",
-    rule: "Deletes usedNonces whose expiresAt is strictly before now, at most 1000 per run (the rest wait for the next run). A nonce whose expiresAt equals now is kept: its TTL equals the freshness span, so its envelope may still be fresh. Logs retention.purge_nonces with the count; writes no audit row.",
+    rule: "Deletes usedNonces whose expiresAt is strictly before now, and adminNonces (spent admin assertions) whose exp is strictly before now, at most 1000 of each per run (the rest wait for the next run). A nonce whose expiry equals now is kept: an n8n envelope may still be fresh then, and an admin assertion still verifies at its exp. Logs retention.purge_nonces with both counts; writes no audit row.",
   },
 ];
 

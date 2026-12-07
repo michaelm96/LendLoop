@@ -25,8 +25,9 @@ import {
 } from "../_generated/server";
 import { internal } from "../_generated/api";
 import type { Doc } from "../_generated/dataModel";
+import { argsHash, verifyAssertion, withoutAssertion } from "./assertion";
 import { writeAudit } from "./audit";
-import { PendingSessionError, SuspendedCallerError, assertAdmin, assertNotSuspended, getCaller, isActiveSession, resolveCaller } from "./authz";
+import { SessionError, SuspendedCallerError, assertAdmin, assertNotSuspended, checkSession, getCaller, resolveCaller } from "./authz";
 import { todayUtc } from "./dates";
 import { AppError, type ErrorCode, type Result } from "./errors";
 import { rateLimiter, type LimitName } from "./limits";
@@ -46,7 +47,7 @@ type MutationDef<A extends PropertyValidators, P extends Plan, O> = {
   action: string;
   args: A;
   // The function's own bucket (lib/limits.ts). humanTiming and, for admins, adminAction always apply on top.
-  limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure" | "n8nAuthProbe">;
+  limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure" | "endSession" | "n8nAuthProbe">;
   check: (ctx: CheckCtx, args: ObjectType<A>) => Promise<P>; // read-only; throw AppError to deny
   run: (ctx: RunCtx, args: ObjectType<A>, plan: P) => Promise<O>; // writes only; must not throw AppError
   // For creates: the new id only exists after run. Any throw here rolls the whole mutation back.
@@ -74,7 +75,7 @@ function readOnly(db: DatabaseWriter): DatabaseReader {
 
 const actorOf = (e: AppError, user: Doc<"users"> | undefined) =>
   user?._id ?? (e instanceof SuspendedCallerError ? e.actorId : undefined);
-const subjectOf = (e: AppError) => (e instanceof PendingSessionError ? e.subject : undefined);
+const subjectOf = (e: AppError) => (e instanceof SessionError ? e.subject : undefined);
 
 // Only wrapper-made ConvexErrors may reach a client: Convex never redacts a ConvexError's data.
 // Other errors pass through unchanged (Convex redacts their message). Callers always rethrow the
@@ -151,11 +152,27 @@ async function limit(ctx: MutationCtx, name: LimitName, key: string): Promise<vo
   if (!ok) throw new AppError("RATE_LIMITED", `${name} retryAfter=${Math.ceil(retryAfter)}`);
 }
 
+// 7.4.2 part 2: an admin mutation carries an assertion the Next server minted (lib/assertion.ts) for this admin (by Clerk
+// id), this action and exactly these args, within 60 s. Verified with ADMIN_ASSERTION_KEY (unset or empty fails closed),
+// then its nonce is spent in adminNonces, in this transaction: a replay, even of a call that check then refused, is
+// assertion_replayed; a call that rolls back gives the nonce back. Every refusal is FORBIDDEN, audited as any deny with
+// reason assertion_<why>, which never holds the token or the key.
+async function spendAssertion(ctx: MutationCtx, user: Doc<"users">, action: string, args: Record<string, unknown>, now: number, requestId: string) {
+  const key = process.env.ADMIN_ASSERTION_KEY;
+  if (!key) log("error", "admin.assertion_key_missing", { requestId, fn: action });
+  const token = typeof args.assertion === "string" ? args.assertion : undefined;
+  const r = await verifyAssertion(key, token, { action, argsHash: await argsHash(args), sub: user.clerkUserId }, now);
+  if (!r.ok) throw new AppError("FORBIDDEN", `assertion_${r.reason}`);
+  if (await ctx.db.query("adminNonces").withIndex("by_nonce", (q) => q.eq("nonce", r.nonce)).first()) throw new AppError("FORBIDDEN", "assertion_replayed");
+  await ctx.db.insert("adminNonces", { nonce: r.nonce, exp: r.exp });
+}
+
 // check (reader-only) decides; run (writer) acts. A deny commits only its audit row, because check
 // had nothing it could write with. Non-AppError throws propagate (foreign ConvexErrors masked):
 // rollback, generic client error. humanTiming is taken as soon as the caller's users row is resolved, before the
 // suspension and admin checks, so every deny that writes an audit row is bounded too (R50). The other limits follow
-// the admin check. All limits run before check, so a limited call reads no target; a call any later step denies has
+// the admin check; an admin's assertion is checked and spent after adminAction (so adminAction bounds a flood of bad
+// ones) and before def.limit. All limits run before check, so a limited call reads no target; a call any later step denies has
 // still spent its tokens, and a call that rolls back gets them back.
 function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
   kind: string,
@@ -163,12 +180,14 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
   def: MutationDef<A, P, O>,
 ): RegisteredMutation<"public", ObjectType<A>, Promise<Result<O>>> {
   const m = mutation({
-    args: def.args,
-    handler: async (ctx, args: ObjectType<A>): Promise<Result<O>> => {
+    // optional, so a call without one is refused FORBIDDEN and audited, not dropped by the validator unaudited
+    args: (admin ? { ...def.args, assertion: v.optional(v.string()) } : def.args) as A,
+    handler: async (ctx, all: ObjectType<A>): Promise<Result<O>> => {
       const requestId = crypto.randomUUID();
       const now = Date.now();
       const today = todayUtc(now);
       const db = readOnly(ctx.db);
+      const args = (admin ? withoutAssertion(all) : all) as ObjectType<A>; // check and run never see the assertion
       let user: Doc<"users"> | undefined;
       let plan: P;
       // Only the caller checks, the limits and check may deny. An AppError from run is a bug and must roll back.
@@ -178,6 +197,7 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
         assertNotSuspended(user);
         if (admin) assertAdmin(user);
         if (admin) await limit(ctx, "adminAction", user._id);
+        if (admin) await spendAssertion(ctx, user, def.action, all, now, requestId);
         if (def.limit) await limit(ctx, def.limit, user._id);
         plan = await def.check({ db, user, now, today }, args);
       } catch (e) {
@@ -227,19 +247,34 @@ export function userMutation<A extends PropertyValidators, P extends Plan, O>(de
   return auditedMutation("userMutation", false, def);
 }
 
+// The public args gain `assertion` (see spendAssertion); check and run get def.args only.
 export function adminMutation<A extends PropertyValidators, P extends Plan, O>(def: MutationDef<A, P, O>) {
-  return auditedMutation("adminMutation", true, def);
+  return auditedMutation("adminMutation", true, def) as unknown as RegisteredMutation<"public", ObjectType<A> & { assertion?: string }, Promise<Result<O>>>;
 }
 
-// Only users.ensure uses this: identity required, users row not required. Limited by `ensure`, keyed by
-// identity.subject (there may be no users row yet); no humanTiming. A limited call is log-only.
+// users.ensure and users.endSession: identity required, users row not required. The session checks (checkSession) run
+// first; endedOk lets users.endSession through on an ended sid, so it stays idempotent. Limited by `ensure`, keyed by
+// identity.subject (there may be no users row yet), or by `endSession` when endedOk is set (a spent ensure bucket must
+// not stop sign-out), keyed by the sid: a sid can only end itself, so another session of the same user (a stolen one)
+// can't spend this one's sign-out. No humanTiming. Every deny is log-only.
+// A handler returns this to refuse the call after writing its own audit row: the wrapper logs the deny and answers
+// {ok:false}. Throwing would roll the audit row back. Return it before any other write: the transaction commits
+// whatever the handler wrote (review M-9).
+export class Denied {
+  constructor(
+    readonly code: Extract<AppError["code"], "NOT_PROVISIONED">,
+    readonly reason: string,
+  ) {}
+}
+
 export function identityMutation<A extends PropertyValidators, R>(def: {
   action: string;
   args: A;
+  endedOk?: true;
   handler: (
-    ctx: { db: DatabaseWriter; identity: UserIdentity; now: number; requestId: string },
+    ctx: { db: DatabaseWriter; identity: UserIdentity; sid: string; now: number; requestId: string },
     args: ObjectType<A>,
-  ) => Promise<R>;
+  ) => Promise<R | Denied>;
 }): RegisteredMutation<"public", ObjectType<A>, Promise<Result<R>>> {
   const m = mutation({
     args: def.args,
@@ -250,19 +285,29 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
         log("warn", "authz.deny", { requestId, fn: def.action, decision: "deny", code: "UNAUTHENTICATED", reason: "no identity" });
         return { ok: false, code: "UNAUTHENTICATED" };
       }
-      if (!isActiveSession(identity)) {
-        log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "UNAUTHENTICATED", reason: "session_pending" });
-        return { ok: false, code: "UNAUTHENTICATED" };
-      }
       let data: R;
       try {
-        const { ok, retryAfter } = await rateLimiter.limit(ctx, "ensure", { key: identity.subject });
+        let sid: string;
+        try {
+          sid = await checkSession(ctx.db, identity, def.endedOk);
+        } catch (e) {
+          if (!(e instanceof SessionError)) throw e;
+          log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: e.code, reason: e.reason });
+          return { ok: false, code: e.code };
+        }
+        const bucket = def.endedOk ? "endSession" : "ensure";
+        const { ok, retryAfter } = await rateLimiter.limit(ctx, bucket, { key: def.endedOk ? sid : identity.subject });
         if (!ok) {
-          const reason = `ensure retryAfter=${Math.ceil(retryAfter)}`;
+          const reason = `${bucket} retryAfter=${Math.ceil(retryAfter)}`;
           log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "RATE_LIMITED", reason });
           return { ok: false, code: "RATE_LIMITED" };
         }
-        data = await def.handler({ db: ctx.db, identity, now: Date.now(), requestId }, args);
+        const out = await def.handler({ db: ctx.db, identity, sid, now: Date.now(), requestId }, args);
+        if (out instanceof Denied) {
+          log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: out.code, reason: out.reason });
+          return { ok: false, code: out.code };
+        }
+        data = out;
       } catch (e) {
         throw masked(e, requestId, def.action);
       }

@@ -103,18 +103,37 @@ export async function unsuspendAccount(db: DatabaseWriter, userId: Id<"users">) 
 
 // Spec §6.8, for the operator's anonymizeUser and retention's inactive users: close open activity, soft-remove
 // listings, then wipe the personal fields. Loans and audit rows keep only the id, so the user shows as "deleted user".
-// Privileges drop too (least privilege, ASVS 8.2): signing in again reactivates the row through users.ensure as a plain,
-// untrusted user.
+// Privileges drop too (least privilege, ASVS 8.2). anonymizedBy records who: signing in again reactivates only a
+// retention-anonymized row (through users.ensure, as a plain, untrusted user); an operator-erased row stays erased.
 export async function anonymizeAccount(db: DatabaseWriter, userId: Id<"users">, c: Ctx) {
   const out = await closeOpenActivity(db, userId, { ...c, mode: "anonymize" });
   // suspendedAt and suspendedBy stay, so a reactivated row is still suspended; the reason is free text and goes.
-  await db.patch(userId, { email: undefined, displayName: undefined, suspensionReason: undefined, anonymizedAt: c.now, role: "user", trustedLender: false });
+  await db.patch(userId, { email: undefined, displayName: undefined, suspensionReason: undefined, anonymizedAt: c.now, anonymizedBy: c.actor === "operator" ? "operator" : "retention", role: "user", trustedLender: false });
   return out;
 }
 
+// At most this many open session rows per user (users.ensure ends the least recently active to make room), so endSessionsOf writes a
+// bounded number of rows inside a suspension's transaction, well under Convex's per-transaction write limit (review M-2).
+// Rows stay open until a sign-out, a suspension or 8 idle days, so a real user's count is a few devices.
+export const OPEN_SESSIONS_MAX = 50;
+
+// Ends every open session row of a user (ASVS 7.4.1): their tokens are refused from this transaction on. Returns how
+// many it ended (at most OPEN_SESSIONS_MAX, once idle retention has cleared rows written before the cap). Already-ended
+// rows keep their endedAt.
+export async function endSessionsOf(db: DatabaseWriter, userId: Id<"users">, now: number): Promise<number> {
+  const open = await db
+    .query("sessions")
+    .withIndex("by_user", (q) => q.eq("userId", userId).eq("endedAt", undefined))
+    .collect();
+  for (const s of open) await db.patch(s._id, { endedAt: now });
+  return open.length;
+}
+
 // Both suspend paths (admin and operator). The caller's check has already refused admins (admin path only),
-// self-targets and a second suspension. suspendedBy has no "system" (the job never suspends).
+// self-targets and a second suspension. suspendedBy has no "system" (the job never suspends). Disabling the account
+// ends its sessions at once (ASVS 7.4.2): a token it already holds is refused UNAUTHENTICATED (session_ended).
 export async function suspendAccount(db: DatabaseWriter, u: Doc<"users">, reason: string, c: Ctx & { actor: Exclude<Actor, "system"> }) {
   await db.patch(u._id, { suspendedAt: c.now, suspendedBy: c.actor, suspensionReason: reason });
+  await endSessionsOf(db, u._id, c.now);
   return closeOpenActivity(db, u._id, { ...c, mode: "suspend" });
 }

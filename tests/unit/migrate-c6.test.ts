@@ -73,8 +73,9 @@ const gitIn = (cwd: string, ...args: string[]) =>
 
 // By default a checkout set up before C6, with history: a commit holding PRE_C6, then one adding the scripts; OLD_ENV;
 // and .env.local at mode 644 (README §2's old copy step). `git: false` leaves no history, and `git: "root"` only the
-// commit adding the scripts, so it has no parent; `fresh` starts with no .env or .env.local, as a new clone does;
-// `script` runs gen-secrets.sh instead; `files` are written first (secrets/…).
+// commit adding the scripts, so it has no parent; `fresh` starts with no .env or .env.local, as a new clone does, and
+// reads back secrets/compose.env, where a fresh gen-secrets.sh writes since the secrets split; `script` runs gen-secrets.sh
+// instead, on the .env layout from before the split unless fresh (LENDLOOP_ENV_FILE=.env); `files` are written first.
 function run(args: string[], o: Opts = {}) {
   dir = mkdtempSync(join(tmpdir(), "lendloop-migrate-c6-"));
   for (const d of ["scripts", "bin"]) mkdirSync(join(dir, d));
@@ -136,10 +137,19 @@ function run(args: string[], o: Opts = {}) {
     cwd: dir,
     encoding: "utf8",
     timeout: 30_000,
-    env: { NODE_ENV: "test", PATH: `${join(dir, "bin")}:/usr/bin:/bin`, HOME: dir, REC: rec, COMPOSE_PROJECT_NAME: "lltest", ...answers },
+    env: {
+      NODE_ENV: "test",
+      PATH: `${join(dir, "bin")}:/usr/bin:/bin`,
+      HOME: dir,
+      REC: rec,
+      COMPOSE_PROJECT_NAME: "lltest",
+      ...(o.script === "gen-secrets.sh" && o.fresh !== true ? { LENDLOOP_ENV_FILE: ".env" } : {}),
+      ...answers,
+    },
   });
   const calls = readFileSync(rec, "utf8").split("\n").filter(Boolean);
-  const env = existsSync(join(dir, ".env")) ? readFileSync(join(dir, ".env"), "utf8") : "";
+  const envPath = join(dir, o.fresh === true ? "secrets/compose.env" : ".env");
+  const env = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
   return { status: r.status, stdout: r.stdout, stderr: r.stderr, calls, dir, env };
 }
 const at = (calls: string[], start: string) => calls.findIndex((c) => c.startsWith(start));
@@ -202,7 +212,8 @@ describe("scripts/migrate-c6.sh", () => {
     expect(env.at(-1)).toBe("LENDLOOP_C6_LAYOUT=c6"); // written last, once every check passed
     expect(statSync(join(r.dir, ".env")).mode & 0o777).toBe(0o600);
     expect(statSync(join(r.dir, ".env.local")).mode & 0o777).toBe(0o600); // was 644
-    expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toBe("CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\n"); // not replaced
+    // not replaced: gen-secrets.sh --add-missing only adds the admin assertion key (7.4.2) it lacked
+    expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toMatch(/^CONVEX_SELF_HOSTED_URL=http:\/\/127\.0\.0\.1:3210\nADMIN_ASSERTION_KEY=[0-9a-f]{64}\n$/);
     for (const line of env.slice(1, -1)) expect(r.stdout + r.stderr).not.toContain(line.slice(line.indexOf("=") + 1));
   });
 
@@ -292,12 +303,15 @@ describe("scripts/migrate-c6.sh", () => {
 });
 
 describe("scripts/gen-secrets.sh (13.3.2)", () => {
-  it("on a fresh checkout writes .env, with the layout marker, the secret files and their marker, and .env.local at mode 600, prints no value, and refuses a second run", () => {
+  it("on a fresh checkout writes secrets/compose.env, with the layout marker, the secret files and their marker, and .env.local at mode 600, prints no value, and refuses a second run", () => {
     const r = run([], { script: "gen-secrets.sh", fresh: true });
     expect(r.status).toBe(0);
-    expect(statSync(join(r.dir, ".env")).mode & 0o777).toBe(0o600);
+    expect(statSync(join(r.dir, "secrets/compose.env")).mode & 0o777).toBe(0o600);
+    expect(existsSync(join(r.dir, ".env"))).toBe(false);
     expect(statSync(join(r.dir, ".env.local")).mode & 0o777).toBe(0o600);
-    expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toBe(readFileSync(new URL(".env.local.example", REPO), "utf8"));
+    // The example, with a fresh admin assertion key (7.4.2) in place of its empty line.
+    const example = readFileSync(new URL(".env.local.example", REPO), "utf8").replace(/^ADMIN_ASSERTION_KEY=\n/m, "");
+    expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toMatch(new RegExp(`^${example.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}ADMIN_ASSERTION_KEY=[0-9a-f]{64}\n$`));
     const env = r.env.trim().split("\n");
     expect(env.map((l) => l.split("=")[0])).toEqual([
       "INSTANCE_NAME", "INSTANCE_SECRET", "N8N_ENCRYPTION_KEY", "N8N_RUNNERS_AUTH_TOKEN",
@@ -311,14 +325,14 @@ describe("scripts/gen-secrets.sh (13.3.2)", () => {
     for (const line of env.slice(1, -1)) expect(r.stdout + r.stderr).not.toContain(line.slice(line.indexOf("=") + 1));
     const again = spawnSync("/bin/bash", [join(r.dir, "scripts", "gen-secrets.sh")], { encoding: "utf8", env: { NODE_ENV: "test", PATH: "/usr/bin:/bin" } });
     expect(again.status).toBe(1);
-    expect(again.stderr).toContain("refusing to overwrite .env");
+    expect(again.stderr).toContain("refusing to overwrite secrets/compose.env");
   });
 
   it("a fresh run refuses while secrets/ holds a file from an earlier install, and writes nothing", () => {
     const r = run([], { script: "gen-secrets.sh", fresh: true, files: { "secrets/n8n-encryption-key": "9".repeat(64) } });
     expect(r.status).toBe(1);
     expect(r.stderr).toContain("refusing to overwrite secrets/");
-    expect(existsSync(join(r.dir, ".env"))).toBe(false);
+    expect(existsSync(join(r.dir, "secrets/compose.env"))).toBe(false);
     expect(readFileSync(join(r.dir, "secrets/n8n-encryption-key"), "utf8")).toBe("9".repeat(64));
     expect(r.calls).toEqual([]);
   });
@@ -330,10 +344,10 @@ describe("scripts/gen-secrets.sh (13.3.2)", () => {
     const first = keys();
     expect(first.stderr).toBe("");
     expect(first.status).toBe(0);
-    expect(readFileSync(join(r.dir, ".env"), "utf8")).toMatch(/\nLENDLOOP_C2N_KEY=[0-9a-f]{64}\nLENDLOOP_N2C_KEY=[0-9a-f]{64}\nLENDLOOP_C2N_KEY_ID=c2n-1\nLENDLOOP_N2C_KEY_ID=n2c-1\n$/);
+    expect(readFileSync(join(r.dir, "secrets/compose.env"), "utf8")).toMatch(/\nLENDLOOP_C2N_KEY=[0-9a-f]{64}\nLENDLOOP_N2C_KEY=[0-9a-f]{64}\nLENDLOOP_C2N_KEY_ID=c2n-1\nLENDLOOP_N2C_KEY_ID=n2c-1\n$/);
     const second = keys();
     expect(second.status).toBe(1);
-    expect(second.stderr).toContain("refusing: .env already has LENDLOOP_* keys");
+    expect(second.stderr).toContain("refusing: secrets/compose.env already has LENDLOOP_* keys");
   });
 
   it("--add-missing treats an empty KEY= as missing, never swallows a name after a last line with no newline, and writes no layout marker", () => {
@@ -372,19 +386,20 @@ describe("scripts/gen-secrets.sh (13.3.2)", () => {
     expectFiles(r.dir, r.env);
     for (const line of C6_ENV.trim().split("\n")) expect(r.stdout + r.stderr).not.toContain(line.slice(line.indexOf("=") + 1));
     // A second run changes nothing: the files are compared, never rewritten.
-    const again = spawnSync("/bin/bash", [join(r.dir, "scripts", "gen-secrets.sh"), "--add-missing"], { encoding: "utf8", env: { NODE_ENV: "test", PATH: "/usr/bin:/bin" } });
+    const again = spawnSync("/bin/bash", [join(r.dir, "scripts", "gen-secrets.sh"), "--add-missing"], { encoding: "utf8", env: { NODE_ENV: "test", PATH: "/usr/bin:/bin", LENDLOOP_ENV_FILE: ".env" } });
     expect(again.status).toBe(0);
     expect(readFileSync(join(r.dir, ".env"), "utf8")).toBe(r.env);
     expectFiles(r.dir, r.env);
   });
 
-  // Compose honours `export K=`, indented and spaced lines and takes the last of several (review I2): gen-secrets.sh reads
+  // Compose honours `export K=`, `K: v`, indented and spaced lines and takes the last of several (review I2): gen-secrets.sh reads
   // only plain lines, so it refuses any other form of a stack's own key rather than guess which value the stack runs with.
   it.each<[string, string, string]>([
     ["a duplicate", "N8N_ENCRYPTION_KEY", `N8N_ENCRYPTION_KEY=${"7".repeat(64)}\nN8N_ENCRYPTION_KEY=${"2".repeat(64)}`],
     ["an export line", "N8N_ENCRYPTION_KEY", `export N8N_ENCRYPTION_KEY=${"2".repeat(64)}`],
     ["an indented line beside the plain one", "N8N_ENCRYPTION_KEY", `N8N_ENCRYPTION_KEY=${"2".repeat(64)}\n  N8N_ENCRYPTION_KEY=${"7".repeat(64)}`],
     ["spaces around =", "POSTGRES_PASSWORD", `POSTGRES_PASSWORD = ${"4".repeat(48)}`],
+    ["a `KEY: value` line beside the plain one (C6b minor N2)", "N8N_ENCRYPTION_KEY", `N8N_ENCRYPTION_KEY=${"2".repeat(64)}\nN8N_ENCRYPTION_KEY: ${"7".repeat(64)}`],
     ["a duplicate superuser password on the C6 layout", "POSTGRES_SUPERUSER_PASSWORD", `POSTGRES_SUPERUSER_PASSWORD=${"5".repeat(48)}\nPOSTGRES_SUPERUSER_PASSWORD=${"8".repeat(48)}`],
   ])("--add-missing refuses %s of a stack's own key and changes nothing", (_what, key, lines) => {
     const env = `${C6_ENV.split("\n").filter((l) => !l.startsWith(`${key}=`)).join("\n").trimEnd()}\n${lines}\n`;
@@ -470,10 +485,11 @@ const fromEnv = (env: string, key: string) =>
     .filter((l) => l.startsWith(`${key}=`))
     .at(-1)
     ?.slice(key.length + 1);
-// Exactly the four files, each .env's value with no newline, at 644, in secrets/ at 700 (review I1).
+// Exactly the four files, each the env file's value with no newline, at 644, in secrets/ at 700 (review I1). Beside them,
+// on the split layout, the env files themselves (compose.env, convex-admin.env), at 600.
 function expectFiles(d: string, env: string) {
   expect(statSync(join(d, "secrets")).mode & 0o777).toBe(0o700);
-  expect(readdirSync(join(d, "secrets")).sort()).toEqual(FILES.map(([f]) => f).sort());
+  expect(readdirSync(join(d, "secrets")).filter((f) => !f.endsWith(".env")).sort()).toEqual(FILES.map(([f]) => f).sort());
   for (const [file, key] of FILES) {
     expect(readFileSync(join(d, "secrets", file), "utf8"), file).toBe(fromEnv(env, key));
     expect(statSync(join(d, "secrets", file)).mode & 0o777, file).toBe(0o644);
@@ -539,6 +555,13 @@ describe("scripts/check-secret-files.sh", () => {
     const both = check({ ENV_N8N_RUNNERS_AUTH_TOKEN: "" }, { ...written, "secrets/n8n-runners-auth-token": "" });
     expect(both.status).toBe(1);
     expect(both.stdout).toContain("DIFFERS: secrets/n8n-runners-auth-token");
+  });
+
+  it("a running value with a newline the file lacks is a difference: only printenv's own newline is dropped (C6b minor N1)", () => {
+    const r = check({ ENV_N8N_ENCRYPTION_KEY: `${"2".repeat(64)}\n` });
+    expect(r.status).toBe(1);
+    expect(r.stdout).toContain("DIFFERS: secrets/n8n-encryption-key");
+    expect(r.stdout).toContain("same: secrets/n8n-db-password");
   });
 
   it("a file with a newline the running value lacks is a difference: the comparison is byte for byte", () => {

@@ -2,6 +2,12 @@
 // strictly before the cutoff: a row exactly at it is kept.
 const DAY = 86_400_000;
 
+// Clerk's absolute session lifetime: 7 days, the Hobby plan's locked default (Clerk Dashboard, read 2026-12-03;
+// docs/security/sessions.md). The two session periods below must outlast it: a session row deleted while Clerk still
+// honours its sid lets that sid in again (users.ensure re-inserts it open). If the lifetime is ever raised, raise this
+// with it (review M-7; docs/production-note.md).
+export const CLERK_SESSION_LIFETIME_MS = 7 * DAY;
+
 export const RETENTION = {
   closedLoanMs: 180 * DAY, // by closedAt, else _creationTime (rows closed before Layer 2)
   reminderMs: 90 * DAY, // by recordedAt
@@ -11,6 +17,8 @@ export const RETENTION = {
   auditMs: 365 * DAY, // by at
   removedToolMs: 30 * DAY, // by removedAt, once no loan references the tool
   inactiveUserMs: 365 * DAY, // by lastSeenAt
+  endedSessionMs: CLERK_SESSION_LIFETIME_MS + DAY, // by endedAt; a sid Clerk never revoked is accepted once its row is gone
+  idleSessionMs: CLERK_SESSION_LIFETIME_MS + DAY, // by lastActiveAt, so the session can't still be live
   // Deletions per table per transaction (a pass): spec §6.8 said per run, before R75 let a full pass run again.
   perTable: 500,
   // Passes per delete step per run (R75): one abusive account's daily deny rows (humanTiming 60/min, 86,400 a day) fit in

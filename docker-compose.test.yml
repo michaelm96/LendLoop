@@ -1,0 +1,41 @@
+# The test stack (U1): compose project lendloop-test, on top of docker-compose.yml. Every E2E and integration run goes
+# here, never to the dev stack: scripts/test-stack.sh brings it up, and tests/test-stack.ts refuses any other target.
+# Its own host ports (all on 127.0.0.1), its own volumes and networks (lendloop-test_*, by project name) and its own
+# secret files (secrets-test/). Compose interpolates from secrets-test/compose.env, never the dev stack's
+# (COMPOSE_ENV_FILES).
+# tests/unit/test-stack.test.ts pins all of it.
+name: lendloop-test
+
+services:
+  convex-backend:
+    ports: !override
+      - "127.0.0.1:13210:3210"
+      - "127.0.0.1:13211:3211"
+    environment:
+      CONVEX_CLOUD_ORIGIN: http://127.0.0.1:13210
+      CONVEX_SITE_ORIGIN: http://127.0.0.1:13211
+  convex-dashboard:
+    ports: !override ["127.0.0.1:16791:6791"]
+    environment:
+      NEXT_PUBLIC_DEPLOYMENT_URL: http://127.0.0.1:13210
+  n8n-proxy:
+    ports: !override ["127.0.0.1:15678:5678"]
+  mailpit-proxy:
+    ports: !override ["127.0.0.1:18025:8025"]
+  # The app image (compose profile app, README §7): built against the test Convex whatever .env.local holds, since next
+  # build inlines the browser's Convex URL; its server reaches Convex in compose (docker-compose.yml's CONVEX_SERVER_URL).
+  app:
+    build:
+      args:
+        NEXT_PUBLIC_CONVEX_URL: http://127.0.0.1:13210
+    ports: !override ["127.0.0.1:13000:3000"]
+
+secrets:
+  n8n-encryption-key:
+    file: ./secrets-test/n8n-encryption-key
+  n8n-db-password:
+    file: ./secrets-test/n8n-db-password
+  postgres-superuser-password:
+    file: ./secrets-test/postgres-superuser-password
+  n8n-runners-auth-token:
+    file: ./secrets-test/n8n-runners-auth-token

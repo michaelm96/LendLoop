@@ -9,11 +9,11 @@ import type { Id } from "../../convex/_generated/dataModel";
 import { addDays, todayUtc } from "../../convex/lib/dates";
 import { RATE_LIMITS, rateLimiter, type LimitName } from "../../convex/lib/limits";
 import { MATRIX } from "../authz/matrix";
-import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Users, type Who } from "./setup";
+import { IDENTITIES, as, auditRows, makeT, mintedAs, seedUsers, type T, type Users, type Who } from "./setup";
 
 const probe = anyApi.testProbe;
 const makeProbeT = () => makeT({ "../../convex/testProbe.ts": () => import("./probe") });
-const TABLES = ["users", "tools", "loans", "outbox", "reminders", "automationEvents", "auditEvents", "usedNonces"] as const;
+const TABLES = ["users", "tools", "loans", "outbox", "reminders", "automationEvents", "auditEvents", "usedNonces", "adminNonces"] as const;
 const RL = { ok: false, code: "RATE_LIMITED" };
 const toolInput = { name: "Drill", category: "power_tools", condition: "good", description: "Cordless drill" } as const;
 const T0 = Date.UTC(2026, 11, 10, 12); // today = 2026-12-10, twelve hours from either midnight
@@ -96,6 +96,7 @@ it("RATE_LIMITS is the plan's Global Constraints table, verbatim", () => {
     loanAction: { kind: "fixed window", rate: 60, period: HOUR },
     adminAction: { kind: "fixed window", rate: 120, period: HOUR },
     ensure: { kind: "fixed window", rate: 60, period: HOUR },
+    endSession: { kind: "fixed window", rate: 60, period: HOUR },
     n8nAuthProbe: { kind: "fixed window", rate: 10, period: MINUTE, start: 0 }, // R47: the alarm's counter, no limit
   });
 });
@@ -155,7 +156,7 @@ const BUCKETS: Case[] = [
     name: "adminAction",
     who: "admin",
     fn: "admin.users.setTrusted",
-    setup: async (t, users) => (i) => as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: i % 2 === 0 }),
+    setup: async (t, users) => async (i) => as(t, "admin").mutation(api.admin.setTrustedLender, await mintedAs("admin", "admin.users.setTrusted", { userId: users.owner, trusted: i % 2 === 0 })),
   },
 ];
 
@@ -267,8 +268,8 @@ const BUCKET_OF: Record<string, LimitName> = {
 const FIXED: LimitName[] = ["toolCreate", "toolWrite", "loanRequest", "loanAction", "adminAction"];
 
 describe("wiring", () => {
-  it("every public mutation but users.ensure has a bucket", () => {
-    const mutations = MATRIX.filter((r) => r.kind === "mutation" && r.fn !== "users.ensure").map((r) => r.fn);
+  it("every public mutation but the two identity mutations (users.ensure: the ensure bucket, users.endSession: its own) has a bucket", () => {
+    const mutations = MATRIX.filter((r) => r.kind === "mutation" && r.fn !== "users.ensure" && r.fn !== "users.endSession").map((r) => r.fn);
     expect(Object.keys(BUCKET_OF).sort()).toEqual(mutations.sort());
   });
 
@@ -293,7 +294,7 @@ describe("wiring", () => {
   });
 });
 
-describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, adminAction, def.limit, check", () => {
+describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, adminAction, the admin assertion, def.limit, check", () => {
   it("names and keys: humanTiming then the function's bucket, keyed by users._id", async () => {
     const t = makeProbeT();
     const users = await seedUsers(t);
@@ -305,7 +306,7 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
       ["toolCreate", users.owner],
     ]);
     spy.mockClear();
-    await as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: true });
+    await as(t, "admin").mutation(api.admin.setTrustedLender, await mintedAs("admin", "admin.users.setTrusted", { userId: users.owner, trusted: true }));
     expect(calls()).toEqual([
       ["humanTiming", users.admin],
       ["adminAction", users.admin],
@@ -313,6 +314,27 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
     spy.mockClear();
     await as(t, "other").mutation(probe.allow, { targetId: "x" }); // no def.limit
     expect(calls()).toEqual([["humanTiming", users.other]]);
+  });
+
+  it("the admin assertion is checked once adminAction is taken, before check: a bad one is FORBIDDEN, and a flood of them is bounded by adminAction", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const spy = vi.spyOn(rateLimiter, "limit");
+    const bad = () => as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: true, assertion: "garbage" });
+    expect(await bad()).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(spy.mock.calls.map(([, name, opts]) => [name, opts?.key])).toEqual([
+      ["humanTiming", users.admin],
+      ["adminAction", users.admin],
+    ]);
+    expect(lastDeny()).toMatchObject({ fn: "admin.users.setTrusted", actorId: users.admin, code: "FORBIDDEN", reason: "assertion_malformed" });
+    const t2 = makeT();
+    const users2 = await seedUsers(t2);
+    await exhaust(t2, "adminAction", users2.admin);
+    const before = await snapshot(t2);
+    tick();
+    const bad2 = { userId: users2.owner, trusted: true, assertion: "garbage" };
+    expect(await as(t2, "admin").mutation(api.admin.setTrustedLender, bad2)).toEqual(RL); // no audit row once the bucket is spent
+    expect(await snapshot(t2)).toEqual(before);
   });
 
   it("a limited call never reaches check: check would crash, but the call returns RATE_LIMITED and writes nothing", async () => {
@@ -337,9 +359,9 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
     const t = makeT();
     const users = await seedUsers(t);
     const spy = vi.spyOn(rateLimiter, "limit");
-    for (let i = 0; i < 10; i++) await as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: true });
+    for (let i = 0; i < 10; i++) await as(t, "admin").mutation(api.admin.setTrustedLender, await mintedAs("admin", "admin.users.setTrusted", { userId: users.owner, trusted: true }));
     spy.mockClear();
-    expect(await as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: true })).toEqual(RL);
+    expect(await as(t, "admin").mutation(api.admin.setTrustedLender, await mintedAs("admin", "admin.users.setTrusted", { userId: users.owner, trusted: true }))).toEqual(RL);
     expect(await as(t, "admin").mutation(api.tools.create, toolInput)).toEqual(RL);
     expect(spy.mock.calls.map(([, name]) => name)).toEqual(["humanTiming", "humanTiming"]);
     expect(denies().slice(-2).map((d) => d.reason)).toEqual(["humanTiming retryAfter=1000", "humanTiming retryAfter=1000"]);
@@ -351,7 +373,7 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
     const spy = vi.spyOn(rateLimiter, "limit");
     for (let i = 0; i < 12; i++) {
       expect(await t.mutation(api.tools.create, toolInput)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
-      const ghost = t.withIdentity({ subject: "user_ghost", sts: "active" });
+      const ghost = t.withIdentity({ subject: "user_ghost", sts: "active", sid: "sess_user_ghost" });
       expect(await ghost.mutation(api.tools.create, toolInput)).toEqual({ ok: false, code: "NOT_PROVISIONED" });
     }
     expect(spy).not.toHaveBeenCalled();
@@ -384,7 +406,7 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
     const users = await seedUsers(t);
     const denyRows = async () => (await auditRows(t)).filter((r) => r.action === "admin.users.setTrusted" && r.decision === "deny");
     const spy = vi.spyOn(rateLimiter, "limit");
-    const call = () => as(t, "owner").mutation(api.admin.setTrustedLender, { userId: users.other, trusted: true });
+    const call = async () => as(t, "owner").mutation(api.admin.setTrustedLender, await mintedAs("owner", "admin.users.setTrusted", { userId: users.other, trusted: true }));
     tick();
     for (let i = 0; i < 10; i++) expect(await call()).toEqual({ ok: false, code: "FORBIDDEN" });
     expect(await denyRows()).toHaveLength(10);
@@ -471,6 +493,36 @@ describe("ensure", () => {
     expect(await ensure(t, "owner")).toEqual(RL);
     expect(await ensure(t, "other")).toEqual({ ok: true, data: null });
     expect(await t.withIdentity({ ...IDENTITIES.owner, issuer: "https://elsewhere.example" }).mutation(api.users.ensure, {})).toEqual(RL);
+  });
+
+  it("users.endSession has its own bucket: with ensure's spent, it still ends the session", async () => {
+    const t = makeT();
+    await exhaust(t, "ensure", IDENTITIES.owner.subject);
+    await t.run(async (ctx) => {
+      const userId = await ctx.db.insert("users", { tokenIdentifier: "seed|owner", clerkUserId: "user_owner", role: "user", trustedLender: false, createdAt: 1, lastSeenAt: 1 });
+      await ctx.db.insert("sessions", { sid: IDENTITIES.owner.sid, userId, firstSeenAt: 1, lastActiveAt: 1 });
+    });
+    expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual({ ok: true, data: null });
+    expect((await t.run((ctx) => ctx.db.query("sessions").withIndex("by_sid", (q) => q.eq("sid", IDENTITIES.owner.sid)).unique()))!.endedAt).toBeDefined();
+  });
+
+  it("users.endSession is refused by its own bucket when that is spent, and ensure is not", async () => {
+    const t = makeT();
+    await exhaust(t, "endSession", IDENTITIES.owner.sid);
+    expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual(RL);
+    expect(lastDeny()).toMatchObject({ fn: "users.endSession", code: "RATE_LIMITED" });
+    expect(await ensure(t, "owner")).toEqual({ ok: true, data: null });
+  });
+
+  // Review M-1: a stolen session of the same user, ended and replayed, must not spend the victim's own sign-out.
+  it("users.endSession is keyed by sid: another session of the same subject spending its bucket leaves this one's alone", async () => {
+    const t = makeT();
+    await ensure(t, "owner");
+    const stolen = t.withIdentity({ ...IDENTITIES.owner, sid: "sess_owner_stolen" });
+    for (let i = 0; i < RATE_LIMITS.endSession.rate; i++) expect(await stolen.mutation(api.users.endSession, {})).toEqual({ ok: true, data: null });
+    expect(await stolen.mutation(api.users.endSession, {})).toEqual(RL); // control: that sid's bucket is spent
+    expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual({ ok: true, data: null });
+    expect((await t.run((ctx) => ctx.db.query("sessions").withIndex("by_sid", (q) => q.eq("sid", IDENTITIES.owner.sid)).unique()))!.endedAt).toBeDefined();
   });
 
   it("anonymous and pending-session calls are refused first and take nothing", async () => {

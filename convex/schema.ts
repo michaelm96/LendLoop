@@ -26,6 +26,9 @@ export default defineSchema({
     createdAt: v.number(),
     lastSeenAt: v.number(),
     anonymizedAt: v.optional(v.number()),
+    // Who erased the row. users.ensure reactivates only "retention" (an inactive user coming back); an operator's erasure
+    // (and a legacy row with no value) is refused, so signing in can't undo it.
+    anonymizedBy: v.optional(v.union(v.literal("operator"), v.literal("retention"))),
     suspendedAt: v.optional(v.number()),
     suspendedBy: v.optional(v.union(v.id("users"), v.literal("operator"))),
     suspensionReason: v.optional(v.string()),
@@ -35,6 +38,21 @@ export default defineSchema({
     .index("by_clerk_id", ["clerkUserId"])
     // retention's inactive-user scan: eq(anonymizedAt, undefined) leaves anonymized rows out of the range (R61)
     .index("by_anon_last_seen", ["anonymizedAt", "lastSeenAt"]),
+
+  // One row per Clerk session (the token's sid) that reached Convex: the ended-session list (ASVS 7.4.1). An ended row
+  // refuses that sid's tokens at once (lib/authz.ts); a sid with no row is allowed, since users.ensure writes it.
+  sessions: defineTable({
+    sid: v.string(),
+    userId: v.id("users"),
+    firstSeenAt: v.number(),
+    lastActiveAt: v.number(), // the last users.ensure on this sid
+    endedAt: v.optional(v.number()),
+  })
+    .index("by_sid", ["sid"])
+    .index("by_user", ["userId", "endedAt"]) // eq(endedAt, undefined): a user's open sessions (lib/cascade.ts)
+    // retention's two scans
+    .index("by_ended", ["endedAt"])
+    .index("by_last_active", ["lastActiveAt"]),
 
   tools: defineTable({
     ownerId: v.id("users"),
@@ -129,6 +147,14 @@ export default defineSchema({
     name: v.union(v.literal("tools"), v.literal("users")),
     cursor: v.union(v.string(), v.null()), // null: start from the beginning
   }).index("by_name", ["name"]),
+
+  // Spent admin assertion nonces (lib/functions.ts spendAssertion), kept until their assertion's exp has passed.
+  adminNonces: defineTable({
+    nonce: v.string(),
+    exp: v.number(),
+  })
+    .index("by_nonce", ["nonce"])
+    .index("by_exp", ["exp"]),
 
   usedNonces: defineTable({
     nonce: v.string(),

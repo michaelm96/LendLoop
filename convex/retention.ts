@@ -99,6 +99,7 @@ async function noOpenActivity(db: DatabaseWriter, u: Doc<"users">): Promise<bool
 //   tools             cursor read and write 2 + 1 page + 500 × (loan check + delete)              = 1,003 (1,004 after a reset)
 //   outbox            3 scans + 500 deletes                                                       =   503
 //   reminders, automationEvents, auditEvents: 1 scan + 500 deletes each                           =   501
+//   sessions          2 scans + 500 deletes                                                       =   502
 //   users             cursor 2 + 1 page + 100 anonymized × (3 checks + patch) + 200 blocked × 3   = 1,003 (1,004 after a reset)
 //                     + one per listing soft-removed: stops once 100 are, so at most 99 + one user's own count (R65)
 // Tools run again only after a pass deleted a whole page (n === perTable, R75). A pass that meets a tool a loan still
@@ -154,6 +155,14 @@ const STEPS = {
     drop(db, await db.query("automationEvents").withIndex("by_at", (q) => q.lt("at", at - R.automationEventMs)).take(R.perTable)),
   auditEvents: async ({ db, at }: Ctx) =>
     drop(db, await db.query("auditEvents").withIndex("by_at", (q) => q.lt("at", at - R.auditMs)).take(R.perTable)),
+  // Ended 8 days ago, or idle past Clerk's session lifetime. gte(endedAt, 0) keeps open rows (endedAt unset sorts first)
+  // out of the ended range; a row in both ranges is gone from the second read, as this transaction deleted it.
+  sessions: async ({ db, at }: Ctx) => {
+    const ended = await db.query("sessions").withIndex("by_ended", (q) => q.gte("endedAt", 0).lt("endedAt", at - R.endedSessionMs)).take(R.perTable);
+    const n = await drop(db, ended);
+    if (n === R.perTable) return n;
+    return n + (await drop(db, await db.query("sessions").withIndex("by_last_active", (q) => q.lt("lastActiveAt", at - R.idleSessionMs)).take(R.perTable - n)));
+  },
   // Inactive users. The range holds no anonymized row (by_anon_last_seen), so none is touched again.
   users: ({ db, at, now, today, requestId }: Ctx) => {
     let listings = 0;
@@ -172,7 +181,7 @@ const STEPS = {
     );
   },
 };
-const ORDER = ["loans", "tools", "outbox", "reminders", "automationEvents", "auditEvents", "users"] as const;
+const ORDER = ["loans", "tools", "outbox", "reminders", "automationEvents", "auditEvents", "sessions", "users"] as const;
 const vStep = v.union(
   v.literal("loans"),
   v.literal("tools"),
@@ -180,6 +189,7 @@ const vStep = v.union(
   v.literal("reminders"),
   v.literal("automationEvents"),
   v.literal("auditEvents"),
+  v.literal("sessions"),
   v.literal("users"),
 );
 type Step = (typeof ORDER)[number];
@@ -200,6 +210,7 @@ const vCounts = v.object({
   reminders: v.number(),
   automationEvents: v.number(),
   auditEvents: v.number(),
+  sessions: v.optional(v.number()), // optional: a step scheduled before the sessions step existed still validates
   users: v.number(),
 });
 type Counts = Infer<typeof vCounts>;
@@ -215,7 +226,7 @@ async function advance(c: SysCtx, step: Step, counts: Counts, runId: string, at:
     log("error", "retention.step_failed", { requestId: c.requestId, runId, step, errorName: e instanceof Error ? e.name : typeof e });
     throw e;
   }
-  const done = { ...counts, [step]: counts[step] + n }; // summed across passes
+  const done = { ...counts, [step]: (counts[step] ?? 0) + n }; // summed across passes
   log("info", "retention.step", { requestId: runId, step, count: n });
   const then = nextPass(step, n, pass);
   // Rows past the run's last pass outlive their retention period until a later run: say so, as a full count looks healthy.
@@ -230,12 +241,12 @@ async function advance(c: SysCtx, step: Step, counts: Counts, runId: string, at:
     action: "retention.run",
     targetType: "retention",
     decision: "allow",
-    reason: `loans=${done.loans} reminders=${done.reminders} automationEvents=${done.automationEvents} outbox=${done.outbox} tools=${done.tools} auditEvents=${done.auditEvents} anonymized=${done.users}`,
+    reason: `loans=${done.loans} reminders=${done.reminders} automationEvents=${done.automationEvents} outbox=${done.outbox} tools=${done.tools} auditEvents=${done.auditEvents} sessions=${done.sessions ?? 0} anonymized=${done.users}`,
   });
   return null;
 }
 
-const ZERO: Counts = { loans: 0, tools: 0, outbox: 0, reminders: 0, automationEvents: 0, auditEvents: 0, users: 0 };
+const ZERO: Counts = { loans: 0, tools: 0, outbox: 0, reminders: 0, automationEvents: 0, auditEvents: 0, sessions: 0, users: 0 };
 
 // The daily cron's entry: runs the first step and starts the chain. Its requestId names the whole run.
 export const run = systemMutation({
@@ -262,12 +273,14 @@ export const step = systemMutation({
 
 // A nonce lives exactly the freshness span (lib/functions.ts NONCE_TTL_MS = 2 × WINDOW_MS, with no margin), so an
 // envelope can still be fresh at the very millisecond its nonce expires: only expiresAt < now is purged, as `<=` would
-// let a replay through at that millisecond.
+// let a replay through at that millisecond. Likewise an admin assertion still verifies at its exp (lib/assertion.ts), so
+// only adminNonces with exp < now go. Each table has its own cap.
 export const purgeNonces = systemMutation({
   action: "retention.purge_nonces",
   args: {},
   handler: async ({ db, now, requestId }) => {
     const n = await drop(db, await db.query("usedNonces").withIndex("by_expires", (q) => q.lt("expiresAt", now)).take(R.nonces));
-    log("info", "retention.purge_nonces", { requestId, count: n });
+    const a = await drop(db, await db.query("adminNonces").withIndex("by_exp", (q) => q.lt("exp", now)).take(R.nonces));
+    log("info", "retention.purge_nonces", { requestId, count: n, adminCount: a });
   },
 });
