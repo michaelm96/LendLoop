@@ -8,8 +8,8 @@ process.env.NEXT_PUBLIC_CLERK_JS_VERSION = clerkScripts.NEXT_PUBLIC_CLERK_JS_VER
 process.env.NEXT_PUBLIC_CLERK_UI_VERSION = clerkScripts.NEXT_PUBLIC_CLERK_UI_VERSION;
 
 const nextConfig: NextConfig = {
-  // Also emits .next/standalone, for the optional build-output image (Dockerfile, ASVS 13.4.1). next start still
-  // serves the build, with a warning that standalone output wants server.js.
+  // Also emits .next/standalone, for the build-output image, the production path (Dockerfile, ASVS 13.4.1). next start
+  // still serves the build, with a warning that standalone output wants server.js.
   output: "standalone",
   // E2E builds into .next-e2e (playwright.config.ts), baked with the test stack's Convex URL, so the owner's next build
   // in .next keeps pointing at the dev Convex.

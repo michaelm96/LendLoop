@@ -11,7 +11,7 @@ import type { Id } from "../../convex/_generated/dataModel";
 import { addDays } from "../../convex/lib/dates";
 import { convexImport } from "../integration/helpers";
 import { TEST_STACK } from "../test-stack";
-import { clerkApi, convexAs, cspViolations, deniedCode, openApp, readRun, runUser, signIn, statePath, tokenOf, totp, type Role } from "./harness";
+import { appOrigin, clerkApi, convexAs, cspViolations, deniedCode, openApp, readRun, runUser, signIn, statePath, tokenOf, totp, type Role } from "./harness";
 
 // `as(role, path)` opens the app in that user's saved session (`null`: signed out); every context closes after the test.
 const test = base.extend<{ as: (role: Role | null, path?: string) => Promise<Page> }>({
@@ -300,7 +300,7 @@ test("MFA session task: a new user without TOTP lands on MFA setup and reaches n
   // The app itself stays shut: the proxy treats a pending session as signed out, and Clerk routes it to the task.
   await page.goto("/tools");
   await expect(page.getByText("Two-step verification setup")).toBeVisible();
-  await expect(page).not.toHaveURL(/localhost:3000\/tools/);
+  await expect(page).not.toHaveURL((url) => url.origin === appOrigin() && url.pathname === "/tools");
   await expect(page.getByRole("heading", { name: "Browse tools" })).toHaveCount(0);
 
   // Enrol TOTP in this same session (what the setup screen does), and the app opens without signing in again.

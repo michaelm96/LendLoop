@@ -116,18 +116,18 @@ In order of risk. Each step links to its section below.
 **Production builds and modes** (13.4.1, 13.4.2, 13.4.4, 13.4.6, 15.2.3)
 - **Today.**
   - **What already holds.**
+    - The production path is the build-output image, which holds only Next's build output: no `.git`, no sources and no npm (`Dockerfile#COPY --from=build /app/.next/standalone ./`). It serves the app: its server reaches Convex by compose service name (`docker-compose.yml#CONVEX_SERVER_URL=http://convex-backend:3210`). The full E2E suite passed against the image on the test stack on 2026-12-07: 68 passed, 1 skipped (the opt-in probe), 0 failed (README, Tests). `npm run start` stays the local way to run LendLoop from a checkout.
     - `.git` is never served, and Convex receives bundled functions only.
-    - `next start` serves no stack traces and no dev overlay (tested end to end).
+    - The image's server and `next start` serve no stack traces and no dev overlay (tested end to end against both).
     - Convex redacts errors to clients (`docker-compose.yml#REDACT_LOGS_TO_CLIENT: "true"`).
     - n8n's diagnostics are off.
   - **What doesn't, yet.**
-    - The app runs from a full checkout.
     - The overdue workflow keeps a test Manual Trigger.
     - Mailpit is a development tool.
     - Next.js puts its version (16.4.6) in every page as `window.next.version`, and no setting removes it (vendor).
     - The Convex dashboard answers `TRACE` with 200 and its own page (vendor).
 - **Change.**
-  - Deploy the build-output image, which holds only Next's build output (`Dockerfile#COPY --from=build /app/.next/standalone ./`). The image doesn't serve the app yet: its server-side Convex URL is set at build time to `http://127.0.0.1:3210`, which inside the container is the container itself, so `/` answers 500. Closure task C7b, planned for Layer 4, is the fix that makes the image serve the app (`docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md#C7b is the controller-inserted fix that makes the C7 image serve the app.`).
+  - Deploy the build-output image, with `CONVEX_SERVER_URL` set to the production Convex's address as the Next host reaches it.
   - Remove the Manual Trigger from the production overdue workflow, and drop Mailpit.
   - Keep the Convex dashboard and n8n's editor off public networks.
   - Check how the production front answers `TRACE`.
@@ -409,7 +409,7 @@ These are already on the roadmap (`tasks/todo.md#Layer 4: L3 hardening`).
 The owner moved these on 2026-12-04, to submit sooner; the decision is final. Each is a line in `tasks/todo.md#Layer 4: L3 hardening`, and every matrix row named here says Layer 4. The closure tasks named here are described in `docs/superpowers/plans/2026-12-03-lendloop-layer3-closure.md`.
 
 **Level 1 rows still `gap (app)`:**
-- 13.4.1: the build-output image (C7b): today its `/` answers 500, as the server-side Convex URL set at build time is `http://127.0.0.1:3210`.
+- 13.4.1: the build-output image (C7b): done in Layer 4; the image serves the app (README, Tests).
 - 7.4.1: the ended-session list (part of C5b).
 - 14.3.1: clearing client storage at every session end (C11).
 - 7.4.2: refusing to reactivate an operator-anonymized account, and a suspension path that can't skip the Clerk ban (part of C5a).

@@ -4,6 +4,8 @@ import { loadTestStack, TEST_STACK } from "./tests/test-stack";
 // The test stack only (U1): .env.test.local's URLs over .env.local's Clerk keys, or a refusal naming
 // scripts/test-stack.sh up. Playwright doesn't read env files itself.
 loadTestStack();
+// Set: the suite runs against the test stack's app image (README §7; the guard allows only that one) and starts no server.
+const imageUrl = process.env.PLAYWRIGHT_BASE_URL || undefined;
 
 export default defineConfig({
   testDir: "tests/e2e",
@@ -13,8 +15,8 @@ export default defineConfig({
   fullyParallel: false,
   retries: 0,
   // No trace here: a trace keeps typed values (passwords, TOTP codes) and session cookies. One spec opts in.
-  use: { baseURL: "http://localhost:3000" },
-  webServer: {
+  use: { baseURL: imageUrl ?? "http://localhost:3000" },
+  webServer: imageUrl ? undefined : {
     command: "npm run build && npm run start",
     url: "http://localhost:3000",
     // Never a server already on port 3000: it may be built against the dev Convex. Port in use = the run fails.

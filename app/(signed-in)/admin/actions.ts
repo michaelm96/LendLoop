@@ -8,6 +8,7 @@ import { api } from "../../../convex/_generated/api";
 import type { Id } from "../../../convex/_generated/dataModel";
 import type { Result } from "../../../convex/lib/errors";
 import { log } from "../../../convex/lib/log";
+import { convexServerOptions } from "../../../lib/convexServer";
 import { codeOf } from "../../../lib/errorMessages";
 
 export type AdminActionResult = { ok: boolean; code?: string; clerk: "done" | "failed" | "skipped" };
@@ -53,17 +54,17 @@ async function convexThenClerk(userId: unknown, op: "ban" | "unban", convex: Con
 
 export async function suspendUserAction(userId: string, reason: string): Promise<AdminActionResult> {
   if (typeof reason !== "string") return skipped("INVALID_INPUT");
-  return convexThenClerk(userId, "ban", (token, id) => fetchMutation(api.admin.suspendUser, { userId: id, reason }, { token }));
+  return convexThenClerk(userId, "ban", (token, id) => fetchMutation(api.admin.suspendUser, { userId: id, reason }, convexServerOptions(token)));
 }
 
 export async function unsuspendUserAction(userId: string): Promise<AdminActionResult> {
-  return convexThenClerk(userId, "unban", (token, id) => fetchMutation(api.admin.unsuspendUser, { userId: id }, { token }));
+  return convexThenClerk(userId, "unban", (token, id) => fetchMutation(api.admin.unsuspendUser, { userId: id }, convexServerOptions(token)));
 }
 
 // Re-reads the suspension first, so a retry never bans someone an admin has since unsuspended (CONFLICT instead).
 export async function retryClerkBanAction(userId: string): Promise<AdminActionResult> {
   return convexThenClerk(userId, "ban", async (token, id) => {
-    const s = await fetchQuery(api.admin.confirmSuspended, { userId: id }, { token });
+    const s = await fetchQuery(api.admin.confirmSuspended, { userId: id }, convexServerOptions(token));
     return { ok: true, data: s.suspended ? { clerkUserId: s.clerkUserId } : null };
   });
 }

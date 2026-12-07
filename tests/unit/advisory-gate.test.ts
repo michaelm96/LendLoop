@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { DEADLINE_DAYS, findingsFromGrype, gate, sbomProblem } from "../../scripts/advisory-gate.mjs";
+import { DEADLINE_DAYS, findingsFromGrype, gate, runtimeProblem, sbomProblem } from "../../scripts/advisory-gate.mjs";
 import { clerkScriptVersions } from "../../scripts/clerk-script-versions.mjs";
 import { MATRIX } from "../security/asvs-matrix";
 
@@ -197,8 +197,8 @@ describe("gate", () => {
     for (const a of all.filter((a) => a.exception !== null)) {
       expect(/^Owner-deferred\b/.test(a.exception!.reason), `${a.id}: an Owner-deferred reason iff a LendLoop vendor`).toBe(a.exception!.vendor.startsWith("LendLoop"));
     }
-    // Deliberate for today (the node image's npm and ws, n8n 3.5.3): remove this line with the last owner-deferred exception,
-    // when 15.2.1 can be reconsidered.
+    // Deliberate for today (ws, n8n 3.5.3; the node image's npm is build stage only since Part B Task 5): remove this line
+    // with the last owner-deferred exception, when 15.2.1 can be reconsidered.
     expect(deferred.length).toBeGreaterThan(0);
     expect([MATRIX["15.2.1"].status, MATRIX["15.2.1"].cause]).toEqual(["gap", "app"]);
   });
@@ -340,6 +340,44 @@ describe("an empty scan can't pass", () => {
     expect(empty.out).toContain("--images names no image");
   });
 
+  // 15.2.1: the ledger is keyed by advisory and purl, and the node base image's scan still finds its npm, so the ledger
+  // can't notice npm coming back into the app's runtime. The runtime stage's own SBOM must list neither npm nor corepack.
+  describe("the app image's runtime stage holds no npm or corepack", () => {
+    const pkg = (name: string, version = "1.0.0") => ({ type: "library", name, version, purl: `pkg:npm/${name}@${version}` });
+    const runtime = (...names: string[]) => ({ bomFormat: "CycloneDX", components: [alpine, busybox, ...names.map((n) => pkg(n))] });
+    it.each([
+      ["npm", ["next", "npm"], ["pkg:npm/npm@1.0.0"]],
+      ["corepack", ["corepack"], ["pkg:npm/corepack@1.0.0"]],
+      ["both", ["npm", "corepack"], ["pkg:npm/npm@1.0.0", "pkg:npm/corepack@1.0.0"]],
+    ])("a runtime SBOM listing %s fails, naming each", (_what, names, purls) => {
+      const problem = runtimeProblem(runtime(...names), "sbom/image-app-runtime.cdx.json");
+      expect(problem).toMatch(/^sbom\/image-app-runtime\.cdx\.json: the app's runtime lists /);
+      for (const p of purls) expect(problem).toContain(p);
+    });
+    it.each([
+      ["no npm (Next's standalone packages only)", ["next", "react", "styled-jsx"]],
+      ["packages whose names only start with npm or corepack", ["npm-run-path", "npmlog", "corepack-shim", "@npmcli/arborist"]],
+    ])("control: a runtime SBOM with %s passes", (_what, names) => {
+      expect(runtimeProblem(runtime(...names), "sbom/image-app-runtime.cdx.json")).toBeNull();
+    });
+
+    const images = "x@sha256:01 lendloop-app-runtime";
+    it("the CLI checks image-app-runtime when --images names lendloop-app-runtime, and only that SBOM", () => {
+      const ok = runCli(runtime("next"), grypeReport([match]), ledgered, ["image-x", "image-app-runtime"], images);
+      expect(ok.out).toContain("2 SBOMs, each listing packages");
+      expect(ok.code).toBe(0); // control
+      const bad = runCli(runtime("npm"), grypeReport([match]), ledgered, ["image-x", "image-app-runtime"], images);
+      expect(bad.code).toBe(1);
+      expect(bad.out).toContain("image-app-runtime.cdx.json: the app's runtime lists pkg:npm/npm@1.0.0");
+      expect(bad.out).not.toMatch(/image-x\.cdx\.json: the app's runtime/);
+    });
+    it("fails when --images names lendloop-app-runtime but no image-app-runtime SBOM is there, so a renamed scan can't skip the check", () => {
+      const missing = runCli(runtime("next"), grypeReport([match]), ledgered, ["image-x", "image-y"], images);
+      expect(missing.code).toBe(1);
+      expect(missing.out).toContain("--images names lendloop-app-runtime, but no sbom/image-app-runtime.cdx.json");
+    });
+  });
+
   it("control: a scan with packages and the ledger's advisory passes", () => {
     const { code, out } = runCli(sbom, grypeReport([match]), ledgered);
     expect(out).toContain("1 SBOMs, each listing packages");
@@ -441,11 +479,14 @@ describe("the supply-chain job", () => {
     const pinned = job
       .split("\n")
       .map((l) => l.trim())
-      .filter((l) => /(^|\s)\.\/(syft|grype)\b|^for /.test(l));
+      .filter((l) => /(^|\s)\.\/(syft|grype)\b|^for |^docker build /.test(l));
     expect(pinned).toEqual([
       "./syft -c security/syft.yaml scan file:package-lock.json -o cyclonedx-json=sbom/npm.cdx.json",
       "for image in $IMAGES; do",
       './syft -c security/syft.yaml scan --platform linux/amd64 "registry:${image#docker.n8n.io/}" -o "cyclonedx-json=sbom/image-$name.cdx.json"',
+      // The app image's runtime stage (15.2.1), built here with dummy public build arguments, and read from the daemon.
+      "docker build --target runtime -t lendloop-app-runtime --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_x --build-arg NEXT_PUBLIC_CONVEX_URL=http://127.0.0.1:3210 .",
+      "./syft -c security/syft.yaml scan docker:lendloop-app-runtime -o cyclonedx-json=sbom/image-app-runtime.cdx.json",
       "for tarball in clerk/*.tgz; do",
       './syft -c security/syft.yaml scan "dir:$dir" --select-catalogers +javascript-package-cataloger -o "cyclonedx-json=sbom/$(basename "$dir").cdx.json"',
       "./grype -c security/grype.yaml db update",
@@ -508,7 +549,7 @@ describe("the supply-chain job", () => {
   // skipped: the job's one `if:` is the upload's, which runs even after a failure.
   it("the gate step is exactly as reviewed, and the job's only `if:` is the artifact upload's", () => {
     const steps = job.split("\n").filter((l) => l.includes("scripts/advisory-gate.mjs"));
-    expect(steps).toEqual(['      - run: node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json --images "$IMAGES"']);
+    expect(steps).toEqual(['      - run: node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json --images "$IMAGES lendloop-app-runtime"']);
     const ifs = job.split("\n").filter((l) => /^\s*(- )?if:/.test(l));
     expect(ifs.map((l) => l.trim())).toEqual(["if: ${{ !cancelled() }}"]);
     expect(job).toMatch(/^ {6}- uses: actions\/upload-artifact@\S+ # v7\.0\.2\n {8}if: \$\{\{ !cancelled\(\) \}\}\n/m);

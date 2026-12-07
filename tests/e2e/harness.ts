@@ -109,8 +109,9 @@ const clerkCodes = (e: unknown): string[] => {
 // (raw, with the page's URL). A plain Map, not a WeakMap: the fixtures read it after closing the context.
 const violations = new Map<BrowserContext, string[]>();
 
-// The app's origin, from the config's baseURL. test.info() throws outside a test (global setup).
-const appOrigin = () => new URL(test.info().project.use.baseURL!).origin;
+// The app's origin, from the config's baseURL (localhost:3000, or the app image's: PLAYWRIGHT_BASE_URL). test.info()
+// throws outside a test (global setup).
+export const appOrigin = () => new URL(test.info().project.use.baseURL!).origin;
 
 // The context's violations on the app's own pages, as `csp-violation <directive> <blockedURI>`. Pages on other origins
 // (Clerk's hosted sign-in has its own CSP) aren't ours to test.

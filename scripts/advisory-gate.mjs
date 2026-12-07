@@ -1,12 +1,13 @@
 // ASVS 15.2.1: holds every advisory Grype matches (CI job supply-chain) to the remediation time frames in
 // docs/security/risky-components.md, counted from the day LendLoop first saw it, which security/advisories.json records.
-//   node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json --images "$IMAGES" [--today YYYY-MM-DD]
+//   node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json --images "$IMAGES lendloop-app-runtime" [--today YYYY-MM-DD]
 // Exits 1, printing one line per problem: an SBOM that lists no package or has no Grype report beside it, an image's
 // SBOM with no operating system or report with no distro, a number of image SBOMs other than the number of images CI
 // pins (--images, its IMAGES list), a report made without a current, valid vulnerability database,
-// an advisory not in the ledger, one past its deadline, an expired exception or one re-rated above its ledger severity, or
-// a malformed ledger (an exception more than 30 days out among it). Ledger entries no longer found pass, and are listed
-// as removable, so an empty scan would pass vacuously without the SBOM check. Node built-ins only.
+// an advisory not in the ledger, one past its deadline, an expired exception or one re-rated above its ledger severity,
+// a malformed ledger (an exception more than 30 days out among it), or, when --images names lendloop-app-runtime, an app
+// runtime SBOM (sbom/image-app-runtime.cdx.json) that is missing or lists npm or corepack. Ledger entries no longer found
+// pass, and are listed as removable, so an empty scan would pass vacuously without the SBOM check. Node built-ins only.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -39,6 +40,16 @@ export function sbomProblem(sbom, source = "SBOM", image = false) {
   if (!components.some((c) => text(c?.purl))) return `${source}: lists no package, so the scan found nothing and its advisories can't be checked`;
   if (image && !components.some((c) => c?.type === "operating-system")) return `${source}: lists no operating-system component, so Grype can't match the image's OS packages`;
   return null;
+}
+
+// The app image's runtime stage (CI builds it as lendloop-app-runtime; Dockerfile, AS runtime) drops the npm and corepack
+// the node base image bundles, which the app never runs (15.2.1). The base image's scan still finds that npm's advisories,
+// and the ledger keys them by advisory and purl, so only the runtime's own SBOM shows npm coming back. Why it fails, or null.
+export const RUNTIME_IMAGE = "lendloop-app-runtime";
+export const RUNTIME_SBOM = "image-app-runtime.cdx.json";
+export function runtimeProblem(sbom, source = RUNTIME_SBOM) {
+  const found = (Array.isArray(sbom?.components) ? sbom.components : []).map((c) => c?.purl).filter((p) => typeof p === "string" && /^pkg:npm\/(npm|corepack)@/.test(p));
+  return found.length === 0 ? null : `${source}: the app's runtime lists ${found.join(", ")}: the Dockerfile's runtime stage must remove npm and corepack`;
 }
 
 // 7 days: one weekly CI period. Grype's own 5-day check (validate-age, required below; security/grype.yaml) is the tighter
@@ -151,8 +162,11 @@ function main(argv) {
   const dbs = new Set(); // the databases the reports were matched against, named in the result line
   try {
     for (const f of sboms) {
-      const problem = sbomProblem(JSON.parse(readFileSync(f, "utf8")), f, isImage(f));
+      const sbom = JSON.parse(readFileSync(f, "utf8"));
+      const problem = sbomProblem(sbom, f, isImage(f));
       if (problem) scanProblems.push(problem);
+      const npm = f.split("/").pop() === RUNTIME_SBOM ? runtimeProblem(sbom, f) : null;
+      if (npm) scanProblems.push(npm);
     }
     if (Number.isNaN(parseDay(today))) throw new Error(`--today must be a YYYY-MM-DD date, not ${today}`);
     findings = files.flatMap((f) => {
@@ -174,6 +188,8 @@ function main(argv) {
   for (const f of sboms) if (!reported.has(base(f, ".cdx.json"))) scanProblems.push(`${f}: no Grype report beside it`);
   // One SBOM per pinned image: two images whose names collided would write one file, and one image would go unscanned.
   const pinned = new Set(images.split(/\s+/).filter(Boolean)).size;
+  if (images.split(/\s+/).includes(RUNTIME_IMAGE) && !sboms.some((f) => f.split("/").pop() === RUNTIME_SBOM))
+    scanProblems.push(`--images names ${RUNTIME_IMAGE}, but no sbom/${RUNTIME_SBOM} is among the SBOMs: the app runtime's scan is missing`);
   const imageSboms = sboms.filter(isImage).length;
   if (pinned === 0) scanProblems.push("--images names no image: pass CI's IMAGES list, so every pinned image is counted");
   else if (imageSboms !== pinned) scanProblems.push(`${imageSboms} image SBOM(s) for ${pinned} pinned images (--images): every image needs its own sbom/image-*.cdx.json`);

@@ -97,13 +97,13 @@ up() {
     echo "test-stack: wrote $admin"
     changed=true
   fi
-  # C7b: when CONVEX_SERVER_URL lands, add CONVEX_SERVER_URL=$convex here and to tests/test-stack.ts.
   want=$(printf '%s\n' \
     "# Written by scripts/test-stack.sh up: the test stack (compose project lendloop-test). Loaded by playwright.config.ts" \
     "# and vitest.integration.config.ts into every test process and the E2E server, so no secret: the admin key is in" \
     "# $admin, which scripts/convex.sh reads. Never point these at the dev stack." \
     "CONVEX_SELF_HOSTED_URL=$convex" \
     "NEXT_PUBLIC_CONVEX_URL=$convex" \
+    "CONVEX_SERVER_URL=$convex" \
     "LENDLOOP_CONVEX_SITE_URL=$site" \
     "LENDLOOP_N8N_URL=$n8n" \
     "LENDLOOP_MAILPIT_URL=$mailpit" \

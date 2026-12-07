@@ -5,7 +5,7 @@
 // deletes. Nothing here prints a password, code, secret, token or session id.
 import { randomBytes } from "node:crypto";
 import { test, expect, type Browser, type Page } from "@playwright/test";
-import { clerkApi, deleteProbeUsers, fapi, flushedCspViolations, freshProbeCode, openApp, probePage, probeSignIn, probeUser, type ProbeUser, type Tried } from "./harness";
+import { appOrigin, clerkApi, deleteProbeUsers, fapi, flushedCspViolations, freshProbeCode, openApp, probePage, probeSignIn, probeUser, type ProbeUser, type Tried } from "./harness";
 
 test.afterAll(deleteProbeUsers);
 
@@ -141,7 +141,7 @@ test("7.4.3: the hosted password reset offers to sign out of other devices, chec
   // The reset still asks for the authenticator code (spike P8 (c)).
   await expect(page.getByRole("heading", { name: /two-step verification/i })).toBeVisible();
   await page.getByRole("textbox", { name: "Enter verification code" }).pressSequentially(await freshProbeCode(u));
-  await page.waitForURL((url) => url.origin === "http://localhost:3000" && url.pathname === "/");
+  await page.waitForURL((url) => url.origin === appOrigin() && url.pathname === "/");
   await expect.poll(() => page.evaluate(() => window.Clerk.session?.status ?? null)).toBe("active");
   const fresh = await probePage(browser);
   const seen = { fields, other: await sessionStatus(thereSid), newPassword: outcome(await passwordSignIn(fresh, u.email, password)) };

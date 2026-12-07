@@ -99,7 +99,8 @@ jobs:
       contents: read
     env:
       # Every image: line in docker-compose.yml and FROM line in the Dockerfile, once each
-      # (tests/unit/advisory-gate.test.ts); the app service's own image is built from the Dockerfile, so its base stands in.
+      # (tests/unit/advisory-gate.test.ts). The node base stays for the build stage, whose npm ci runs the npm it bundles;
+      # the app image's runtime stage is built and scanned separately (lendloop-app-runtime, below).
       IMAGES: |
         ghcr.io/convex/convex-backend@sha256:2b4141b902e6557e4f238f0dd40d2cd5ab77f5094995d4d0339570a186549bf4
         ghcr.io/convex/convex-dashboard@sha256:50be3198ade5c010e4981e3c247645a79d01cfc8b2b386a312ce692b389f80af
@@ -151,6 +152,14 @@ jobs:
             name=$(printf '%s' "${image%@*}" | tr -c 'A-Za-z0-9._-' '_')-${digest:0:12}
             ./syft -c security/syft.yaml scan --platform linux/amd64 "registry:${image#docker.n8n.io/}" -o "cyclonedx-json=sbom/image-$name.cdx.json"
           done
+      # The app image's runtime stage, without the npm and corepack the node base bundles (Dockerfile; 15.2.1), built here
+      # on the runner (linux/amd64) with dummy public build arguments: CI holds no secret. It is the one SBOM read from the
+      # Docker daemon, not the registry, as no registry holds it. The gate counts it as an image (--images) and fails if
+      # it lists npm or corepack.
+      - name: SBOM of the app image's runtime stage
+        run: |
+          docker build --target runtime -t lendloop-app-runtime --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_x --build-arg NEXT_PUBLIC_CONVEX_URL=http://127.0.0.1:3210 .
+          ./syft -c security/syft.yaml scan docker:lendloop-app-runtime -o cyclonedx-json=sbom/image-app-runtime.cdx.json
       # The tarballs of the exact versions every build loads (security/clerk-scripts.json, set by next.config.ts). Syft
       # finds each package itself, not the code bundled inside it: only advisories filed against @clerk/clerk-js and @clerk/ui match.
       - name: SBOM of the pinned Clerk scripts
@@ -178,8 +187,9 @@ jobs:
             ./grype -c security/grype.yaml "sbom:$sbom" -o "json=reports/$(basename "$sbom" .cdx.json).json"
           done
       # Each SBOM must list packages and have its report: an empty scan would otherwise turn its ledger entries into
-      # "removable" lines and pass. --images: one image SBOM per pinned image, so no two images share a file.
-      - run: node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json --images "$IMAGES"
+      # "removable" lines and pass. --images: one image SBOM per pinned image, so no two images share a file, and the app's
+      # runtime stage (lendloop-app-runtime), whose SBOM must list no npm or corepack.
+      - run: node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json --images "$IMAGES lendloop-app-runtime"
       # The SBOMs and Grype's reports, kept for triage and for adding new advisories to the ledger.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}

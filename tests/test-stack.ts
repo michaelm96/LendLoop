@@ -19,11 +19,14 @@ const UP = "run scripts/test-stack.sh up";
 const DEV_PORTS: Record<string, string> = {
   CONVEX_SELF_HOSTED_URL: "3210",
   NEXT_PUBLIC_CONVEX_URL: "3210",
+  CONVEX_SERVER_URL: "3210", // the E2E server's own Convex calls (lib/convexServer.ts)
   LENDLOOP_CONVEX_SITE_URL: "3211",
   LENDLOOP_N8N_URL: "5678",
   LENDLOOP_MAILPIT_URL: "8025",
 };
-// C7b: when CONVEX_SERVER_URL lands, add it here (dev port 3210) and to .env.test.local in scripts/test-stack.sh.
+// PLAYWRIGHT_BASE_URL runs E2E against a server Playwright doesn't start: only the test stack's app image
+// (docker-compose.test.yml), which compose builds against the test Convex. Anything else may use the dev Convex.
+const TEST_APP_URL = "http://127.0.0.1:13000";
 
 type Env = Record<string, string | undefined>;
 
@@ -41,6 +44,16 @@ export function testStackProblem(env: Env, hasEnvLocal: boolean): string | null 
       return `${key} is not a URL; ${UP}`;
     }
     if (port === devPort) return `${key}=${value} is the dev stack's; tests never run there: ${UP}`;
+  }
+  const base = env.PLAYWRIGHT_BASE_URL;
+  if (base !== undefined && base !== "") {
+    let u: URL | undefined;
+    try {
+      u = new URL(base);
+    } catch {}
+    const app = new URL(TEST_APP_URL);
+    if (u?.protocol !== app.protocol || u.port !== app.port || !["127.0.0.1", "localhost"].includes(u.hostname))
+      return `PLAYWRIGHT_BASE_URL=${base} is not the test stack's app image (${TEST_APP_URL}); unset it to have Playwright build and start the app (README §7)`;
   }
   const expected: Env = {
     COMPOSE_PROJECT_NAME: TEST_STACK.project, // the tests stop and start services by compose project

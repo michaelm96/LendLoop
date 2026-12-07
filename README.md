@@ -226,17 +226,19 @@ Audit rows are append-only and keep their text: a suspension's `reason` stays in
 ## 6. Run the app
 
 ```bash
-npm run build && npm run start       # http://localhost:3000, the production build: run and review LendLoop this way
+npm run build && npm run start       # http://localhost:3000, the production build from your checkout: the local way to run and review LendLoop
 npm run dev                          # development only
 ```
+
+The production path is the app image below: the same build, from an image of build output only. `npm run start` runs it from the git checkout.
 
 `npm run dev` is for development only: its error overlay shows stack traces and source, and its CSP allows `'unsafe-eval'`.
 
 The production build **requires the Convex backend to be running**: `/` renders on every request (so its CSP nonce is per response, decision D1) and each render calls `tools.listPublic`.
 
-### Optional: run the app from an image of build output
+### The production path: the app from an image of build output
 
-`npm run build && npm run start` runs Next.js from the git checkout. The optional `app` service runs the same app from an image that holds only Next's build output: no `.git`, no sources and no secret (ASVS 13.4.1). A plain `scripts/compose up` never starts it.
+The `app` service runs the app from an image that holds only Next's build output: no `.git`, no sources, no secret and no npm (ASVS 13.4.1, 15.2.1). It is how LendLoop is meant to be deployed (`docs/production-note.md`). It runs only under the compose profile `app`, so a plain `scripts/compose up` never starts it.
 
 ```bash
 # Stop npm run start first: both use port 3000.
@@ -247,7 +249,7 @@ scripts/compose --profile app stop app   # when done
 - The two `NEXT_PUBLIC_*` values in `.env.local` become build arguments and are baked into the bundles; both are public. Rebuild (`--build`) after changing either.
 - `CLERK_SECRET_KEY` reaches the container at run time only. Nothing else from `.env.local` is passed in.
 - Stop the container before `npm run test:e2e`: Playwright builds and starts its own server on port 3000, against the test stack (section 7), and fails rather than test whatever already answers there.
-- Known limit: server-side Convex calls inside the container go to `NEXT_PUBLIC_CONVEX_URL` (`http://127.0.0.1:3210`), which inside the container is the container itself, so `/` answers 500 there. Use `npm run start` to run the app.
+- The browser reaches Convex at `NEXT_PUBLIC_CONVEX_URL`, but inside the container `127.0.0.1` is the container itself, so the app's server reaches Convex by its compose service name instead: `CONVEX_SERVER_URL=http://convex-backend:3210`, set in `docker-compose.yml` (`lib/convexServer.ts`).
 
 ## 7. Tests
 
@@ -255,6 +257,17 @@ scripts/compose --profile app stop app   # when done
 - `bash scripts/test-stack.sh up`: run it before `npm run test:e2e` or `npm run test:integration`. Both run only on the test stack, a second compose project (`lendloop-test`, `docker-compose.test.yml`) with its own containers, volumes, secrets (`secrets-test/`: `compose.env`, `convex-admin.env` and the compose secret files) and ports, all on 127.0.0.1: Convex on 13210, n8n on 15678, Mailpit on 18025. Your dev stack and its data are never touched. `up` generates the secrets, starts the stack, creates its n8n owner, deploys the Convex functions and sets up automation, then writes `.env.test.local` (URLs and the compose target, no secret), which both suites read; they reach the test Convex's CLI through `scripts/convex.sh` with `LENDLOOP_SECRETS_DIR=secrets-test`. Without that file, or with a URL on a dev stack port, they refuse to start, naming this command. A second `up` changes nothing; `status` shows whether the stack answers, and `down` stops it and keeps its volumes. The Clerk keys come from `.env.local`, shared with the dev stack, and nothing else from it.
 - `npm run test:e2e`: Playwright, on the test stack (above). Needs `CLERK_SECRET_KEY` in `.env.local`. It builds the app into `.next-e2e` (your `.next` is left alone) and serves it on port 3000, so stop anything on 3000 first. It creates and deletes `+clerk_test` users in your Clerk dev instance. `tests/e2e/automation.spec.ts` follows each notification from the UI to its email in Mailpit, stopping n8n for one case, so the run takes about 8 minutes. Each run leaves one `n8n_error` automation event labelled `E2E seed` in the test stack's deployment, which shows under Automation health as noise; retention removes it after 90 days.
 - `npm run test:integration`: the test stack's live services (`tests/integration`): both signed directions between Convex and n8n, the outbox and reminder paths, Mailpit, n8n or Convex down, and the auth probes (`tests/integration/auth-probes.int.test.ts`: forged tokens, Clerk token types and user deletion). Needs the test stack up, but not the app. It stops and starts services, clears Mailpit, seeds rows with `convex import` (through `scripts/convex.sh`) and removes them with `closeLoan` and `anonymizeUser`, and takes about 10 minutes. Run it on its own, never alongside Playwright. It is not part of `check`.
+- E2E against the app image: build and start it on the test stack, then point Playwright at it. It serves on port 13000, built against the test Convex (`docker-compose.test.yml`), so port 3000 stays free:
+
+  ```bash
+  export COMPOSE_PROJECT_NAME=lendloop-test COMPOSE_FILE=docker-compose.yml:docker-compose.test.yml
+  docker compose --env-file secrets-test/compose.env --env-file .env.local --profile app up -d --build --no-deps app
+  # flows.spec.ts reads the server actions' ids from the build it tests: copy the image's into .next-e2e
+  mkdir -p .next-e2e/server && docker compose --env-file secrets-test/compose.env cp app:/app/.next/server/server-reference-manifest.json .next-e2e/server/
+  PLAYWRIGHT_BASE_URL=http://127.0.0.1:13000 npm run test:e2e
+  ```
+
+  With `PLAYWRIGHT_BASE_URL` set, Playwright starts no server, and the guard (`tests/test-stack.ts`) refuses any address but `http://127.0.0.1:13000`. A later `npm run test:e2e` without it rebuilds `.next-e2e`. Stop the image with `docker compose --env-file secrets-test/compose.env --profile app stop app`, with the same two variables.
 - `npm run check`: lint, typecheck, unit tests and E2E in one command.
 - CI (`.github/workflows/ci.yml`) runs on every pull request to `master`, every push to `master`, and by hand and weekly. It runs four jobs: lint, typecheck and `npx vitest run`; `npm audit --audit-level=high` plus `npm audit signatures`; a gitleaks scan of the whole history with values redacted; and `supply-chain`, which makes a CycloneDX SBOM of the lockfile, every pinned image and the pinned Clerk scripts with Syft, matches each with Grype, and fails on any advisory that is not in `security/advisories.json` or is past its deadline there (`scripts/advisory-gate.mjs`; the time frames are in `docs/security/risky-components.md`). A new advisory gets a ledger entry with `firstSeen` set to the day CI first reported it, and then a fix, or an exception naming the vendor and an `until` date; the job's artifact holds the SBOMs and Grype's reports. **From 2027-01-06 the `supply-chain` job is red on every run** unless the ledger is re-reviewed before then: every exception expires on 2027-01-05, and the 193 medium advisories without one pass their 30 days, about 1,075 problems in all (counted on 2026-12-06). Staggering the expiries is the owner's call. `.gitleaksignore` lists the reviewed findings that are not secrets, one per commit, file and line; anything new still fails. CI holds no secrets and starts no services, so Playwright and the integration suite are not in it: run both on the test stack before merging. Nor is the `convex/_generated` drift check, because `npx convex codegen` pulls the deployment's state (the rate-limiter component); run it on the test stack before merging too: `LENDLOOP_SECRETS_DIR=secrets-test bash scripts/convex.sh codegen --typecheck disable && git diff --exit-code convex/_generated`.
 - CI results are not enforced: branch protection needs a paid plan on a private repository, so check the pull request's checks before merging. Any change to `.github/` or `.gitleaksignore` gets an explicit review before merge. CI also runs once a week (Monday, 03:17 UTC), which catches new advisories against unchanged dependencies. The weekly run uses `master`'s workflow file and code, so it starts only once this workflow is on `master`. A failed weekly run shows in the repository's Actions tab, and GitHub emails only the person who last edited the schedule line (if their notification settings allow it), so check the tab each week. If a scheduled workflow is disabled and later re-enabled, GitHub notifies whoever re-enabled it. "Explicit review" for `.github/` and `.gitleaksignore` is a process rule: no CODEOWNERS file enforces it.
@@ -360,12 +373,14 @@ Names only; values never go in this file. "Set in": `secrets/compose.env` is rea
 | `CLERK_JWT_ISSUER_DOMAIN` | Convex env | no | The Clerk instance whose tokens Convex accepts | You (section 2) |
 | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY` | `.env.local` | no | Clerk publishable key; public by design, baked into the bundles | You (Clerk dashboard) |
 | `CLERK_SECRET_KEY` | `.env.local` | yes | Clerk Backend API key; server only. E2E tests use it to make `+clerk_test` users | You (Clerk dashboard) |
-| `NEXT_PUBLIC_CONVEX_URL` | `.env.local` | no | Convex address used by the browser and by Next on the server | You (section 2) |
+| `NEXT_PUBLIC_CONVEX_URL` | `.env.local` | no | Convex address used by the browser, and by Next on the server unless `CONVEX_SERVER_URL` is set | You (section 2) |
+| `CONVEX_SERVER_URL` | `docker-compose.yml` (the `app` service), `.env.test.local` | no | Convex address Next's server uses (`lib/convexServer.ts`): in the app image `http://convex-backend:3210`, as `127.0.0.1` inside the container is the container itself | `docker-compose.yml`, `scripts/test-stack.sh` |
 | `NEXT_PUBLIC_CLERK_JS_VERSION` | `security/clerk-scripts.json`, set by `next.config.ts` over any other value | no | The exact `@clerk/clerk-js` version every build loads, not the `@6` tag; CI scans the same version (`scripts/clerk-script-versions.mjs`) | Committed; change it there |
 | `NEXT_PUBLIC_CLERK_UI_VERSION` | `security/clerk-scripts.json`, as above | no | The exact `@clerk/ui` version every build loads, not the `@1` tag; CI scans the same version | Committed; change it there |
 | `CONVEX_SELF_HOSTED_URL` | `secrets/convex-admin.env` | no | Convex address used by the Convex CLI | `scripts/gen-secrets.sh` |
 | `CONVEX_SELF_HOSTED_ADMIN_KEY` | `secrets/convex-admin.env` | yes | Deployment admin key for the Convex CLI | `scripts/compose exec convex-backend ./generate_admin_key.sh` (section 2) |
 | `COMPOSE_ENV_FILES`, `LENDLOOP_ENV_FILE`, `LENDLOOP_SECRETS_DIR` | `.env.test.local`, `scripts/test-stack.sh` | no | Point compose and the scripts at the test stack's `secrets-test/` | `scripts/test-stack.sh` |
+| `PLAYWRIGHT_BASE_URL` | Your shell | no | E2E against the test stack's app image instead of a server Playwright builds and starts: `http://127.0.0.1:13000` only (section 7) | You |
 | `NEXT_DIST_DIR` | Playwright config | no | Next's build directory. E2E only: `.next-e2e`, so the owner's `.next` is untouched | `playwright.config.ts` |
 
 `docs/security/secrets-and-rotation.md` owns rotation and revocation.

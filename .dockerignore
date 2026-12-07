@@ -13,3 +13,6 @@ tests
 secrets
 secrets-test
 .next-e2e
+# the test runners' configs: they import tests/, which is left out above, and next build type-checks them
+playwright.config.ts
+vitest*.config.ts

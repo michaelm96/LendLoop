@@ -23,6 +23,7 @@ vi.mock("convex/nextjs", () => ({ fetchMutation: h.fetchMutation, fetchQuery: h.
 import { retryClerkBanAction, suspendUserAction, unsuspendUserAction } from "../../app/(signed-in)/admin/actions";
 
 const TOKEN = "session-token";
+const SERVER = "http://convex-backend:3210"; // CONVEX_SERVER_URL, as compose sets it for the app image (C7b)
 const USER_ID = "k57abc123users";
 const REASON = "harassment of a lender";
 const CLERK_ID = "user_FROM_CONVEX";
@@ -41,6 +42,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   h.order.length = 0;
   h.getToken.mockResolvedValue(TOKEN);
+  vi.stubEnv("CONVEX_SERVER_URL", SERVER);
   h.fetchMutation.mockImplementation(async () => {
     h.order.push("convex");
     return { ok: true, data: { clerkUserId: CLERK_ID } };
@@ -64,6 +66,7 @@ beforeEach(() => {
 afterEach(() => {
   errSpy.mockRestore();
   infoSpy.mockRestore();
+  vi.unstubAllEnvs();
 });
 
 const expectNoClerk = () => {
@@ -132,7 +135,7 @@ describe("suspendUserAction", () => {
     expect(h.fetchMutation).toHaveBeenCalledTimes(1);
     expect(fnName(h.fetchMutation)).toBe("admin:suspendUser");
     expect(h.fetchMutation.mock.calls[0][1]).toEqual({ userId: USER_ID, reason: REASON });
-    expect(h.fetchMutation.mock.calls[0][2]).toEqual({ token: TOKEN });
+    expect(h.fetchMutation.mock.calls[0][2]).toStrictEqual({ url: SERVER, token: TOKEN });
     expect(h.banUser).toHaveBeenCalledTimes(1);
     expect(h.banUser).toHaveBeenCalledWith(CLERK_ID);
     expect(h.unbanUser).not.toHaveBeenCalled();
@@ -206,7 +209,7 @@ describe("unsuspendUserAction", () => {
     await expect(unsuspendUserAction(USER_ID)).resolves.toEqual({ ok: true, clerk: "done" });
     expect(fnName(h.fetchMutation)).toBe("admin:unsuspendUser");
     expect(h.fetchMutation.mock.calls[0][1]).toEqual({ userId: USER_ID });
-    expect(h.fetchMutation.mock.calls[0][2]).toEqual({ token: TOKEN });
+    expect(h.fetchMutation.mock.calls[0][2]).toStrictEqual({ url: SERVER, token: TOKEN });
     expect(h.unbanUser).toHaveBeenCalledTimes(1);
     expect(h.unbanUser).toHaveBeenCalledWith(CLERK_ID);
     expect(h.banUser).not.toHaveBeenCalled();
@@ -248,7 +251,7 @@ describe("retryClerkBanAction", () => {
     await expect(retryClerkBanAction(USER_ID)).resolves.toEqual({ ok: true, clerk: "done" });
     expect(fnName(h.fetchQuery)).toBe("admin:confirmSuspended");
     expect(h.fetchQuery.mock.calls[0][1]).toEqual({ userId: USER_ID });
-    expect(h.fetchQuery.mock.calls[0][2]).toEqual({ token: TOKEN });
+    expect(h.fetchQuery.mock.calls[0][2]).toStrictEqual({ url: SERVER, token: TOKEN });
     expect(h.fetchMutation).not.toHaveBeenCalled();
     expect(h.banUser).toHaveBeenCalledWith(CLERK_ID);
     expect(h.order).toEqual(["convex", "clerk"]);

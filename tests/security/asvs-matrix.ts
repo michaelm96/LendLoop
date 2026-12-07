@@ -1987,7 +1987,7 @@ export const MATRIX: Record<string, Row> = {
     cause: "app",
     reason:
       "Next.js calls Convex with the user's own short-lived JWT and Convex and n8n sign each request with a fresh nonce, but on unchanging keys, and the Postgres password, runner token, Clerk secret key and admin key are static (Mailpit takes none); Layer 4 (key rotation), production note.",
-    evidence: ["app/(signed-in)/admin/actions.ts#{ token }", "convex/lib/signing.ts#export async function verifySignature", KEY_ROTATION],
+    evidence: ["app/(signed-in)/admin/actions.ts#convexServerOptions(token)", "convex/lib/signing.ts#export async function verifySignature", KEY_ROTATION],
   },
   "13.2.2": {
     status: "gap",
@@ -2096,28 +2096,30 @@ export const MATRIX: Record<string, Row> = {
     evidence: [`${SECRETS}#So a new key reuses the old key ID, and the two can never be valid at once.`, KEY_ROTATION],
   },
   "13.4.1": {
-    status: "gap",
-    cause: "app",
+    status: "owned",
     reason:
-      ".git is never served (next dev gave 404); Convex gets bundled functions only; the app image holds only Next's build output, no .git or sources, but its / answers 500 (server-side Convex URL built in as 127.0.0.1:3210), so the app runs from the checkout, which it can read; Layer 4, production note.",
+      "The production path is the app image: its final stage holds only Next's build output, no .git or sources (pinned), and serves the app (full E2E suite against it, 2026-12-07: 68 passed, 1 skipped). Convex gets bundled functions only; .git is never served (next dev gave 404).",
     evidence: [
       OBSERVED,
-      "README.md#which inside the container is the container itself, so",
       "Dockerfile#COPY --from=build /app/.next/standalone ./",
-      "tests/unit/dockerfile.test.ts#passes every check: pinned bases, public build arguments only, final stage of build output, non-root",
-      "README.md#npm run build && npm run start",
+      "tests/unit/dockerfile.test.ts#passes every check: pinned bases, public build arguments only, final stage of build output without npm or corepack, non-root",
+      "docker-compose.yml#CONVEX_SERVER_URL=http://convex-backend",
+      "tests/unit/convex-server.test.ts#no server file calls fetchQuery or fetchMutation without convexServerOptions",
+      "docs/production-note.md#The full E2E suite passed against the image on the test stack on 2026-12-07: 68 passed, 1 skipped",
     ],
   },
   "13.4.2": {
     status: "gap",
-    cause: "app",
+    cause: "hosting",
     reason:
-      "The README runs next start, whose error responses carry no stack and whose pages no dev overlay (E2E tested), Convex redacts errors to clients (REDACT_LOGS_TO_CLIENT) and n8n's diagnostics are off, but production modes (the Next host, Convex's hosted service) are hosting settings; production note.",
+      "The app image (production path) runs Next with NODE_ENV=production; it and next start send errors with no stack and pages with no dev overlay (E2E tested on both). Convex redacts client errors and n8n's diagnostics are off; hosted Next and Convex modes are hosting settings; production note.",
     evidence: [
+      "Dockerfile#ENV NODE_ENV=production",
       "docker-compose.yml#REDACT_LOGS_TO_CLIENT: \"true\"",
       "docker-compose.yml#N8N_DIAGNOSTICS_ENABLED: \"false\"",
       "README.md#npm run build && npm run start",
       "tests/e2e/headers.spec.ts#error responses show no stack and no dev overlay",
+      "README.md#PLAYWRIGHT_BASE_URL=http://127.0.0.1:13000 npm run test:e2e",
     ],
   },
   "13.4.3": {
@@ -2198,7 +2200,7 @@ export const MATRIX: Record<string, Row> = {
       "LendLoop sends tokens and personal data only in headers and bodies (Convex auth, signed POST bodies, a query-free webhook URL), but Clerk's handshake redirect puts the session token, and on dev the dev-browser token, in a URL query (installed source); production note.",
     evidence: [
       "convex/lib/outbox.ts#export function webhookUrl",
-      "app/(signed-in)/admin/actions.ts#{ token }",
+      "app/(signed-in)/admin/actions.ts#convexServerOptions(token)",
       "node_modules/@clerk/backend/dist/chunk-IC2F3MMT.mjs#url.searchParams.append(constants.QueryParameters.Session, this.authenticateContext.sessionToken);",
       `${DC}#Tokens in URLs, from installed source.`,
     ],
@@ -2355,7 +2357,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Policy exceptions: 882 of 1,103 (7 Critical, 288 High, 400 Medium, 68 Low, 119 Negligible; 189 Critical/High fixed upstream, not in our pins), all until 2027-01-05. Open: node image npm (build stage only after Layer 4 plan, Part B Task 5 Step 3), ws (n8n 3.5.3, owner). CI isn't enforced.",
+      "Policy exceptions: 882 of 1,103 (7 Critical, 288 High, 400 Medium, 68 Low, 119 Negligible; 189 Critical/High fixed upstream, not in our pins), all until 2027-01-05. Open (Layer 4): ws (n8n 3.5.3, owner). Node image npm: build stage only; the app runtime is scanned without it. CI isn't enforced.",
     evidence: [
       ".github/workflows/ci.yml#node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json",
       "tests/unit/advisory-gate.test.ts#first seen %i days ago passes, and a day later fails",
@@ -2365,12 +2367,15 @@ export const MATRIX: Record<string, Row> = {
       "tests/unit/advisory-gate.test.ts#15.2.1's reason gives the ledger's exception counts",
       "tests/unit/advisory-gate.test.ts#an image SBOM without an operating-system component",
       "tests/unit/advisory-gate.test.ts#every Syft and Grype line, and every loop over what they scan",
+      "tests/unit/advisory-gate.test.ts#the app image's runtime stage holds no npm or corepack",
+      "tests/unit/dockerfile.test.ts#final stage of build output without npm or corepack",
       `${RISKY}#A component with no fix in time`,
       "tests/unit/advisory-gate.test.ts#an image whose SBOM came back empty fails the run",
       "tests/unit/advisory-gate.test.ts#a report whose database was built more than 7 days before today fails",
       "tests/unit/advisory-gate.test.ts#next.config.ts sets both names from that file",
       `${RISKY}#Detection, on every CI run`,
       `${RISKY}#Observed (2026-12-06)`,
+      `${RISKY}#Observed (2026-12-07)`,
       ".github/workflows/ci.yml#npm audit --audit-level=high",
       "README.md#CI results are not enforced",
     ],

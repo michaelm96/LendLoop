@@ -63,6 +63,8 @@ describe("the test stack's compose file (docker-compose.test.yml)", () => {
     expect(block(TEST, "convex-backend")).toContain("CONVEX_CLOUD_ORIGIN: http://127.0.0.1:13210");
     expect(block(TEST, "convex-backend")).toContain("CONVEX_SITE_ORIGIN: http://127.0.0.1:13211");
     expect(block(TEST, "convex-dashboard")).toContain("NEXT_PUBLIC_DEPLOYMENT_URL: http://127.0.0.1:13210");
+    // The app image inlines the browser's Convex URL at build: the test Convex's, whatever .env.local holds.
+    expect(block(TEST, "app")).toMatch(/^ {4}build:\n {6}args:\n {8}NEXT_PUBLIC_CONVEX_URL: http:\/\/127\.0\.0\.1:13210\n/m);
   });
 });
 
@@ -70,6 +72,7 @@ describe("the test stack's compose file (docker-compose.test.yml)", () => {
 const GOOD = {
   CONVEX_SELF_HOSTED_URL: "http://127.0.0.1:13210",
   NEXT_PUBLIC_CONVEX_URL: "http://127.0.0.1:13210",
+  CONVEX_SERVER_URL: "http://127.0.0.1:13210", // the E2E server's own Convex calls (lib/convexServer.ts)
   LENDLOOP_CONVEX_SITE_URL: "http://127.0.0.1:13211",
   LENDLOOP_N8N_URL: "http://127.0.0.1:15678",
   LENDLOOP_MAILPIT_URL: "http://127.0.0.1:18025",
@@ -95,6 +98,7 @@ describe("the guard: a run goes to the test stack or nowhere", () => {
     ["NEXT_PUBLIC_CONVEX_URL", "http://127.0.0.1:3210"],
     ["NEXT_PUBLIC_CONVEX_URL", "http://localhost:3210/"],
     ["NEXT_PUBLIC_CONVEX_URL", "http://[::1]:3210"],
+    ["CONVEX_SERVER_URL", "http://127.0.0.1:3210"],
   ])("refuses %s=%s, the dev Convex, naming scripts/test-stack.sh up", (key, value) => {
     const problem = testStackProblem({ ...GOOD, [key]: value }, true);
     expect(problem).toContain("scripts/test-stack.sh up");
@@ -104,6 +108,7 @@ describe("the guard: a run goes to the test stack or nowhere", () => {
   it.each([
     ["CONVEX_SELF_HOSTED_URL", undefined],
     ["NEXT_PUBLIC_CONVEX_URL", ""],
+    ["CONVEX_SERVER_URL", undefined], // the E2E server would fall back to NEXT_PUBLIC_CONVEX_URL, which .env.local may hold
     ["LENDLOOP_N8N_URL", undefined], // the helpers would fall back to the dev stack's 127.0.0.1:5678
     ["LENDLOOP_N8N_URL", "http://127.0.0.1:5678"],
     ["LENDLOOP_MAILPIT_URL", "http://127.0.0.1:8025"],
@@ -116,6 +121,22 @@ describe("the guard: a run goes to the test stack or nowhere", () => {
     ["CONVEX_SELF_HOSTED_URL", "not a url"],
   ])("refuses %s=%s", (key, value) => {
     expect(testStackProblem({ ...GOOD, [key]: value }, true)).toContain("scripts/test-stack.sh up");
+  });
+
+  // PLAYWRIGHT_BASE_URL runs E2E against a server Playwright didn't start: only the test stack's app image, on 13000,
+  // which compose builds against the test Convex. Never 3000 (whatever answers there) or 3001 (the owner's dev server).
+  it.each([
+    ["http://127.0.0.1:3000", false],
+    ["http://localhost:3001", false],
+    ["http://127.0.0.1:13000/", true],
+    ["http://localhost:13000", true],
+    ["https://127.0.0.1:13000", false],
+    ["http://example.com:13000", false],
+    ["not a url", false],
+  ])("PLAYWRIGHT_BASE_URL=%s passes only if it is the test stack's app image (%s)", (url, ok) => {
+    const problem = testStackProblem({ ...GOOD, PLAYWRIGHT_BASE_URL: url }, true);
+    if (ok) expect(problem).toBeNull();
+    else expect(problem).toMatch(/^PLAYWRIGHT_BASE_URL=.* is not the test stack's app image \(http:\/\/127\.0\.0\.1:13000\)/);
   });
 
   it("the E2E and integration entry points call the guard and load .env.test.local over .env.local", () => {
@@ -213,7 +234,7 @@ describe("E2E builds into its own directory, so the owner's next build keeps the
   // (global or project `use`, test.use), tracing.start, or a CLI flag in an npm script.
   it("the global config records no trace; only automation.spec.ts opts in", () => {
     const use = /^ {2}use: (\{[^\n]*\}),$/m.exec(read("playwright.config.ts"))?.[1];
-    expect(use).toBe('{ baseURL: "http://localhost:3000" }');
+    expect(use).toBe('{ baseURL: imageUrl ?? "http://localhost:3000" }');
     const RECORDING = /\b(trace|video|screenshot)\s*:|\btracing\.start\b|--(trace|video|screenshot)\b/;
     const files = ["playwright.config.ts", "package.json", ...readdirSync(new URL("../e2e", import.meta.url)).map((f) => `tests/e2e/${f}`)];
     const found = files.flatMap((f) => read(f).split("\n").filter((l) => RECORDING.test(l)).map((l) => `${f}: ${l.trim()}`));

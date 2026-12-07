@@ -14,7 +14,7 @@ Evidence is cited as `path#needle`. Spike probes P5–P17 are in `docs/spike/lay
   - `exp`.
 
   Sources: [Convex docs](https://docs.convex.dev/auth/advanced/custom-auth), P5 and P17. The algorithm list (RS256 and EdDSA) comes from [Convex's backend source](https://github.com/get-convex/convex-backend/blob/d7c94a24a1a0ddfe5ab45b77df7338f24ffe30aa/crates/authentication/src/lib.rs) at `d7c94a2`. The absence of an `nbf` check comes from the verifier Convex uses there, [openidconnect-rs](https://github.com/ramosbugs/openidconnect-rs/blob/b83c7e2d0ed177f6126ae6c60dbda23e1b5bf51b/src/verification/mod.rs) at `b83c7e2`. The running backend was probed on 2026-12-03: it refuses `alg: "none"`, HMAC and attacker-key tokens, and does not check `nbf` (Auth probes (C1), below; matrix 9.1.2, 9.1.3, 9.2.1).
-- **The Next.js server** checks the same cookie through Clerk's middleware to gate signed-in pages (`proxy.ts#await auth.protect()`). Server actions pass the user's own JWT on to Convex (`app/(signed-in)/admin/actions.ts#{ token }`).
+- **The Next.js server** checks the same cookie through Clerk's middleware to gate signed-in pages (`proxy.ts#await auth.protect()`). Server actions pass the user's own JWT on to Convex (`app/(signed-in)/admin/actions.ts#convexServerOptions(token)`).
 - **Who manages sessions.** Clerk is the only system that holds LendLoop sessions.
   - Google sign-in, through Clerk's shared development OAuth client, only proves identity to Clerk. Clerk then starts its own session with its own lifetime.
   - Signing out of LendLoop does not sign the user out of Google, and Google's session does not end Clerk's. This is not tested.
