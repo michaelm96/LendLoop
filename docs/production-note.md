@@ -116,7 +116,7 @@ In order of risk. Each step links to its section below.
 **Production builds and modes** (13.4.1, 13.4.2, 13.4.4, 13.4.6, 15.2.3)
 - **Today.**
   - **What already holds.**
-    - The production path is the build-output image, which holds only Next's build output: no `.git`, no sources and no npm (`Dockerfile#COPY --from=build /app/.next/standalone ./`). It serves the app: its server reaches Convex by compose service name (`docker-compose.yml#CONVEX_SERVER_URL=http://convex-backend:3210`). The full E2E suite passed against the image on the test stack on 2026-12-07: 68 passed, 1 skipped (the opt-in probe), 0 failed (README, Tests). `npm run start` stays the local way to run LendLoop from a checkout.
+    - The production path is the build-output image, which adds only Next's build output: no `.git` and no sources (`Dockerfile#COPY --from=build /app/.next/standalone ./`). The app's runtime (the squashed filesystem) has no npm, corepack or yarn; their bytes remain in the base image's layers. It serves the app: its server reaches Convex by compose service name (`docker-compose.yml#CONVEX_SERVER_URL=http://convex-backend:3210`). The full E2E suite passed against the image on the test stack on 2026-12-07: 68 passed, 1 skipped (the opt-in probe), 0 failed (README, Tests). `npm run start` stays the local way to run LendLoop from a checkout.
     - `.git` is never served, and Convex receives bundled functions only.
     - The image's server and `next start` serve no stack traces and no dev overlay (tested end to end against both).
     - Convex redacts errors to clients (`docker-compose.yml#REDACT_LOGS_TO_CLIENT: "true"`).

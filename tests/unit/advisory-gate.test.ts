@@ -342,13 +342,14 @@ describe("an empty scan can't pass", () => {
 
   // 15.2.1: the ledger is keyed by advisory and purl, and the node base image's scan still finds its npm, so the ledger
   // can't notice npm coming back into the app's runtime. The runtime stage's own SBOM must list neither npm nor corepack.
-  describe("the app image's runtime stage holds no npm or corepack", () => {
+  describe("the app image's runtime stage holds no npm, corepack or yarn", () => {
     const pkg = (name: string, version = "1.0.0") => ({ type: "library", name, version, purl: `pkg:npm/${name}@${version}` });
     const runtime = (...names: string[]) => ({ bomFormat: "CycloneDX", components: [alpine, busybox, ...names.map((n) => pkg(n))] });
     it.each([
       ["npm", ["next", "npm"], ["pkg:npm/npm@1.0.0"]],
       ["corepack", ["corepack"], ["pkg:npm/corepack@1.0.0"]],
-      ["both", ["npm", "corepack"], ["pkg:npm/npm@1.0.0", "pkg:npm/corepack@1.0.0"]],
+      ["yarn", ["yarn"], ["pkg:npm/yarn@1.0.0"]],
+      ["all three", ["npm", "corepack", "yarn"], ["pkg:npm/npm@1.0.0", "pkg:npm/corepack@1.0.0", "pkg:npm/yarn@1.0.0"]],
     ])("a runtime SBOM listing %s fails, naming each", (_what, names, purls) => {
       const problem = runtimeProblem(runtime(...names), "sbom/image-app-runtime.cdx.json");
       expect(problem).toMatch(/^sbom\/image-app-runtime\.cdx\.json: the app's runtime lists /);
@@ -356,7 +357,7 @@ describe("an empty scan can't pass", () => {
     });
     it.each([
       ["no npm (Next's standalone packages only)", ["next", "react", "styled-jsx"]],
-      ["packages whose names only start with npm or corepack", ["npm-run-path", "npmlog", "corepack-shim", "@npmcli/arborist"]],
+      ["packages whose names only start with npm, corepack or yarn", ["npm-run-path", "npmlog", "corepack-shim", "@npmcli/arborist", "yarn-deduplicate"]],
     ])("control: a runtime SBOM with %s passes", (_what, names) => {
       expect(runtimeProblem(runtime(...names), "sbom/image-app-runtime.cdx.json")).toBeNull();
     });

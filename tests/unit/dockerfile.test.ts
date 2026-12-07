@@ -20,13 +20,17 @@ const unignored = (lines: string[]) => IGNORED.filter((p) => !lines.includes(p))
 // What the final stage may copy, from the build stage's WORKDIR (/app). public/ only when the repo has one.
 const OUTPUT = ["/app/.next/standalone", "/app/.next/static", "/app/public"];
 // Instructions that can't bring a file into the image: COPY is checked by source, ADD is refused, and RUN only as DROP_NPM.
-const FINAL_OPS = ["WORKDIR", "ENV", "COPY", "USER", "EXPOSE", "CMD"];
-// 15.2.1: the app never runs npm, npx or corepack, so the final stage removes them, as root (before USER), and CI's scan of
-// that stage finds none of the npm the base image bundles. The only RUN the final stage may have.
-const DROP_NPM = "rm -r /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack";
+const FINAL_OPS = ["WORKDIR", "ENV", "COPY", "USER", "EXPOSE", "ENTRYPOINT"];
+// 15.2.1: the app never runs npm, npx, corepack or yarn, so the final stage removes them, as root (before USER), and CI's
+// scan of that stage finds none of what the base image bundles (the bytes stay in the base layers). The only RUN allowed.
+const DROP_NPM =
+  "rm -r /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /opt/yarn-v1.22.22 /usr/local/bin/yarn /usr/local/bin/yarnpkg";
+// The app starts as node itself, PID 1 with no shell in the start path: the base image's docker-entrypoint.sh is a
+// #!/bin/sh script (busybox sh). Exec form, and no CMD to append arguments.
+const START = ["node", "server.js"];
 const PINNED = /@sha256:[0-9a-f]{64}$/;
 
-type Instr = { op: string; args: string[] };
+type Instr = { op: string; args: string[]; exec: boolean }; // exec: the JSON (exec) form
 
 function parse(text: string): { args: Instr[]; stages: Instr[][] } {
   // Comment lines go first: Docker allows them inside a continued instruction.
@@ -34,7 +38,7 @@ function parse(text: string): { args: Instr[]; stages: Instr[][] } {
   const all = joined.split("\n").map((l) => l.trim()).filter((l) => l !== "").map((l): Instr => {
     const [op, ...rest] = l.split(/\s+/);
     const tail = rest.join(" ");
-    return { op: op.toUpperCase(), args: tail.startsWith("[") ? JSON.parse(tail) : rest };
+    return { op: op.toUpperCase(), args: tail.startsWith("[") ? JSON.parse(tail) : rest, exec: tail.startsWith("[") };
   });
   const stages: Instr[][] = [];
   for (const i of all) {
@@ -74,6 +78,8 @@ function problems(text: string): string[] {
   const user = final.filter((i) => i.op === "USER").at(-1)?.args[0]?.split(":")[0];
   if (!user || user === "root" || user === "0") out.push("final stage runs as root");
   const drop = final.findIndex((i) => i.op === "RUN" && i.args.join(" ") === DROP_NPM);
+  const entry = final.filter((i) => i.op === "ENTRYPOINT");
+  if (entry.length !== 1 || !entry[0].exec || JSON.stringify(entry[0].args) !== JSON.stringify(START)) out.push("final stage does not start as exec-form node server.js");
   if (drop === -1) out.push("final stage keeps npm and corepack");
   else if (final.slice(0, drop).some((i) => i.op === "USER")) out.push("final stage drops npm after USER");
   return out;
@@ -83,7 +89,7 @@ const finalCopies = (text: string) =>
   (parse(text).stages.at(-1) ?? []).filter((i) => i.op === "COPY").flatMap((i) => i.args.filter((a) => !a.startsWith("--")).slice(0, -1));
 
 describe("the app image's Dockerfile (13.4.1)", () => {
-  it("passes every check: pinned bases, public build arguments only, final stage of build output without npm or corepack, non-root", () => {
+  it("passes every check: pinned bases, public build arguments only, final stage of build output without npm, corepack or yarn, non-root, started as node with no shell", () => {
     expect(problems(DOCKERFILE)).toEqual([]);
   });
 
@@ -134,6 +140,11 @@ describe("the app image's Dockerfile (13.4.1)", () => {
     ["runs a command after the npm removal", DOCKERFILE.replace(`RUN ${DROP_NPM}`, `RUN ${DROP_NPM} && wget -O /x https://example.com/x`), ["final stage runs RUN", "final stage keeps npm and corepack"]],
     ["keeps npm and corepack", DOCKERFILE.replace(`RUN ${DROP_NPM}\n`, ""), ["final stage keeps npm and corepack"]],
     ["keeps corepack", DOCKERFILE.replace(" /usr/local/lib/node_modules/corepack", ""), ["final stage runs RUN", "final stage keeps npm and corepack"]],
+    ["keeps yarn", DOCKERFILE.replace(" /opt/yarn-v1.22.22 /usr/local/bin/yarn /usr/local/bin/yarnpkg", ""), ["final stage runs RUN", "final stage keeps npm and corepack"]],
+    // The base image's start: docker-entrypoint.sh, a #!/bin/sh script, then CMD; and a shell-form ENTRYPOINT (sh -c).
+    ["starts through the base image's entrypoint script", DOCKERFILE.replace('ENTRYPOINT ["node", "server.js"]', 'CMD ["node", "server.js"]'), ["final stage runs CMD", "final stage does not start as exec-form node server.js"]],
+    ["starts node through sh -c", DOCKERFILE.replace('ENTRYPOINT ["node", "server.js"]', "ENTRYPOINT node server.js"), ["final stage does not start as exec-form node server.js"]],
+    ["appends a CMD", `${DOCKERFILE}CMD ["--inspect"]\n`, ["final stage runs CMD"]],
     ["drops npm after USER", DOCKERFILE.replace(`RUN ${DROP_NPM}\nUSER node\n`, `USER node\nRUN ${DROP_NPM}\n`), ["final stage drops npm after USER"]],
     ["adds a file", `${DOCKERFILE}ADD https://example.com/x.tgz /x\n`, ["final stage runs ADD"]],
     ["runs as root", DOCKERFILE.replace("USER node", "USER root"), ["final stage runs as root"]],

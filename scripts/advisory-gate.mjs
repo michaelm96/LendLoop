@@ -6,7 +6,7 @@
 // pins (--images, its IMAGES list), a report made without a current, valid vulnerability database,
 // an advisory not in the ledger, one past its deadline, an expired exception or one re-rated above its ledger severity,
 // a malformed ledger (an exception more than 30 days out among it), or, when --images names lendloop-app-runtime, an app
-// runtime SBOM (sbom/image-app-runtime.cdx.json) that is missing or lists npm or corepack. Ledger entries no longer found
+// runtime SBOM (sbom/image-app-runtime.cdx.json) that is missing or lists npm, corepack or yarn. Ledger entries no longer found
 // pass, and are listed as removable, so an empty scan would pass vacuously without the SBOM check. Node built-ins only.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -42,14 +42,15 @@ export function sbomProblem(sbom, source = "SBOM", image = false) {
   return null;
 }
 
-// The app image's runtime stage (CI builds it as lendloop-app-runtime; Dockerfile, AS runtime) drops the npm and corepack
-// the node base image bundles, which the app never runs (15.2.1). The base image's scan still finds that npm's advisories,
-// and the ledger keys them by advisory and purl, so only the runtime's own SBOM shows npm coming back. Why it fails, or null.
+// The app image's runtime stage (CI builds it as lendloop-app-runtime; Dockerfile, AS runtime) drops the npm, corepack and
+// yarn the node base image bundles, which the app never runs (15.2.1). The base image's scan still finds that npm's
+// advisories, and the ledger keys them by advisory and purl, so only the runtime's own SBOM shows one coming back. Why it
+// fails, or null.
 export const RUNTIME_IMAGE = "lendloop-app-runtime";
 export const RUNTIME_SBOM = "image-app-runtime.cdx.json";
 export function runtimeProblem(sbom, source = RUNTIME_SBOM) {
-  const found = (Array.isArray(sbom?.components) ? sbom.components : []).map((c) => c?.purl).filter((p) => typeof p === "string" && /^pkg:npm\/(npm|corepack)@/.test(p));
-  return found.length === 0 ? null : `${source}: the app's runtime lists ${found.join(", ")}: the Dockerfile's runtime stage must remove npm and corepack`;
+  const found = (Array.isArray(sbom?.components) ? sbom.components : []).map((c) => c?.purl).filter((p) => typeof p === "string" && /^pkg:npm\/(npm|corepack|yarn)@/.test(p));
+  return found.length === 0 ? null : `${source}: the app's runtime lists ${found.join(", ")}: the Dockerfile's runtime stage must remove npm, corepack and yarn`;
 }
 
 // 7 days: one weekly CI period. Grype's own 5-day check (validate-age, required below; security/grype.yaml) is the tighter

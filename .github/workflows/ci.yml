@@ -152,10 +152,10 @@ jobs:
             name=$(printf '%s' "${image%@*}" | tr -c 'A-Za-z0-9._-' '_')-${digest:0:12}
             ./syft -c security/syft.yaml scan --platform linux/amd64 "registry:${image#docker.n8n.io/}" -o "cyclonedx-json=sbom/image-$name.cdx.json"
           done
-      # The app image's runtime stage, without the npm and corepack the node base bundles (Dockerfile; 15.2.1), built here
+      # The app image's runtime stage, without the npm, corepack and yarn the node base bundles (Dockerfile; 15.2.1), built here
       # on the runner (linux/amd64) with dummy public build arguments: CI holds no secret. It is the one SBOM read from the
       # Docker daemon, not the registry, as no registry holds it. The gate counts it as an image (--images) and fails if
-      # it lists npm or corepack.
+      # it lists npm, corepack or yarn.
       - name: SBOM of the app image's runtime stage
         run: |
           docker build --target runtime -t lendloop-app-runtime --build-arg NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_x --build-arg NEXT_PUBLIC_CONVEX_URL=http://127.0.0.1:3210 .
@@ -188,7 +188,7 @@ jobs:
           done
       # Each SBOM must list packages and have its report: an empty scan would otherwise turn its ledger entries into
       # "removable" lines and pass. --images: one image SBOM per pinned image, so no two images share a file, and the app's
-      # runtime stage (lendloop-app-runtime), whose SBOM must list no npm or corepack.
+      # runtime stage (lendloop-app-runtime), whose SBOM must list no npm, corepack or yarn.
       - run: node scripts/advisory-gate.mjs sbom/*.cdx.json reports/*.json --ledger security/advisories.json --images "$IMAGES lendloop-app-runtime"
       # The SBOMs and Grype's reports, kept for triage and for adding new advisories to the ledger.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -238,7 +238,7 @@ The production build **requires the Convex backend to be running**: `/` renders 
 
 ### The production path: the app from an image of build output
 
-The `app` service runs the app from an image that holds only Next's build output: no `.git`, no sources, no secret and no npm (ASVS 13.4.1, 15.2.1). It is how LendLoop is meant to be deployed (`docs/production-note.md`). It runs only under the compose profile `app`, so a plain `scripts/compose up` never starts it.
+The `app` service runs the app from an image that adds only Next's build output to its Node base: no `.git`, no sources and no secret (ASVS 13.4.1). The app's runtime (the image's squashed filesystem) has no npm, corepack or yarn, which the app never runs, and it starts as `node server.js` with no shell; their bytes remain in the base image's layers (15.2.1). It is how LendLoop is meant to be deployed (`docs/production-note.md`). It runs only under the compose profile `app`, so a plain `scripts/compose up` never starts it.
 
 ```bash
 # Stop npm run start first: both use port 3000.
