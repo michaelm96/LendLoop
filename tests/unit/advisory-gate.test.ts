@@ -204,7 +204,7 @@ describe("gate", () => {
   });
 
   // The exceptions are what 15.2.1's gate passes on, so the matrix discloses them, recounted from the ledger.
-  it("15.2.1's reason gives the ledger's exception counts, their one until date, and that CI isn't enforced", () => {
+  it("15.2.1's reason gives the ledger's exception counts, their staggered until dates, and that CI isn't enforced", () => {
     type Advisory = { severity: string; exception: { reason: string; until: string } | null };
     const all: Advisory[] = JSON.parse(read("security/advisories.json")).advisories;
     const excepted = all.filter((a) => a.exception !== null);
@@ -214,13 +214,24 @@ describe("gate", () => {
       .map(([s, n]) => `${n} ${s}`)
       .join(", ");
     const fixedUpstream = excepted.filter((a) => ["Critical", "High"].includes(a.severity) && /\bFixed in\b/.test(a.exception!.reason)).length;
-    const until = [...new Set(excepted.map((a) => a.exception!.until))];
-    expect(until).toHaveLength(1);
     const reason = MATRIX["15.2.1"].reason;
     expect(reason).toContain(
-      `Policy exceptions: ${excepted.length} of ${all.length.toLocaleString("en-US")} (${bySeverity}; ${fixedUpstream} Critical/High fixed upstream, not in our pins), all until ${until[0]}.`,
+      `Policy exceptions: ${excepted.length} of ${all.length.toLocaleString("en-US")} (${bySeverity}; ${fixedUpstream} Critical/High fixed upstream, not in our pins), until 2026-12-27 (Critical, High), 2027-01-03 (Medium), 2027-01-05 (Low, Negligible).`,
     );
     expect(reason).toContain("CI isn't enforced");
+  });
+});
+
+describe("the owner's expiry schedule (2026-12-07)", () => {
+  it("every exception expires by its severity: Critical/High 2026-12-27, Medium 2027-01-03, the rest 2027-01-05", () => {
+    type Advisory = { id: string; severity: string; exception: { until: string } | null };
+    const all: Advisory[] = JSON.parse(read("security/advisories.json")).advisories;
+    const schedule: Record<string, string> = { Critical: "2026-12-27", High: "2026-12-27", Medium: "2027-01-03" };
+    const excepted = all.filter((a) => a.exception !== null);
+    expect(excepted.length).toBeGreaterThan(0);
+    for (const a of excepted) {
+      expect(a.exception!.until, `${a.id} (${a.severity})`).toBe(schedule[a.severity] ?? "2027-01-05");
+    }
   });
 });
 
