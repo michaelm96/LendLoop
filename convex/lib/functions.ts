@@ -46,7 +46,7 @@ type MutationDef<A extends PropertyValidators, P extends Plan, O> = {
   action: string;
   args: A;
   // The function's own bucket (lib/limits.ts). humanTiming and, for admins, adminAction always apply on top.
-  limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure" | "n8nAuthProbe">;
+  limit?: Exclude<LimitName, "humanTiming" | "adminAction" | "ensure" | "endSession" | "n8nAuthProbe">;
   check: (ctx: CheckCtx, args: ObjectType<A>) => Promise<P>; // read-only; throw AppError to deny
   run: (ctx: RunCtx, args: ObjectType<A>, plan: P) => Promise<O>; // writes only; must not throw AppError
   // For creates: the new id only exists after run. Any throw here rolls the whole mutation back.
@@ -232,8 +232,8 @@ export function adminMutation<A extends PropertyValidators, P extends Plan, O>(d
 }
 
 // users.ensure and users.endSession: identity required, users row not required. The session checks (checkSession) run
-// first; endedOk lets users.endSession through on an ended sid, so it stays idempotent. Limited by `ensure`, keyed by
-// identity.subject (there may be no users row yet); no humanTiming. Every deny is log-only.
+// first; endedOk lets users.endSession through on an ended sid, so it stays idempotent. Limited by `ensure`, or by
+// `endSession` when endedOk is set (a spent ensure bucket must not stop sign-out), keyed by identity.subject (there may be no users row yet); no humanTiming. Every deny is log-only.
 // A handler returns this to refuse the call after writing its own audit row: the wrapper logs the deny and answers
 // {ok:false}. Throwing would roll the audit row back.
 export class Denied {
@@ -271,9 +271,10 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
           log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: e.code, reason: e.reason });
           return { ok: false, code: e.code };
         }
-        const { ok, retryAfter } = await rateLimiter.limit(ctx, "ensure", { key: identity.subject });
+        const bucket = def.endedOk ? "endSession" : "ensure";
+        const { ok, retryAfter } = await rateLimiter.limit(ctx, bucket, { key: identity.subject });
         if (!ok) {
-          const reason = `ensure retryAfter=${Math.ceil(retryAfter)}`;
+          const reason = `${bucket} retryAfter=${Math.ceil(retryAfter)}`;
           log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "RATE_LIMITED", reason });
           return { ok: false, code: "RATE_LIMITED" };
         }

@@ -110,6 +110,7 @@ The numbers are in "Settings" below.
 | Convex user functions | Bucket loanAction | 60 an hour | `convex/lib/limits.ts#loanAction:` |
 | Convex user functions | Bucket adminAction | 120 an hour | `convex/lib/limits.ts#adminAction:` |
 | Convex user functions | Bucket ensure | 60 an hour | `convex/lib/limits.ts#ensure:` |
+| Convex user functions | Bucket endSession | 60 an hour | `convex/lib/limits.ts#endSession:` |
 | Convex user functions | Page size | at most 50 | `convex/lib/domain.ts#pageMax:` |
 | tools.listPublic | Tools returned | at most 100 | `convex/tools.ts#const LIST_MAX` |
 | tools.listPublic | Tools read | at most 2,000 | `convex/tools.ts#export const PUBLIC_SCAN_LIMIT` |

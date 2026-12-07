@@ -1,6 +1,6 @@
 // The ended-session list (7.4.1, C5b part 1): users.ensure records the caller's Clerk session (sid), users.endSession
 // ends it, and every entry point refuses an ended sid or an identity with no sid, before any users row is read.
-// Retention drops ended rows after a day and idle ones after 8 days.
+// Retention drops ended rows and idle ones after 8 days.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConvexError } from "convex/values";
 import { api, internal } from "../../convex/_generated/api";
@@ -178,15 +178,17 @@ describe("an identity with no sid is refused", () => {
 });
 
 describe("retention of session rows", () => {
-  it("retention deletes an ended row after 1 day and an idle row after 8 days, and keeps a fresh one", async () => {
+  it("retention deletes an ended row after 8 days (kept at 1 and 7) and an idle row after 8 days, and keeps a fresh one", async () => {
     const t = makeT();
     const users = await seedUsers(t);
     const RUN = NOW + 3_600_000;
     const add = (sid: string, lastActiveAt: number, endedAt?: number) =>
       t.run((ctx) => ctx.db.insert("sessions", { sid, userId: users.other, firstSeenAt: lastActiveAt, lastActiveAt, ...(endedAt === undefined ? {} : { endedAt }) }));
     const ids: Record<string, Id<"sessions">> = {
-      endedOld: await add("s_ended_old", RUN - DAY - 1, RUN - DAY - 1),
-      endedAtCutoff: await add("s_ended_cutoff", RUN - DAY, RUN - DAY),
+      endedOld: await add("s_ended_old", RUN - 8 * DAY - 1, RUN - 8 * DAY - 1),
+      endedAtCutoff: await add("s_ended_cutoff", RUN - 8 * DAY, RUN - 8 * DAY),
+      endedDay1: await add("s_ended_1d", RUN - DAY - 1, RUN - DAY - 1),
+      endedDay7: await add("s_ended_7d", RUN - 7 * DAY, RUN - 7 * DAY),
       endedRecent: await add("s_ended_recent", RUN - 1000, RUN - 1000),
       idleOld: await add("s_idle_old", RUN - 8 * DAY - 1),
       idleAtCutoff: await add("s_idle_cutoff", RUN - 8 * DAY),
@@ -199,6 +201,8 @@ describe("retention of session rows", () => {
     expect(Object.fromEntries(Object.entries(ids).map(([k, id]) => [k, left.has(id)]))).toEqual({
       endedOld: false,
       endedAtCutoff: true,
+      endedDay1: true,
+      endedDay7: true,
       endedRecent: true,
       idleOld: false,
       idleAtCutoff: true,

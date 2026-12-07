@@ -298,6 +298,7 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 | Approve, decline, cancel, mark returned or not returned | 60 an hour, shared | user |
 | Admin mutations | 120 an hour | admin |
 | `users.ensure` (first sign-in sync) | 60 an hour | Clerk subject |
+| `users.endSession` (sign-out), its own bucket | 60 an hour | Clerk subject |
 
 - Over the `/` limit the app answers `429 Too Many Requests` with `Retry-After: <seconds>` and `Cache-Control: no-store`. The `/` limit is in memory per Next process, so each process counts on its own and a restart resets it. It keys on the first `x-forwarded-for` hop, which a client can spoof unless a proxy you control overwrites it. Under `next start` Next fills that header from the socket when a request has none, so such a request is keyed by its connecting address. Production needs an edge or WAF limit.
 - The `/` limit does not cover `tools.listPublic`: that query is callable directly on Convex, with no per-IP limit. It returns only tool names and categories. Gating it behind a server-only key was declined (owner decision D15), so an edge per-source limit is the fix (matrix 2.4.1).
@@ -315,7 +316,7 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 | Outbox rows: dead | 90 days | settle time |
 | Audit events | 365 days | `at` |
 | Removed tools | 30 days, and only once no loan references the tool | `removedAt` |
-| Session rows (ended-session list): ended | 1 day | `endedAt` |
+| Session rows (ended-session list): ended | 8 days (Clerk's 7-day session lifetime plus a day) | `endedAt` |
 | Session rows: any | 8 days | `lastActiveAt` |
 | Users | anonymized after 365 days inactive, never deleted | `lastSeenAt` |
 

@@ -11,7 +11,7 @@ export const RETENTION = {
   auditMs: 365 * DAY, // by at
   removedToolMs: 30 * DAY, // by removedAt, once no loan references the tool
   inactiveUserMs: 365 * DAY, // by lastSeenAt
-  endedSessionMs: DAY, // by endedAt
+  endedSessionMs: 8 * DAY, // by endedAt: Clerk's 7-day session lifetime plus a day; a sid Clerk never revoked is accepted once its row is gone
   idleSessionMs: 8 * DAY, // by lastActiveAt: Clerk's 7-day session lifetime plus a day, so the session can't still be live
   // Deletions per table per transaction (a pass): spec §6.8 said per run, before R75 let a full pass run again.
   perTable: 500,

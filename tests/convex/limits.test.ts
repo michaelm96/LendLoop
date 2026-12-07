@@ -96,6 +96,7 @@ it("RATE_LIMITS is the plan's Global Constraints table, verbatim", () => {
     loanAction: { kind: "fixed window", rate: 60, period: HOUR },
     adminAction: { kind: "fixed window", rate: 120, period: HOUR },
     ensure: { kind: "fixed window", rate: 60, period: HOUR },
+    endSession: { kind: "fixed window", rate: 60, period: HOUR },
     n8nAuthProbe: { kind: "fixed window", rate: 10, period: MINUTE, start: 0 }, // R47: the alarm's counter, no limit
   });
 });
@@ -267,7 +268,7 @@ const BUCKET_OF: Record<string, LimitName> = {
 const FIXED: LimitName[] = ["toolCreate", "toolWrite", "loanRequest", "loanAction", "adminAction"];
 
 describe("wiring", () => {
-  it("every public mutation but the two identity mutations (users.ensure, users.endSession: the ensure bucket) has a bucket", () => {
+  it("every public mutation but the two identity mutations (users.ensure: the ensure bucket, users.endSession: its own) has a bucket", () => {
     const mutations = MATRIX.filter((r) => r.kind === "mutation" && r.fn !== "users.ensure" && r.fn !== "users.endSession").map((r) => r.fn);
     expect(Object.keys(BUCKET_OF).sort()).toEqual(mutations.sort());
   });
@@ -473,16 +474,23 @@ describe("ensure", () => {
     expect(await t.withIdentity({ ...IDENTITIES.owner, issuer: "https://elsewhere.example" }).mutation(api.users.ensure, {})).toEqual(RL);
   });
 
-  it("users.endSession shares the bucket: spent, it is refused and the sid stays open", async () => {
+  it("users.endSession has its own bucket: with ensure's spent, it still ends the session", async () => {
     const t = makeT();
     await exhaust(t, "ensure", IDENTITIES.owner.subject);
     await t.run(async (ctx) => {
       const userId = await ctx.db.insert("users", { tokenIdentifier: "seed|owner", clerkUserId: "user_owner", role: "user", trustedLender: false, createdAt: 1, lastSeenAt: 1 });
       await ctx.db.insert("sessions", { sid: IDENTITIES.owner.sid, userId, firstSeenAt: 1, lastActiveAt: 1 });
     });
+    expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual({ ok: true, data: null });
+    expect((await t.run((ctx) => ctx.db.query("sessions").withIndex("by_sid", (q) => q.eq("sid", IDENTITIES.owner.sid)).unique()))!.endedAt).toBeDefined();
+  });
+
+  it("users.endSession is refused by its own bucket when that is spent, and ensure is not", async () => {
+    const t = makeT();
+    await exhaust(t, "endSession", IDENTITIES.owner.subject);
     expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual(RL);
     expect(lastDeny()).toMatchObject({ fn: "users.endSession", code: "RATE_LIMITED" });
-    expect((await t.run((ctx) => ctx.db.query("sessions").withIndex("by_sid", (q) => q.eq("sid", IDENTITIES.owner.sid)).unique()))!.endedAt).toBeUndefined();
+    expect(await ensure(t, "owner")).toEqual({ ok: true, data: null });
   });
 
   it("anonymous and pending-session calls are refused first and take nothing", async () => {

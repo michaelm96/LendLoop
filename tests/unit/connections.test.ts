@@ -123,6 +123,7 @@ const PINS: Record<string, () => string> = {
   "Convex user functions | Bucket loanAction": () => bucket("loanAction"),
   "Convex user functions | Bucket adminAction": () => bucket("adminAction"),
   "Convex user functions | Bucket ensure": () => bucket("ensure"),
+  "Convex user functions | Bucket endSession": () => bucket("endSession"),
   "Convex user functions | Page size": () => `at most ${LIMITS.pageMax}`,
   "tools.listPublic | Tools returned": () => `at most ${constIn("convex/tools.ts", "LIST_MAX")}`,
   "tools.listPublic | Tools read": () => `at most ${n(constIn("convex/tools.ts", "PUBLIC_SCAN_LIMIT"))}`,

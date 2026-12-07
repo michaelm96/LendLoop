@@ -155,7 +155,7 @@ const STEPS = {
     drop(db, await db.query("automationEvents").withIndex("by_at", (q) => q.lt("at", at - R.automationEventMs)).take(R.perTable)),
   auditEvents: async ({ db, at }: Ctx) =>
     drop(db, await db.query("auditEvents").withIndex("by_at", (q) => q.lt("at", at - R.auditMs)).take(R.perTable)),
-  // Ended a day ago, or idle past Clerk's session lifetime. gte(endedAt, 0) keeps open rows (endedAt unset sorts first)
+  // Ended 8 days ago, or idle past Clerk's session lifetime. gte(endedAt, 0) keeps open rows (endedAt unset sorts first)
   // out of the ended range; a row in both ranges is gone from the second read, as this transaction deleted it.
   sessions: async ({ db, at }: Ctx) => {
     const ended = await db.query("sessions").withIndex("by_ended", (q) => q.gte("endedAt", 0).lt("endedAt", at - R.endedSessionMs)).take(R.perTable);

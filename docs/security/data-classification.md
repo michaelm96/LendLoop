@@ -47,7 +47,7 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 | `users.tokenIdentifier` | Internal | The operator. | Nobody. | Kept on the anonymized row. |
 | `users.clerkUserId` | Internal | The operator; admins, from `admin.suspendUser`, `admin.unsuspendUser` and `admin.confirmSuspended`, which return it to the admin server action. The operator's `suspendUser` and `unsuspendUser` return it too. | Clerk, from the admin server action's ban and unban calls. It also appears in log lines as `subject`. | Kept on the anonymized row. |
 | `users.role`, `trustedLender`, `suspendedAt`, `suspendedBy`, `anonymizedAt`, `createdAt`, `lastSeenAt` | Internal | Admins (role, badge, flags); the user (role, badge). | Nobody. | Kept; anonymization resets role and badge. |
-| `sessions.*` (`sid`, `userId`, `firstSeenAt`, `lastActiveAt`, `endedAt`) | Internal: `sid` is the Clerk session id, an identifier, not a credential (`convex/schema.ts#the ended-session list`) | The operator. No DTO returns it. | Nobody. | Ended rows 1 day after `endedAt`; any row 8 days after `lastActiveAt` (Clerk's 7-day session lifetime plus a day). |
+| `sessions.*` (`sid`, `userId`, `firstSeenAt`, `lastActiveAt`, `endedAt`) | Internal: `sid` is the Clerk session id, an identifier, not a credential (`convex/schema.ts#the ended-session list`) | The operator. No DTO returns it. | Nobody. | Ended rows 8 days after `endedAt`; any row 8 days after `lastActiveAt` (Clerk's 7-day session lifetime plus a day). |
 | `tools.name`, `tools.category` | Public while live and available, else Internal | Anyone on `/`; signed-in users. | n8n (tool name, in emails to the parties). | 30 days after removal, once no loan references the tool. |
 | `tools.description`, `tools.condition`, `ownerId`, timestamps | Internal (user-written text can hold anything) | Signed-in users. | Nobody. | As the tool. |
 | `tools.removalReason`, `tools.removedBy` | Personal (admin free text), Internal | The operator. | Nobody. | As the tool. |
@@ -92,7 +92,7 @@ From spec §6.8 with ruling R75, as built in `convex/lib/retention.ts#export con
 | Expired nonces | once expired | `expiresAt` (hourly purge) |
 | Removed tools | 30 days, and only once no loan references the tool | `removedAt` |
 | Audit events | 365 days | `at` |
-| Session rows (the ended-session list), ended | 1 day | `endedAt` |
+| Session rows (the ended-session list), ended | 8 days (Clerk's 7-day session lifetime plus a day) | `endedAt` |
 | Session rows, any | 8 days (Clerk's 7-day session lifetime plus a day) | `lastActiveAt` |
 | Users with no activity for 12 months, no open loan and no live listing | anonymized, never deleted | `lastSeenAt` |
 
