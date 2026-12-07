@@ -1232,7 +1232,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "The app's Sign out ends the session at Convex (an ended-session list by sid): a token captured before it is refused at once (E2E 2026-12-07). Ended elsewhere (Clerk account page, password change, deletion, ban), a captured token works up to 60 s (P17); suspension: Layer 4; production: Clerk events.",
+      "The app's Sign out ends the session at Convex (ended-session list by sid): a token captured before it is refused at once (E2E 2026-12-07). Ended elsewhere (Clerk account page, password change, deletion, Clerk-only ban), a captured token works ≤60 s (P17); suspension: Layer 4; prod: Clerk events.",
     evidence: [
       "convex/lib/authz.ts#checkSession",
       "convex/users.ts#export const endSession",
