@@ -1,5 +1,5 @@
-// Clerk sends sign-outs here (afterSignOutUrl in app/layout.tsx; the suspended panel's button names it too), to clear
-// what the signed-in pages left in this browser (ASVS 14.3.1). A 200 HTML page, not a redirect: Next's client router
+// Sign-outs land here (leaveSession in components/SessionEndWatcher.tsx; Clerk's afterSignOutUrl in app/layout.tsx), to
+// clear what the signed-in pages left in this browser (ASVS 14.3.1). A 200 HTML page, not a redirect: Next's client router
 // can't render a non-RSC response, so it falls back to a full page load, which drops the JS heap and with it the Convex
 // client's cached query results. It would follow a 303 to / as a soft navigation and keep them. No script, so the
 // proxy's nonce CSP has nothing to allow.

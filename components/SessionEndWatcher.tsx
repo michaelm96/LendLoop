@@ -1,8 +1,11 @@
 "use client";
-// Clears client storage whenever this tab's session ends, however it ended (ASVS 14.3.1): a sign-out here or in another
-// tab, a ban or a revocation that the next token refresh finds, an expiry, or an end while no tab was open. leaveSession
-// does the clearing in our own code, then loads /signed-out, whose Clear-Site-Data and full page load are the second
-// layer: on 2026-12-07 WebKit kept localStorage through a /signed-out load (1 of 4 diagnostic runs against the image).
+// Clears client storage when this tab's session ends at Clerk (ASVS 14.3.1): a sign-out here or in another tab, a ban or
+// a revocation that the next token refresh finds, an expiry, or an end while no tab was open (cleared on the next load).
+// Not a session ended at Convex only (an operator suspension, the open-session cap, an admin suspension whose Clerk ban
+// failed): Clerk stays signed in, so nothing here fires and the tab keeps its storage (Layer 4 PR 2). leaveSession does
+// the clearing in our own code, then loads /signed-out, whose Clear-Site-Data and full page load are the second layer:
+// on 2026-12-07 WebKit kept localStorage through a /signed-out load more than once (1 of 4 diagnostic runs against the
+// image, and once in the image E2E).
 // It fires on a change from signed in to signed out, and on a load that finds the marker of a session this tab never
 // saw: signed out (that session ended with no tab open), or signed in as another session. Never on a first load in a
 // browser that was never signed in. A pending session (MFA setup) counts as signed in, but gets no marker.
@@ -23,7 +26,7 @@ const clearStorage = () => {
 
 let leaving = false;
 
-// Every session end comes here (this watcher and components/SignOut.tsx), once per page: a second /signed-out
+// Every session end this tab sees comes here (this watcher and components/SignOut.tsx), once per page: a second /signed-out
 // navigation would cancel the first. Clerk's sign-out has finished by now, so it needs nothing that is cleared.
 export async function leaveSession(): Promise<void> {
   if (leaving) return;
@@ -48,7 +51,8 @@ function marker(set?: string): string | null {
 }
 
 export default function SessionEndWatcher() {
-  // A pending session counts as signed in here, so its end is caught too.
+  // A pending session counts as signed in here, so its end is caught too, but only if Clerk's own navigation (its
+  // afterSignOutUrl, from the MFA setup screen's link) hasn't unloaded the page first. Untested.
   const { isSignedIn } = useAuth({ treatPendingAsSignedOut: false });
   // The marker follows active sessions only: with a pending session's marker, the MFA setup page sent itself to
   // /signed-out on load (seen 2026-12-07).

@@ -15,8 +15,8 @@ export default function RootLayout({ children }: { children: ReactNode }) {
       dynamic
       // Session tasks: send a pending `setup-mfa` session to the MFA setup UI. https://clerk.com/docs/guides/configure/session-tasks
       taskUrls={{ "setup-mfa": "/session-tasks/setup-mfa" }}
-      // Sign-outs land on /signed-out, a full page load that clears client storage (ASVS 14.3.1). SignOutButton doesn't
-      // read this default (components/EnsureUser.tsx).
+      // Clerk's own sign-outs (the MFA setup screen's link) land on /signed-out, a full page load that clears client
+      // storage (ASVS 14.3.1). The app's Sign out control navigates there itself (components/SignOut.tsx, leaveSession).
       afterSignOutUrl="/signed-out"
       // No router.refresh() after a session change. On a session end, that refresh's RSC fetch fails on the proxy's
       // cross-origin redirect to Clerk's sign-in, and Next's fallback navigation then cancels SessionEndWatcher's
