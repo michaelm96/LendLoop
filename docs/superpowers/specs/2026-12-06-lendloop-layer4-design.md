@@ -78,7 +78,7 @@ Layer 3 was submittable, with the Level 1 work cut short by owner decision. Laye
   - Trivy was rejected: its GitHub Action had over 75 tags hijacked in March 2026 (GHSA-69fq-xp46-6x23).
 - **D9 reopened:** the untrusted-certificate probe for 12.3.2 comes back.
 - **D14 reopened:** n8n stops saving failed runs' payloads, which closes 14.2.6. The error workflow still records every failure.
-- **UI part 2 is in,** right after the L1 PR. That PR adds sign-out and the session watcher to the header first, so the restyle isn't redone.
+- **UI part 2 is in, as the last PR** (the owner moved it last, 2026-12-07). The L1 PR adds sign-out and the session watcher to the header first, so the restyle isn't redone.
 
 **Made on 2026-12-06, after the builder check:**
 - **Image advisories: a ledger plus image bumps.**
@@ -107,8 +107,8 @@ Layer 3 was submittable, with the Level 1 work cut short by owner decision. Laye
 **Re-confirm at the time:** the U2 wipe. It was approved on 2026-12-04 and can't be undone, so ask again immediately before it runs.
 
 ## Technical decisions (my calls; the owner can veto them in review)
-### A signed admin assertion (PR 1, used again in PR 3)
-**Problem.** `admin.suspendUser` is a public mutation, so an admin who calls it directly skips the Clerk ban that the server action adds (7.4.2). In PR 3, step-up has to prove a Clerk reverification to Convex, which can't see `fva`.
+### A signed admin assertion (PR 1, used again in PR 2)
+**Problem.** `admin.suspendUser` is a public mutation, so an admin who calls it directly skips the Clerk ban that the server action adds (7.4.2). In PR 2, step-up has to prove a Clerk reverification to Convex, which can't see `fva`.
 
 **Mechanism.**
 - The admin server actions mint a short-lived assertion: `{op, targetUserId, adminSubject, nonce, exp ≤ 60 s}`.
@@ -116,18 +116,18 @@ Layer 3 was submittable, with the Level 1 work cut short by owner decision. Laye
 - Every admin mutation requires the assertion. Convex verifies it in constant time, checks that `op`, target and caller match, and burns the nonce. A direct call without one is refused.
 - In PR 1, the assertion makes the server action the only way to suspend, so the ban is always attempted. A failure is logged, and the existing retry stays.
 - Suspension also ends all of that user's sessions in the ended-session list. Belt and braces: the user's tokens die at Convex even if the ban fails.
-- In PR 3, the server action requires Clerk reverification (second factor) before it mints. That makes the same assertion the step-up proof (7.5.3).
+- In PR 2, the server action requires Clerk reverification (second factor) before it mints. That makes the same assertion the step-up proof (7.5.3).
 
-The key joins the rotation scheme in PR 4.
+The key joins the rotation scheme in PR 3.
 
 ### An ended-session list (PR 1)
 - A `sessions` table keyed by Clerk `sid`, which the C1 probe found at Convex and stable across refresh.
 - A custom `SignOut` control replaces `UserButton`'s own sign-out item. It calls `users.endSession`, then Clerk's `signOut` to `/signed-out`.
 - `getCaller` refuses a token whose `sid` has ended. The full spec is closure C5b's first bullet.
 
-PR 3's heartbeat limits (D7) reuse the same table: first-seen and last-active times.
+PR 2's heartbeat limits (D7) reuse the same table: first-seen and last-active times.
 
-### Signing v2 (PR 4)
+### Signing v2 (PR 3)
 - **Key IDs carry a generation** (`c2n-2`, `n2c-2`). Verifiers accept the current key and the previous one during an overlap window, and nothing older.
 - **The route is inside the signed envelope.** A body signed for one route is refused on another. This removes today's reliance on routes taking disjoint field sets.
 - **Rotation:**
@@ -174,16 +174,7 @@ PR 3's heartbeat limits (D7) reuse the same table: first-seen and last-active ti
   - A `convex codegen` drift check in the same workflow.
 - **After PR 1 merges: U2, the wipe.** Re-confirm first. Print the counts before and after; every count after must be zero. Deployed functions and env names stay.
 
-### PR 2: UI part 2
-U3 steps 3–5 of `docs/superpowers/plans/2026-12-04-lendloop-ui-and-test-stack.md`:
-- the remaining pages restyled, with the `SignOut` control in the shell;
-- the request disclosure on browse cards;
-- `tests/e2e/ui.spec.ts`: no horizontal scroll at 390 px, long names stay in their cards, empty states, visible focus, no `style` attributes;
-- the contrast pairs listed in the report.
-
-Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-part2-partial.patch`.
-
-### PR 3: sessions and admin
+### PR 2: sessions and admin
 - **D7 limits** through `users.heartbeat` (7.1.1, 7.3.1, 7.3.2).
   - Boundary tests at 29:59, 30:00, 11:59 h and 12:00 h.
   - A read-only user whose heartbeats keep arriving stays signed in.
@@ -199,7 +190,7 @@ Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-
   - Abuse tests: replayed assertion, wrong op, wrong target, expired, other admin's assertion.
 - **A rate limit on the admin server actions,** including the Clerk-ban retry (15.1.3; 15.2.2 narrows). This also fixes the unbounded log volume from id-shaped unknown ids.
 
-### PR 4: signing v2 and n8n
+### PR 3: signing v2 and n8n
 - **Signing v2, as above** (11.2.2, 13.3.4; 13.2.1 narrows to the vendor-held keys).
 - **C4b** (4.1.5, 15.4.2):
   - signed replies;
@@ -213,7 +204,7 @@ Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-
   - key the `/` limiter on the hop our own proxy appends, not the client-set first `x-forwarded-for` hop;
   - (the C6b minors N1–N3 moved to PR 1's secrets split, which edits the same scripts).
 
-### PR 5: logging and data
+### PR 4: logging and data
 - **C3:** `POST /api/client-error`, name and digest only (16.3.4, 16.5.4).
 - **CSP violation reporting:** a `report-to` endpoint that logs one encoded, rate-limited line per violation (3.4.7).
 - **A log line for the proxy's extension 404s,** and for `TRACE`, or `TRACE` recorded as a Next residual (16.3.3).
@@ -228,7 +219,7 @@ Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-
   - the `.env` leak check that never runs in CI;
   - Convex's query-cache purge rules recorded for 14.2.2.
 
-### PR 6: protocol probes
+### PR 5: protocol probes
 - **C10:**
   - request smuggling against `next start`, Convex :3211 and n8n's webhook (4.2.1, 4.2.2);
   - CR, LF and control characters in the n8n and Next log paths (16.4.1 narrows to Convex's echo);
@@ -239,6 +230,15 @@ Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-
   - pace Clerk sign-ins across Playwright workers;
   - present the Google-state probe's callback without a page;
   - E2E requests to `/` share the limiter's "local" bucket.
+
+### PR 6: UI part 2
+U3 steps 3–5 of `docs/superpowers/plans/2026-12-04-lendloop-ui-and-test-stack.md`:
+- the remaining pages restyled, with the `SignOut` control in the shell;
+- the request disclosure on browse cards;
+- `tests/e2e/ui.spec.ts`: no horizontal scroll at 390 px, long names stay in their cards, empty states, visible focus, no `style` attributes;
+- the contrast pairs listed in the report.
+
+Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-part2-partial.patch`.
 
 ## Row outcomes (all 50)
 "Close" means the expected outcome. A probe that shows the platform failing still ends the row as a verified `vendor` gap, which is a legitimate result, not a failure of Layer 4.
@@ -252,7 +252,7 @@ Start from the partial patch `.superpowers/sdd/2026-12-03-lendloop-layer3/ui-U3-
 In total, about 35 rows are expected to close and 15 to narrow. Rows marked "probe", or "if the claim works", may instead end as verified vendor gaps. 11.1.1, 11.1.3, 13.1.2 and 15.2.5 are the least certain closes; each narrows if its check falls short.
 
 ## Risks and probes that come first
-- **The second-factor claim may not be expressible** in Clerk's session-token customization. It's probed at the start of PR 3, and the fallback is already decided.
+- **The second-factor claim may not be expressible** in Clerk's session-token customization. It's probed at the start of PR 2, and the fallback is already decided.
 - **Clerk reverification for a TOTP-only user is unproven** (P6). It's probed before step-up is built. If it fails, 7.5.3 stays a gap with that evidence.
 - **The secrets split touches every script that reads `.env`,** plus the owner's live stack. It's developed on the test stack first, and applying it to `moonjelly` needs a dump and the owner's yes, as C6 did.
 - **D7 could sign out active users** if the clock or the `sid` handling is wrong. The boundary tests above pin it.

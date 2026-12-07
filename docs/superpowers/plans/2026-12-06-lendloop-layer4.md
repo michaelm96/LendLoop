@@ -237,7 +237,7 @@ Branch: `Michael/layer4-1a-test-stack`.
 ### Task A-close: PR 1a review, merge and apply
 - [ ] **Step 1:** Run the full suites on the test stack: unit, lint, typecheck, integration, Playwright. Record the counts.
 - [ ] **Step 2:** Open the PR. Dispatch the independent review: security and test rigor, fresh reviewers, the spec plus the diff. Fix findings and repeat until clean.
-- [ ] **Step 3:** Ask the owner to merge, and to decide on n8n 3.5.3, on n8n's next channel (it alone fixes ws GHSA-37g9-w4hg-h9qr, an owner-deferred exception). After the merge, ask for a yes to apply it to `moonjelly`. With the yes:
+- [ ] **Step 3:** Ask the owner to merge. (n8n 3.5.3, on n8n's next channel, alone fixes ws GHSA-37g9-w4hg-h9qr; the owner decided on 2026-12-07 to stay on 3.4.4 until 3.5.x is stable, so it stays an owner-deferred exception.) After the merge, ask for a yes to apply it to `moonjelly`. With the yes:
   1. take a `pg_dump` to `backups/`;
   2. run `scripts/migrate-env-split.sh --yes`;
   3. if Task 4 bumped any digest, run `docker compose pull <services>` and `docker compose up -d --force-recreate <services>` for those services only;
@@ -250,7 +250,7 @@ Branch: `Michael/layer4-1a-test-stack`.
 ---
 
 ## Part B: PR 1b, the five L1 rows
-Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
+Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges. By the owner's decision (2026-12-07), PR 1b was built on the PR 1a branch instead.
 
 ### Task 5: The build-output image serves the app (13.4.1)
 
@@ -302,7 +302,7 @@ Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
 
 **Interfaces:**
 - **Table `sessions`:** `{ sid: string, userId: Id<"users">, firstSeenAt: number, lastActiveAt: number, endedAt?: number }`, with indexes `by_sid ["sid"]` and `by_user ["userId", "endedAt"]`.
-  - `firstSeenAt` and `lastActiveAt` are written now and used by PR 3's limits.
+  - `firstSeenAt` and `lastActiveAt` are written now and used by PR 2's limits.
 - **`users.ensure`** upserts the caller's `sid` row.
 - **`users.endSession`:** an `identityMutation`, args `{}`. It sets `endedAt = now` on the caller's `sid` row (inserting one if missing) and returns `null`. It is idempotent.
 - **`endSessionsOf(db, userId, now)`** in `convex/lib/cascade.ts` ends every open row of a user. Task 8 uses it.
@@ -439,7 +439,7 @@ Branch: `Michael/layer4-1b-l1-rows`, from `origin/master` after PR 1a merges.
 - [ ] **Step 6: Commit:** `feat: clear site data on every session end, in Chromium, Firefox and WebKit (C11)`.
 
 ### Task B-close: PR 1b review, merge and apply
-- [ ] **Step 1:** Run the full suites on the test stack, and the image run from Task 5, Step 4. Record the counts. Check the matrix summary: L1 gaps should read 19, apart from any row a probe left as a verified vendor gap. Say which rows if so. 15.2.1 (L1) stays `gap` while the ws exception (n8n 3.5.3, the owner's decision) or any node-image npm one stands, so L1 reads 20 until then.
+- [ ] **Step 1:** Run the full suites on the test stack, and the image run from Task 5, Step 4. Record the counts. Check the matrix summary: L1 gaps should read 19, apart from any row a probe left as a verified vendor gap. Say which rows if so. 15.2.1 (L1) stays `gap` while the ws exception (n8n 3.5.3; the owner decided on 2026-12-07 to stay on 3.4.4 until 3.5.x is stable) or any node-image npm one stands, so L1 reads 20 until then.
 - [ ] **Step 2:** Open the PR and run the independent review (security and test rigor; fresh reviewers; spec plus diff). Fix findings and repeat until clean.
 - [ ] **Step 3:** Ask the owner to merge. After the merge, ask for a yes to apply it to `moonjelly`. With the yes:
   1. take a `pg_dump`;
@@ -456,11 +456,11 @@ Each plan is written against `master` after the previous PR merges, from the des
 
 | PR | Design section | Plan file (to write) | Starts after |
 |---|---|---|---|
-| 2 | "PR 2: UI part 2" | `docs/superpowers/plans/YYYY-MM-DD-lendloop-layer4-pr2-ui.md` | PR 1b merged |
-| 3 | "PR 3: sessions and admin" | `…-layer4-pr3-sessions-admin.md` | PR 2 merged. The second-factor claim's dashboard change needs the owner's yes at that point. |
-| 4 | "PR 4: signing v2 and n8n" | `…-layer4-pr4-signing.md` | PR 3 merged (the assertion key joins rotation) |
-| 5 | "PR 5: logging and data" | `…-layer4-pr5-logging-data.md` | PR 4 merged |
-| 6 | "PR 6: protocol probes" | `…-layer4-pr6-probes.md` | PR 5 merged |
+| 2 | "PR 2: sessions and admin" | `docs/superpowers/plans/YYYY-MM-DD-lendloop-layer4-pr2-sessions-admin.md` | PR 1b merged. The second-factor claim's dashboard change needs the owner's yes at that point. |
+| 3 | "PR 3: signing v2 and n8n" | `…-layer4-pr3-signing.md` | PR 2 merged (the assertion key joins rotation) |
+| 4 | "PR 4: logging and data" | `…-layer4-pr4-logging-data.md` | PR 3 merged |
+| 5 | "PR 5: protocol probes" | `…-layer4-pr5-probes.md` | PR 4 merged |
+| 6 | "PR 6: UI part 2" | `…-layer4-pr6-ui.md` | PR 5 merged (the owner moved it last, 2026-12-07) |
 
 Layer 4 closes after PR 6, with a review section in `tasks/todo.md`:
 - changes from the plan and why;
