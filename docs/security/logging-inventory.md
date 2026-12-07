@@ -86,7 +86,7 @@ When Convex can answer a query from its cache, it does not run the function, so 
 What counts as a security event, and where it is recorded:
 
 - **Authorization decisions:** `authz.deny` lines for every denial; `authz.allow` lines for queries and `users.ensure`; audit rows for mutations, allowed and denied.
-- **Authentication at Convex:** a missing, invalid or pending token is an `authz.deny` with `UNAUTHENTICATED`; a first sign-in is the audit row `user.first_seen`, a reactivated account `user.reactivated`. Sign-in itself happens at Clerk.
+- **Authentication at Convex:** a missing, invalid or pending token is an `authz.deny` with `UNAUTHENTICATED`, and so is a token with no `sid` (reason `no_sid`) or from a session ended by sign-out (reason `session_ended`, `convex/lib/authz.ts#checkSession`); each names the token's `subject` and writes no audit row. A sign-out is an `authz.allow` line for `users.endSession`. A first sign-in is the audit row `user.first_seen`, a reactivated account `user.reactivated`. Sign-in itself happens at Clerk.
 - **Input validation and business rules:** a refusal by LendLoop's checks is an `authz.deny` (with `INVALID_INPUT`, `CONFLICT`, `NOT_FOUND` or `FORBIDDEN`) and, for a mutation, a deny row; a refusal by Convex's argument validator is Convex's own `ArgumentValidationError` line.
 - **Anti-automation:** a rate-limited call is an `authz.deny` with `RATE_LIMITED`, with no audit row. A `429` from the `/` limit is a `proxy.rate_limited` line.
 - **HTTP methods:** a method outside a page's allow-list (GET, HEAD, OPTIONS, and POST only as a server action) is a `proxy.method_refused` line.

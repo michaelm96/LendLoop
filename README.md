@@ -315,6 +315,8 @@ What an operator needs to know about the Layer 2 controls. Numbers come from `co
 | Outbox rows: dead | 90 days | settle time |
 | Audit events | 365 days | `at` |
 | Removed tools | 30 days, and only once no loan references the tool | `removedAt` |
+| Session rows (ended-session list): ended | 1 day | `endedAt` |
+| Session rows: any | 8 days | `lastActiveAt` |
 | Users | anonymized after 365 days inactive, never deleted | `lastSeenAt` |
 
 - Each table step deletes at most 500 rows per transaction. A step that deletes a full 500 runs again in the same run, up to 200 passes (100,000 rows per table per night). If pass 200 is still full, the run logs `retention.backlog` (warn) and the rest waits for the next night; a repeated `retention.backlog` means the table is growing faster than it is cleaned. A page of removed tools that holds a tool a loan still references is still handled, and only the passes after it stop for the night.

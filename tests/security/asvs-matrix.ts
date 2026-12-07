@@ -829,7 +829,7 @@ export const MATRIX: Record<string, Row> = {
     status: "inherited",
     reason:
       "Users change their password on Clerk's account page, which the user menu on every signed-in page opens ('Manage account'), and Clerk's prebuilt components put the change behind reverification (Clerk docs).",
-    evidence: [CLERK_USER_BUTTON, CLERK_REVERIFICATION, "app/(signed-in)/layout.tsx#<UserButton />"],
+    evidence: [CLERK_USER_BUTTON, CLERK_REVERIFICATION, "app/(signed-in)/layout.tsx#<UserButton appearance={userButtonAppearance} />"],
   },
   "6.2.3": {
     status: "gap",
@@ -1232,11 +1232,16 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Sign-out removes the Clerk session (tested), but a token captured before it stays valid at Convex up to 60 s (P17), with no list of ended sessions; sid reaches Convex and is stable across refresh (C1 probe), the key such a list needs (Layer 4); production note: a deny check fed by Clerk's events.",
+      "The app's Sign out ends the session at Convex (an ended-session list by sid): a token captured before it is refused at once (E2E 2026-12-07). Ended elsewhere (Clerk account page, password change, deletion, ban), a captured token works up to 60 s (P17); suspension: Layer 4; production: Clerk events.",
     evidence: [
+      "convex/lib/authz.ts#checkSession",
+      "convex/users.ts#export const endSession",
+      "components/SignOut.tsx#endSession()",
+      "tests/convex/sessions.test.ts#a query or mutation from an ended sid is refused UNAUTHENTICATED with reason session_ended",
+      "tests/e2e/signout.spec.ts#a token captured before sign-out is refused by Convex at once",
       "tests/e2e/signout.spec.ts#Revoked (7.4.1): Clerk mints no new token for the session",
       "docs/spike/layer0-results.md#P17",
-      "docs/security/sessions.md#Claim names at Convex, observed 2026-12-03",
+      "docs/security/sessions.md#Only the app's Sign out control writes to the list",
       "tests/integration/auth-probes.int.test.ts#sid is the Clerk session id and stays the same across a token refresh",
     ],
   },
@@ -1271,10 +1276,11 @@ export const MATRIX: Record<string, Row> = {
   "7.4.4": {
     status: "owned",
     reason:
-      "Every signed-in page carries Clerk's user menu with Sign out, in the layout's header outside EnsureUser, so it stays reachable while suspended or on an error; E2E signs out through it.",
+      "Every signed-in page carries the app's Sign out button in the layout's header, outside EnsureUser, so it stays reachable while suspended or on an error (the suspended panel has one too); E2E signs out through it.",
     evidence: [
       "app/(signed-in)/layout.tsx#sign-out stays reachable on every page",
-      "tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back",
+      "app/(signed-in)/layout.tsx#<SignOut />",
+      "tests/e2e/signout.spec.ts#signing out from the Sign out control clears site data and the page can't come back",
     ],
   },
   "7.4.5": {
@@ -2276,10 +2282,10 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Menu and suspended-panel sign-outs reach /signed-out: Clear-Site-Data \"cache\", \"storage\" and a full load (storage, heap cleared in Chromium E2E, menu path). Not covered: expiry, ban, no server; MFA-setup link; other tabs; cache effect; other browsers; cross-site visits clear storage only; Layer 4.",
+      "Sign out (top bar, suspended panel) reaches /signed-out: Clear-Site-Data \"cache\", \"storage\" and a full load (storage, heap cleared in Chromium E2E, top bar). Not covered: expiry, ban, no server; MFA-setup link; other tabs; cache effect; other browsers; cross-site visits clear storage only; Layer 4.",
     evidence: [
       "app/signed-out/route.ts#Clear-Site-Data",
-      "tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back",
+      "tests/e2e/signout.spec.ts#signing out from the Sign out control clears site data and the page can't come back",
       "tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data",
       `${DC}#Client storage after a session ends (14.3.1)`,
     ],
@@ -2605,8 +2611,8 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "vendor",
     reason:
-      "Convex logs each call's token outcome (missing, invalid or pending is an authz.deny) and audits a first sign-in, but sign-in happens at Clerk, whose logging of successes, failures and factors was not checked (inherited, unverified); Layer 4.",
-    evidence: ["convex/lib/functions.ts#reason: \"session_pending\"", "convex/users.ts#user.first_seen"],
+      "Convex logs each call's token outcome (missing, invalid, pending, without a sid or from an ended session is an authz.deny) and audits a first sign-in, but sign-in happens at Clerk, whose logging of successes, failures and factors was not checked (inherited, unverified); Layer 4.",
+    evidence: ["convex/lib/authz.ts#new SessionError(identity.subject, \"session_pending\")", "convex/lib/functions.ts#reason: e.reason", "convex/users.ts#user.first_seen"],
   },
   "16.3.2": {
     status: "gap",

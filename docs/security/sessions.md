@@ -18,7 +18,7 @@ Evidence is cited as `path#needle`. Spike probes P5–P17 are in `docs/spike/lay
 - **Who manages sessions.** Clerk is the only system that holds LendLoop sessions.
   - Google sign-in, through Clerk's shared development OAuth client, only proves identity to Clerk. Clerk then starts its own session with its own lifetime.
   - Signing out of LendLoop does not sign the user out of Google, and Google's session does not end Clerk's. This is not tested.
-  - Convex, the Next.js server and n8n keep no session. A Clerk session's end reaches Convex within one token lifetime, at most 60 s, because Clerk stops minting tokens (next sections).
+  - The Next.js server and n8n keep no session. Convex keeps a list of the Clerk sessions it has seen (`sessions`, keyed by the token's `sid`) only to refuse ended ones: a sign-out through the app's Sign out control reaches Convex at once (Sign-out, below). Any other end of a Clerk session reaches Convex within one token lifetime, at most 60 s, because Clerk stops minting tokens.
 - **Concurrent sessions: no limit** (ASVS 7.1.2; owner decision, 2026-12-03). One account may hold any number of sessions at once.
   - Each browser that signs in gets its own Clerk session. E2E holds two sessions for one account at once: `tests/e2e/signout.spec.ts#a visit to /signed-out while signed in does not sign the user out` uses the stored session after the first test signed the same account in and out in another context.
   - Clerk documents no per-account cap ([Clerk: session options](https://clerk.com/docs/guides/secure/session-options)), and LendLoop adds none.
@@ -132,14 +132,18 @@ This is matrix 6.1.1.
 
 ### Sign-out
 
-- **Both buttons end on `/signed-out`.**
-  - The user menu, through `app/layout.tsx#afterSignOutUrl="/signed-out"`.
-  - The suspended panel's button, through its own prop, because `@clerk/react` defaults it to "/" (`components/EnsureUser.tsx#redirectUrl="/signed-out"`).
+- **One sign-out control,** `components/SignOut.tsx`, in the top bar on every signed-in page (outside EnsureUser, so it stays while the page errors) and in the suspended panel (`components/EnsureUser.tsx#<SignOut />`).
+  1. It calls `users.endSession` (`convex/users.ts#export const endSession`), which sets `endedAt` on the caller's own `sessions` row, found by the token's `sid` (ASVS 7.4.1).
+  2. Then Clerk's `signOut({ redirectUrl: "/signed-out" })`. If `endSession` fails it still signs out, and it logs nothing in the browser.
+- **Convex refuses an ended `sid` on every call** (`convex/lib/authz.ts#checkSession`): queries, user and admin mutations, and `users.ensure` get `UNAUTHENTICATED` (reason `session_ended`), before any users row is read; only `users.endSession` lets it through, so a second sign-out is a no-op. A token with no `sid` is refused too (`no_sid`). Other sessions of the same user keep working (`tests/convex/sessions.test.ts#another sid of the same user keeps working after one sid ends`).
+- **The user menu's own sign-out is hidden** (`app/(signed-in)/layout.tsx#userButtonPopoverActionButton__signOut`), so it can't skip `endSession`; the menu still opens Clerk's account page.
+- **Where it lands.** `/signed-out`, through the `redirectUrl` above.
 - **What `/signed-out` sends** (`app/signed-out/route.ts#Clear-Site-Data`):
   - a 200 HTML page with `Clear-Site-Data: "cache", "storage"` and `Cache-Control: no-store`;
   - not `"cookies"`, by owner decision D5: cookies aren't port-scoped, so on localhost it would also sign the reviewer out of n8n and the Convex dashboard (`app/signed-out/route.ts#cookies aren't port-scoped`).
   - Because the response is not an RSC payload, Next's router falls back to a full page load. That drops the JS heap and, with it, the Convex client's cached query results.
-- **Evidence.** `tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back`:
+- **Evidence at Convex** (E2E, Chromium, on the test stack): `tests/e2e/signout.spec.ts#a token captured before sign-out is refused by Convex at once`. A session token taken from the page with at least 20 s left is accepted by `users.me` before sign-out (the positive control); after the Sign out control, the same token gets `UNAUTHENTICATED` from `users.me` and from `users.ensure` within 5 s, while still unexpired. `tests/e2e/signout.spec.ts#signing back in after sign-out gives a working session` checks that a new sign-in gets a new `sid` that works, and the old token stays refused.
+- **Evidence of the clean-up.** `tests/e2e/signout.spec.ts#signing out from the Sign out control clears site data and the page can't come back`:
   - Before sign-out, Clerk's Backend API `sessions.getToken(sessionId)` mints a token (the positive control).
   - After sign-out it answers 404 `resource_not_found`, and Clerk reports the session `removed`.
   - The test's localStorage entry, its Cache Storage entry and its heap marker are gone.
@@ -148,9 +152,10 @@ This is matrix 6.1.1.
 - **Other tabs.** One manual probe ran (Chromium, one run, not a committed test). About 200 ms after tab A signed out, tab B fully reloaded and landed on Clerk's hosted sign-in, and B's heap was gone. B's storage being cleared is inferred: Clear-Site-Data covers the whole origin.
 - **Not tested:** the sign-out link on Clerk's MFA setup screen (`app/session-tasks/setup-mfa/page.tsx#TaskSetupMFA`). That session is pending, and Convex refuses pending tokens (see MFA enforcement).
 - **Residual (matrix 7.4.1).**
-  - A session JWT captured before sign-out stays valid at Convex until its `exp`, up to 60 s (P17).
-  - Convex keeps no list of ended sessions.
-  - A deny check in Convex would need Clerk's session events, and Clerk cloud can't call a local Convex (spec §3). So this is tracked in the production note.
+  - Only the app's Sign out control writes to the list. A session ended anywhere else stays usable at Convex with a token captured before, until its `exp`, up to 60 s (P17): Sign out of device and the password change's sign-out of other devices on Clerk's account page (Users ending their own sessions, below), the sign-out link on Clerk's MFA setup screen (a pending session, which Convex refuses anyway), Clerk user deletion, and the Clerk ban. Suspension is to end every open row of the user through `endSessionsOf` (`convex/lib/cascade.ts#export async function endSessionsOf`) once Layer 4 wires it in.
+  - Feeding the list from Clerk's session events would cover the rest, but Clerk cloud can't call a local Convex (spec §3). So this is tracked in the production note.
+  - A sign-out whose `users.endSession` is refused (the `ensure` limit, 60 an hour per Clerk user, spent) or fails still signs out of Clerk, with the old 60 s window.
+  - Retention deletes an ended row a day after `endedAt` (`convex/retention.ts#Ended a day ago`). By then Clerk has long stopped minting tokens for it, so the deletion reopens nothing.
 - Whether sign-out clears what the browser holds is ASVS 14.3.1. It is classified with V14, not here.
 
 ### Suspension
@@ -451,7 +456,7 @@ Started from Clerk's hosted sign-in in separate browsers. Every request to `acco
 - **`__session` is script-readable** by Clerk's design (P7; matrix 3.3.4). The same token goes to Convex as a bearer value. Its 60 s lifetime is the compensating control.
 - **Inactivity timeout: off.** It needs Clerk Pro (matrix 7.3.1).
 - **Maximum lifetime: 7 days**, locked on the Hobby plan (7.3.2). This and the inactivity timeout are in the production note.
-- **A captured token outlives sign-out** by up to 60 s (7.4.1; production note).
+- **A captured token outlives a sign-out made outside the app's Sign out control** by up to 60 s: Clerk's account page, a password change, user deletion, the ban (7.4.1; production note). The app's own sign-out ends the session at Convex at once.
 - **Convex doesn't check `nbf`** (9.2.1; observed in Auth probes (C1)). The Clerk tokens seen carry `nbf` no later than `iat`, so the missing check doesn't touch them.
 - **The `fva` gap** (above): Convex drops `fva` (observed in Auth probes (C1)). A scalar claim through Clerk's session-token customization is untried (Layer 4). Until one arrives, Convex counts every session as single-factor (The minimum-strength fallback, above).
 - **No phishing-resistant factor.** TOTP and backup codes only, so 6.3.3's Level 3 clause is not met (production note).

@@ -11,6 +11,8 @@ export const RETENTION = {
   auditMs: 365 * DAY, // by at
   removedToolMs: 30 * DAY, // by removedAt, once no loan references the tool
   inactiveUserMs: 365 * DAY, // by lastSeenAt
+  endedSessionMs: DAY, // by endedAt
+  idleSessionMs: 8 * DAY, // by lastActiveAt: Clerk's 7-day session lifetime plus a day, so the session can't still be live
   // Deletions per table per transaction (a pass): spec §6.8 said per run, before R75 let a full pass run again.
   perTable: 500,
   // Passes per delete step per run (R75): one abusive account's daily deny rows (humanTiming 60/min, 86,400 a day) fit in

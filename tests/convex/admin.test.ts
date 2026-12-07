@@ -27,9 +27,9 @@ const PEOPLE = {
   owner: IDENTITIES.owner,
   other: IDENTITIES.other,
   admin: IDENTITIES.admin,
-  admin2: { subject: "user_admin2", name: "Abe Admin", email: "admin2@example.test", sts: "active" },
-  b2: { subject: "user_b2", name: "Bea Two", email: "b2@example.test", sts: "active" },
-  sus: { subject: "user_sus", name: "Sue Spended", email: "sus@example.test", sts: "active" },
+  admin2: { subject: "user_admin2", name: "Abe Admin", email: "admin2@example.test", sts: "active", sid: "sess_user_admin2" },
+  b2: { subject: "user_b2", name: "Bea Two", email: "b2@example.test", sts: "active", sid: "sess_user_b2" },
+  sus: { subject: "user_sus", name: "Sue Spended", email: "sus@example.test", sts: "active", sid: "sess_user_sus" },
 } as const;
 type P = keyof typeof PEOPLE;
 type Ids = Record<P, Id<"users">>;
@@ -1066,7 +1066,7 @@ const LOOKUPS: Lookup[] = [
 describe.each(LOOKUPS)("operator $fn email lookup", ({ prep, call }) => {
   const DUP = "dup@example.test";
   async function dups(t: T) {
-    for (const s of ["user_dup1", "user_dup2"]) await t.withIdentity({ subject: s, name: s, email: DUP, sts: "active" }).mutation(api.users.ensure, {});
+    for (const s of ["user_dup1", "user_dup2"]) await t.withIdentity({ subject: s, name: s, email: DUP, sts: "active", sid: `sess_${s}` }).mutation(api.users.ensure, {});
     const ids = [await idBySubject(t, "user_dup1"), await idBySubject(t, "user_dup2")] as const;
     await prep(t, [...ids]);
     return ids;

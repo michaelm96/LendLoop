@@ -137,8 +137,8 @@ describe("matrix completeness", () => {
     // @ts-expect-error internal/admin is internal, so the public api has no `internal` module
     expect(api.internal).toBeDefined();
   });
-  it("identityMutation is used only by users.ensure", () => {
-    expect(tagged.filter((f) => f.kind === "identityMutation").map((f) => f.id)).toEqual(["users.ensure"]);
+  it("identityMutation is used only by users.ensure and users.endSession", () => {
+    expect(tagged.filter((f) => f.kind === "identityMutation").map((f) => f.id).sort()).toEqual(["users.endSession", "users.ensure"]);
   });
   it("publicQuery is allowed only on the explicit allow-list", () => {
     expect(tagged.filter((f) => f.kind === "publicQuery").map((f) => f.id)).toEqual(["tools.listPublic"]);

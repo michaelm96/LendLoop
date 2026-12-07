@@ -2,7 +2,7 @@
 // Provisions the caller's users row (users.ensure) before any child query runs: getCaller answers NOT_PROVISIONED
 // for a new or anonymized user until ensure has run. ensure doesn't check suspension, so a suspension shows up later,
 // as ACCOUNT_SUSPENDED from a query (caught by the boundary below) or a mutation result (reported through context).
-import { SignInButton, SignOutButton, useAuth } from "@clerk/nextjs";
+import { SignInButton, useAuth } from "@clerk/nextjs";
 import { useConvexAuth, useMutation } from "convex/react";
 import { catchError, type ErrorInfo } from "next/error";
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
@@ -10,6 +10,7 @@ import { api } from "../convex/_generated/api";
 import type { Result } from "../convex/lib/errors";
 import { codeOf, errorMessage } from "../lib/errorMessages";
 import { btn } from "../lib/ui";
+import SignOut from "./SignOut";
 
 type Outcome = "ok" | string | undefined; // "ok", an error code, or undefined for an unexpected throw
 type Ctx = { markSuspended: () => void; retry: () => void };
@@ -40,10 +41,7 @@ function Suspended() {
   return (
     <Panel>
       <p>{errorMessage("ACCOUNT_SUSPENDED")}</p>
-      {/* SignOutButton defaults redirectUrl to "/", ignoring the provider's afterSignOutUrl, so name it here too. */}
-      <SignOutButton redirectUrl="/signed-out">
-        <button className={btn}>Sign out</button>
-      </SignOutButton>
+      <SignOut />
     </Panel>
   );
 }

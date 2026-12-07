@@ -84,7 +84,7 @@ const get = <N extends TableNames>(t: T, id: Id<N>) => t.run((ctx) => ctx.db.get
 const exists = async <N extends TableNames>(t: T, id: Id<N>) => (await get(t, id)) !== null;
 const count = (t: T, table: TableNames) => t.run(async (ctx) => (await ctx.db.query(table).collect()).length);
 const runRows = async (t: T) => (await auditRows(t)).filter((r) => r.action === "retention.run");
-const ZERO = { loans: 0, reminders: 0, automationEvents: 0, outbox: 0, tools: 0, auditEvents: 0, anonymized: 0 };
+const ZERO = { loans: 0, reminders: 0, automationEvents: 0, outbox: 0, tools: 0, auditEvents: 0, sessions: 0, anonymized: 0 };
 type Key = keyof typeof ZERO;
 const parse = (reason: string | undefined) => Object.fromEntries(reason!.split(" ").map((kv) => [kv.split("=")[0], Number(kv.split("=")[1])]));
 const lastCounts = async (t: T) => parse((await runRows(t)).at(-1)!.reason);
@@ -473,7 +473,8 @@ describe("passes (R75): a full delete step runs again in the same run, up to RET
     ["one under the cap on the last pass → the next step, no backlog", "outbox", P - 1, M, { step: "reminders", pass: 1, backlog: false }],
     ["a full batch on the pass before the last → one more pass", "tools", P, M - 1, { step: "tools", pass: M, backlog: false }],
     ["a full batch on the last pass → the next step, with a backlog", "reminders", P, M, { step: "automationEvents", pass: 1, backlog: true }],
-    ["auditEvents full on the last pass → users, with a backlog", "auditEvents", P, M, { step: "users", pass: 1, backlog: true }],
+    ["auditEvents full on the last pass → sessions, with a backlog", "auditEvents", P, M, { step: "sessions", pass: 1, backlog: true }],
+    ["sessions full on the last pass → users, with a backlog", "sessions", P, M, { step: "users", pass: 1, backlog: true }],
     ["users with its cap full → the end of the chain", "users", RETENTION.anonymizations, 1, { step: undefined, pass: 1, backlog: false }],
     ["users never runs again, even on a count equal to perTable", "users", P, 1, { step: undefined, pass: 1, backlog: false }],
   ] as const)("%s", (_label, step, n, pass, expected) => {
@@ -496,7 +497,7 @@ describe("passes (R75): a full delete step runs again in the same run, up to RET
     await handRun(w.t, M);
     expect(await count(w.t, "reminders")).toBe(1); // waits for the next run
     expect(backlog()).toEqual([{ at: expect.any(String), level: "warn", event: "retention.backlog", requestId: "run-p", step: "reminders", passes: M }]);
-    expect(chain()).toEqual([["reminders", 500], ["automationEvents", 0], ["auditEvents", 0], ["users", 0]]);
+    expect(chain()).toEqual([["reminders", 500], ["automationEvents", 0], ["auditEvents", 0], ["sessions", 0], ["users", 0]]);
     expect(await lastCounts(w.t)).toEqual({ ...ZERO, reminders: 500 });
   });
 
@@ -618,7 +619,7 @@ describe("the chain (R61)", () => {
         action: "retention.run",
         targetType: "retention",
         decision: "allow",
-        reason: "loans=1 reminders=1 automationEvents=1 outbox=1 tools=1 auditEvents=1 anonymized=1",
+        reason: "loans=1 reminders=1 automationEvents=1 outbox=1 tools=1 auditEvents=1 sessions=0 anonymized=1",
       },
     ]);
     const steps = logs.filter((l) => l.event === "retention.step");
@@ -629,6 +630,7 @@ describe("the chain (R61)", () => {
       ["reminders", 1],
       ["automationEvents", 1],
       ["auditEvents", 1],
+      ["sessions", 0],
       ["users", 1],
     ]);
     for (const l of steps) expect(l).toMatchObject({ level: "info", requestId: rows[0].requestId });
@@ -638,7 +640,7 @@ describe("the chain (R61)", () => {
   it("a run with nothing to do still writes its row, all zeros", async () => {
     const w = await world();
     await retain(w.t);
-    expect((await runRows(w.t)).map((r) => r.reason)).toEqual(["loans=0 reminders=0 automationEvents=0 outbox=0 tools=0 auditEvents=0 anonymized=0"]);
+    expect((await runRows(w.t)).map((r) => r.reason)).toEqual(["loans=0 reminders=0 automationEvents=0 outbox=0 tools=0 auditEvents=0 sessions=0 anonymized=0"]);
   });
 
   it("a second run deletes nothing new and writes one more run row", async () => {
@@ -659,7 +661,7 @@ describe("the chain (R61)", () => {
     await retain(w.t, RUN + 1);
     expect(await snap()).toEqual(before);
     expect((await runRows(w.t)).map((r) => parse(r.reason))).toEqual([
-      { loans: 1, reminders: 1, automationEvents: 1, outbox: 1, tools: 1, auditEvents: 1, anonymized: 1 },
+      { loans: 1, reminders: 1, automationEvents: 1, outbox: 1, tools: 1, auditEvents: 1, sessions: 0, anonymized: 1 },
       ZERO,
     ]);
   });

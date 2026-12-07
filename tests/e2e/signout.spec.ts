@@ -1,11 +1,13 @@
-// Sign-out clears client storage (ASVS 14.3.1). The user menu's sign-out reaches /signed-out through Clerk's
-// afterSignOutUrl (app/layout.tsx); the suspended panel's SignOutButton only through its own redirectUrl prop
-// (components/EnsureUser.tsx), as it defaults to "/". /signed-out's Clear-Site-Data and full page load drop what the
-// signed-in pages left in the browser. Tests run in file order; the signout role belongs to this file alone.
+// Sign-out ends the session at Convex (ASVS 7.4.1) and clears client storage (ASVS 14.3.1). Every sign-out goes through
+// the app's Sign out control (components/SignOut.tsx): users.endSession first, so a token captured before sign-out is
+// refused at once, then Clerk's signOut to /signed-out. The user menu's own sign-out item is hidden, so it can't skip
+// endSession. /signed-out's Clear-Site-Data and full page load drop what the signed-in pages left in the browser. Tests
+// run in file order; the signout role belongs to this file alone.
 import { execFileSync } from "node:child_process";
 import { clerk } from "@clerk/testing/playwright";
 import { test, expect, type Page, type Response } from "@playwright/test";
-import { clerkApi, flushedCspViolations, openApp, runUser, signIn, statePath } from "./harness";
+import { api } from "../../convex/_generated/api";
+import { clerkApi, convexAs, deniedCode, flushedCspViolations, jwtClaims, openApp, runUser, signIn, statePath } from "./harness";
 
 type Marked = { __heapMarker?: number };
 
@@ -38,7 +40,20 @@ async function expectSignedOutThrough(page: Page, loads: Response[]): Promise<vo
 const operator = (fn: string, args: object) =>
   execFileSync("bash", ["scripts/convex.sh", "run", fn, JSON.stringify(args)], { stdio: ["ignore", "ignore", "inherit"] });
 
-test("signing out from the user menu clears site data and the page can't come back", async ({ browser }) => {
+// The top bar's Sign out (the suspended panel has another, inside its alert).
+const signOutButton = (page: Page) => page.getByRole("banner").getByRole("button", { name: "Sign out" });
+
+// A fresh session token from the page, with at least 20 s left before exp: a refusal within the next few seconds is then
+// Convex's ended-session list, never the token's own expiry.
+async function freshToken(page: Page): Promise<{ jwt: string; exp: number }> {
+  const jwt = await page.evaluate(() => window.Clerk.session!.getToken({ template: undefined, skipCache: true }));
+  if (!jwt) throw new Error("Clerk returned no session token");
+  const exp = Number(jwtClaims(jwt).exp) * 1000;
+  expect(exp - Date.now()).toBeGreaterThan(20_000);
+  return { jwt, exp };
+}
+
+test("signing out from the Sign out control clears site data and the page can't come back", async ({ browser }) => {
   test.setTimeout(90_000); // may wait for a fresh TOTP window
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -55,9 +70,16 @@ test("signing out from the user menu clears site data and the page can't come ba
   const sessionId = await page.evaluate(() => window.Clerk.session!.id);
   expect((await clerkApi().sessions.getToken(sessionId)).jwt).toBeTruthy(); // control: it mints before sign-out
 
-  const loads = signedOutLoads(page);
+  // The user menu offers no sign-out of its own (it would skip users.endSession), but still opens and manages the account.
   await page.locator(".cl-userButtonTrigger").click();
-  await page.locator(".cl-userButtonPopoverActionButton__signOut").click();
+  await expect(page.locator(".cl-userButtonPopoverActionButton__manageAccount")).toBeVisible();
+  await expect(page.locator(".cl-userButtonPopoverActionButton__signOut")).toBeHidden();
+  await expect(page.locator(".cl-userButtonPopoverCard").getByRole("menuitem", { name: /sign out/i })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".cl-userButtonPopoverCard")).toHaveCount(0);
+
+  const loads = signedOutLoads(page);
+  await signOutButton(page).click();
   // A full page load, so the Convex client's cached query results went with the old JS heap.
   await page.waitForURL((u) => u.pathname === "/");
   expect(await page.evaluate(() => (window as Marked).__heapMarker)).toBeUndefined();
@@ -77,6 +99,52 @@ test("signing out from the user menu clears site data and the page can't come ba
   await page.goBack();
   await page.waitForURL((u) => u.pathname === "/sign-in");
   await expect(page.getByRole("navigation", { name: "Main" })).toHaveCount(0);
+  expect(await flushedCspViolations(page)).toEqual([]);
+  await context.close();
+});
+
+test("a token captured before sign-out is refused by Convex at once", async ({ browser }) => {
+  test.setTimeout(90_000); // may wait for a fresh TOTP window
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  expect(await signIn(page, "signout")).toEqual({ ok: true, sessionStatus: "active", task: null });
+  await page.goto("/listings");
+  await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible(); // EnsureUser ran users.ensure on this sid
+
+  const { jwt, exp } = await freshToken(page);
+  expect((await convexAs(jwt).query(api.users.me, {})).role).toBe("user"); // control: accepted before
+
+  await signOutButton(page).click();
+  await page.waitForURL((u) => u.pathname === "/");
+  const signedOutAt = Date.now();
+  expect(await deniedCode(convexAs(jwt).query(api.users.me, {}))).toBe("UNAUTHENTICATED");
+  expect(await convexAs(jwt).mutation(api.users.ensure, {})).toEqual({ ok: false, code: "UNAUTHENTICATED" }); // can't reopen it
+  // Both refusals came within 5 s of sign-out, and while the token itself was still unexpired.
+  expect(Date.now() - signedOutAt).toBeLessThan(5_000);
+  expect(Date.now()).toBeLessThan(exp);
+  expect(await flushedCspViolations(page)).toEqual([]);
+  await context.close();
+});
+
+test("signing back in after sign-out gives a working session", async ({ browser }) => {
+  test.setTimeout(150_000); // two sign-ins, each may wait for a fresh TOTP window
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  expect(await signIn(page, "signout")).toEqual({ ok: true, sessionStatus: "active", task: null });
+  await page.goto("/listings");
+  await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
+  const old = await freshToken(page);
+  await signOutButton(page).click();
+  await page.waitForURL((u) => u.pathname === "/");
+  await clerk.loaded({ page });
+
+  expect(await signIn(page, "signout")).toEqual({ ok: true, sessionStatus: "active", task: null });
+  await page.goto("/listings");
+  await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
+  const { jwt } = await freshToken(page);
+  expect(jwtClaims(jwt).sid).not.toBe(jwtClaims(old.jwt).sid); // a new Clerk session, so a new sid
+  expect((await convexAs(jwt).query(api.users.me, {})).role).toBe("user");
+  expect(await deniedCode(convexAs(old.jwt).query(api.users.me, {}))).toBe("UNAUTHENTICATED"); // the old one stays ended
   expect(await flushedCspViolations(page)).toEqual([]);
   await context.close();
 });

@@ -36,6 +36,21 @@ export default defineSchema({
     // retention's inactive-user scan: eq(anonymizedAt, undefined) leaves anonymized rows out of the range (R61)
     .index("by_anon_last_seen", ["anonymizedAt", "lastSeenAt"]),
 
+  // One row per Clerk session (the token's sid) that reached Convex: the ended-session list (ASVS 7.4.1). An ended row
+  // refuses that sid's tokens at once (lib/authz.ts); a sid with no row is allowed, since users.ensure writes it.
+  sessions: defineTable({
+    sid: v.string(),
+    userId: v.id("users"),
+    firstSeenAt: v.number(),
+    lastActiveAt: v.number(), // the last users.ensure on this sid
+    endedAt: v.optional(v.number()),
+  })
+    .index("by_sid", ["sid"])
+    .index("by_user", ["userId", "endedAt"]) // eq(endedAt, undefined): a user's open sessions (lib/cascade.ts)
+    // retention's two scans
+    .index("by_ended", ["endedAt"])
+    .index("by_last_active", ["lastActiveAt"]),
+
   tools: defineTable({
     ownerId: v.id("users"),
     name: v.string(),

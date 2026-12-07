@@ -47,6 +47,7 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 | `users.tokenIdentifier` | Internal | The operator. | Nobody. | Kept on the anonymized row. |
 | `users.clerkUserId` | Internal | The operator; admins, from `admin.suspendUser`, `admin.unsuspendUser` and `admin.confirmSuspended`, which return it to the admin server action. The operator's `suspendUser` and `unsuspendUser` return it too. | Clerk, from the admin server action's ban and unban calls. It also appears in log lines as `subject`. | Kept on the anonymized row. |
 | `users.role`, `trustedLender`, `suspendedAt`, `suspendedBy`, `anonymizedAt`, `createdAt`, `lastSeenAt` | Internal | Admins (role, badge, flags); the user (role, badge). | Nobody. | Kept; anonymization resets role and badge. |
+| `sessions.*` (`sid`, `userId`, `firstSeenAt`, `lastActiveAt`, `endedAt`) | Internal: `sid` is the Clerk session id, an identifier, not a credential (`convex/schema.ts#the ended-session list`) | The operator. No DTO returns it. | Nobody. | Ended rows 1 day after `endedAt`; any row 8 days after `lastActiveAt` (Clerk's 7-day session lifetime plus a day). |
 | `tools.name`, `tools.category` | Public while live and available, else Internal | Anyone on `/`; signed-in users. | n8n (tool name, in emails to the parties). | 30 days after removal, once no loan references the tool. |
 | `tools.description`, `tools.condition`, `ownerId`, timestamps | Internal (user-written text can hold anything) | Signed-in users. | Nobody. | As the tool. |
 | `tools.removalReason`, `tools.removedBy` | Personal (admin free text), Internal | The operator. | Nobody. | As the tool. |
@@ -91,6 +92,8 @@ From spec §6.8 with ruling R75, as built in `convex/lib/retention.ts#export con
 | Expired nonces | once expired | `expiresAt` (hourly purge) |
 | Removed tools | 30 days, and only once no loan references the tool | `removedAt` |
 | Audit events | 365 days | `at` |
+| Session rows (the ended-session list), ended | 1 day | `endedAt` |
+| Session rows, any | 8 days (Clerk's 7-day session lifetime plus a day) | `lastActiveAt` |
 | Users with no activity for 12 months, no open loan and no live listing | anonymized, never deleted | `lastSeenAt` |
 
 R75: each step deletes at most 500 rows per transaction and runs again while a pass comes back full, up to 200 passes (100,000 rows per table per night); past that it logs `retention.backlog` and the rest waits for the next night. The users step runs once a night: at most 100 anonymizations, and it stops once about 100 listings have been removed. Every run writes one `retention.run` audit row with counts only.
@@ -129,9 +132,9 @@ Spec §6.7. Each is the minimum the email needs. Two Convex ids reach n8n:
 Matrix 14.3.1 is a gap. The mechanism is in `docs/security/sessions.md#Other tabs.` and the sign-out section around it.
 
 **Covered**
-- Sign-out from the user menu (`app/layout.tsx#afterSignOutUrl="/signed-out"`) and from the suspended panel, through its own prop (`components/EnsureUser.tsx#redirectUrl="/signed-out"`), lands on `/signed-out`.
+- Sign-out through the app's Sign out control, in the top bar and in the suspended panel, lands on `/signed-out` (`components/SignOut.tsx#redirectUrl: "/signed-out"`); the user menu's own sign-out item is hidden. Clerk's other sign-outs use `app/layout.tsx#afterSignOutUrl="/signed-out"`.
 - That response sends `Clear-Site-Data: "cache", "storage"` (`app/signed-out/route.ts#Clear-Site-Data`), without `"cookies"` by decision D5, and forces a full page load. The load drops the JS heap and with it the Convex client's cached query results.
-- **The user-menu path is proven to clear.** E2E shows the heap marker, a localStorage entry and a Cache Storage entry gone after that sign-out (`tests/e2e/signout.spec.ts#signing out from the user menu clears site data and the page can't come back`).
+- **The top-bar path is proven to clear.** E2E shows the heap marker, a localStorage entry and a Cache Storage entry gone after that sign-out (`tests/e2e/signout.spec.ts#signing out from the Sign out control clears site data and the page can't come back`).
 - **The suspended-panel path is shown to reach the same response:** the header, exactly one full load of `/signed-out`, and Clerk signed out (`tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data`). That test sets and checks no markers, so its clearing is inferred from the header.
 - Clerk's own localStorage entries are in the same origin, so the same directive clears them.
 

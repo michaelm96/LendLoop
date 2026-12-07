@@ -347,8 +347,14 @@ export async function apiUser(label: string, runId: string, created: string[]): 
   user.convexId = row._id;
   return user;
 }
-// A fresh session token each call (they live 60 s), so a long test never sends an expired one.
-export const as = async (u: Pick<ApiUser, "sessionId">): Promise<ConvexHttpClient> => convexAs((await clerkApi().sessions.getToken(u.sessionId, "")).jwt);
+// A fresh session token each call (they live 60 s), so a long test never sends an expired one. Convex refuses a token
+// without a string sid (no_sid, convex/lib/authz.ts), so fail loudly here, naming the cause, if Clerk ever drops it.
+export async function as(u: Pick<ApiUser, "sessionId">): Promise<ConvexHttpClient> {
+  const jwt = (await clerkApi().sessions.getToken(u.sessionId, "")).jwt;
+  const claims = JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8")) as { sid?: unknown };
+  if (typeof claims.sid !== "string") throw new Error("the Backend-API session token carries no string sid: Convex would refuse it (no_sid)");
+  return convexAs(jwt);
+}
 
 // An approved loan that ended `overdueDays` days ago (two by default), between two imported users with unique @lendloop.test emails (probe b:
 // `npx convex import --append`, ids read back by unique email and tool name). Nothing is enqueued: no request emails.

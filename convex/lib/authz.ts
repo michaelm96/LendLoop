@@ -14,11 +14,12 @@ export class SuspendedCallerError extends AppError {
   }
 }
 
-// Carries the token's subject so the deny log can say who tried. Callers still see only the code.
-export class PendingSessionError extends AppError {
+// A refused session (UNAUTHENTICATED). Carries the token's subject so the deny log can say who tried. Callers still see
+// only the code.
+export class SessionError extends AppError {
   subject: string;
-  constructor(subject: string) {
-    super("UNAUTHENTICATED", "session_pending");
+  constructor(subject: string, reason: "session_pending" | "no_sid" | "session_ended") {
+    super("UNAUTHENTICATED", reason);
     this.subject = subject;
   }
 }
@@ -27,12 +28,27 @@ export class PendingSessionError extends AppError {
 // completed sign-in, so anything else (missing included) is denied: MFA is enforced here, not only in the UI.
 export const isActiveSession = (identity: UserIdentity) => identity.sts === "active";
 
+// The session checks every entry point runs, in this order, before any users row is read: a completed sign-in, the
+// Clerk session id (sid; every Clerk session token carries one, C1 probe), and that sid not on the ended-session list
+// (ASVS 7.4.1). A sid with no row passes: its first token may arrive before users.ensure writes the row. endedOk is for
+// users.endSession only, so ending an ended session stays a no-op. Returns the sid.
+export async function checkSession(db: DatabaseReader, identity: UserIdentity, endedOk = false): Promise<string> {
+  if (!isActiveSession(identity)) throw new SessionError(identity.subject, "session_pending");
+  const sid = identity.sid;
+  if (typeof sid !== "string") throw new SessionError(identity.subject, "no_sid");
+  if (!endedOk) {
+    const row = await db.query("sessions").withIndex("by_sid", (q) => q.eq("sid", sid)).unique();
+    if (row?.endedAt !== undefined) throw new SessionError(identity.subject, "session_ended");
+  }
+  return sid;
+}
+
 // getCaller without the suspension check: mutations charge humanTiming to the resolved row first, then check
 // suspension (assertNotSuspended), so a suspended caller's denies are rate-limited too (R50).
 export async function resolveCaller(ctx: { auth: Auth; db: DatabaseReader }): Promise<Doc<"users">> {
   const identity = await ctx.auth.getUserIdentity();
   if (identity === null) throw new AppError("UNAUTHENTICATED", "no identity");
-  if (!isActiveSession(identity)) throw new PendingSessionError(identity.subject);
+  await checkSession(ctx.db, identity);
   const user = await ctx.db
     .query("users")
     .withIndex("by_token", (q) => q.eq("tokenIdentifier", identity.tokenIdentifier))

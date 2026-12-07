@@ -27,9 +27,9 @@ async function userBySubject(t: T, subject: string) {
 }
 
 // Takes deliberately ill-typed claims (non-string name/email) to test the provisioning boundary.
-// A completed session unless the identity says otherwise.
+// A completed session with a sid unless the identity says otherwise.
 async function ensureAs(t: T, identity: Record<string, unknown>) {
-  return t.withIdentity({ sts: "active", ...identity } as Parameters<T["withIdentity"]>[0]).mutation(api.users.ensure, {});
+  return t.withIdentity({ sts: "active", sid: `sess_${String(identity.subject)}`, ...identity } as Parameters<T["withIdentity"]>[0]).mutation(api.users.ensure, {});
 }
 
 describe("users.ensure", () => {

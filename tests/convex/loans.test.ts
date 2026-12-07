@@ -25,9 +25,9 @@ const PEOPLE = {
   lender: IDENTITIES.owner,
   borrower: IDENTITIES.other,
   admin: IDENTITIES.admin,
-  stranger: { subject: "user_stranger", name: "Sam Stranger", email: "stranger@example.test", sts: "active" },
-  b2: { subject: "user_b2", name: "Bea Two", email: "b2@example.test", sts: "active" },
-  b3: { subject: "user_b3", name: "Cal Three", email: "b3@example.test", sts: "active" },
+  stranger: { subject: "user_stranger", name: "Sam Stranger", email: "stranger@example.test", sts: "active", sid: "sess_user_stranger" },
+  b2: { subject: "user_b2", name: "Bea Two", email: "b2@example.test", sts: "active", sid: "sess_user_b2" },
+  b3: { subject: "user_b3", name: "Cal Three", email: "b3@example.test", sts: "active", sid: "sess_user_b3" },
 } as const;
 type P = keyof typeof PEOPLE;
 type Status = Doc<"loans">["status"];
@@ -1040,7 +1040,7 @@ describe("views: myRequests and incoming", () => {
     const { t, ids } = await setup();
     for (const fn of [api.loans.myRequests, api.loans.incoming]) {
       expect(await denyCode(t.query(fn, page(5)))).toEqual({ code: "UNAUTHENTICATED" });
-      expect(await denyCode(t.withIdentity({ subject: "ghost", sts: "active" }).query(fn, page(5)))).toEqual({ code: "NOT_PROVISIONED" });
+      expect(await denyCode(t.withIdentity({ subject: "ghost", sts: "active", sid: "sess_ghost" }).query(fn, page(5)))).toEqual({ code: "NOT_PROVISIONED" });
     }
     await setSuspended(t, ids.borrower, 5);
     expect(await denyCode(act(t, "borrower").query(api.loans.myRequests, page(5)))).toEqual({ code: "ACCOUNT_SUSPENDED" });

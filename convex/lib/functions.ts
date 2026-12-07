@@ -26,7 +26,7 @@ import {
 import { internal } from "../_generated/api";
 import type { Doc } from "../_generated/dataModel";
 import { writeAudit } from "./audit";
-import { PendingSessionError, SuspendedCallerError, assertAdmin, assertNotSuspended, getCaller, isActiveSession, resolveCaller } from "./authz";
+import { SessionError, SuspendedCallerError, assertAdmin, assertNotSuspended, checkSession, getCaller, resolveCaller } from "./authz";
 import { todayUtc } from "./dates";
 import { AppError, type ErrorCode, type Result } from "./errors";
 import { rateLimiter, type LimitName } from "./limits";
@@ -74,7 +74,7 @@ function readOnly(db: DatabaseWriter): DatabaseReader {
 
 const actorOf = (e: AppError, user: Doc<"users"> | undefined) =>
   user?._id ?? (e instanceof SuspendedCallerError ? e.actorId : undefined);
-const subjectOf = (e: AppError) => (e instanceof PendingSessionError ? e.subject : undefined);
+const subjectOf = (e: AppError) => (e instanceof SessionError ? e.subject : undefined);
 
 // Only wrapper-made ConvexErrors may reach a client: Convex never redacts a ConvexError's data.
 // Other errors pass through unchanged (Convex redacts their message). Callers always rethrow the
@@ -231,13 +231,15 @@ export function adminMutation<A extends PropertyValidators, P extends Plan, O>(d
   return auditedMutation("adminMutation", true, def);
 }
 
-// Only users.ensure uses this: identity required, users row not required. Limited by `ensure`, keyed by
-// identity.subject (there may be no users row yet); no humanTiming. A limited call is log-only.
+// users.ensure and users.endSession: identity required, users row not required. The session checks (checkSession) run
+// first; endedOk lets users.endSession through on an ended sid, so it stays idempotent. Limited by `ensure`, keyed by
+// identity.subject (there may be no users row yet); no humanTiming. Every deny is log-only.
 export function identityMutation<A extends PropertyValidators, R>(def: {
   action: string;
   args: A;
+  endedOk?: true;
   handler: (
-    ctx: { db: DatabaseWriter; identity: UserIdentity; now: number; requestId: string },
+    ctx: { db: DatabaseWriter; identity: UserIdentity; sid: string; now: number; requestId: string },
     args: ObjectType<A>,
   ) => Promise<R>;
 }): RegisteredMutation<"public", ObjectType<A>, Promise<Result<R>>> {
@@ -250,19 +252,23 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
         log("warn", "authz.deny", { requestId, fn: def.action, decision: "deny", code: "UNAUTHENTICATED", reason: "no identity" });
         return { ok: false, code: "UNAUTHENTICATED" };
       }
-      if (!isActiveSession(identity)) {
-        log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "UNAUTHENTICATED", reason: "session_pending" });
-        return { ok: false, code: "UNAUTHENTICATED" };
-      }
       let data: R;
       try {
+        let sid: string;
+        try {
+          sid = await checkSession(ctx.db, identity, def.endedOk);
+        } catch (e) {
+          if (!(e instanceof SessionError)) throw e;
+          log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: e.code, reason: e.reason });
+          return { ok: false, code: e.code };
+        }
         const { ok, retryAfter } = await rateLimiter.limit(ctx, "ensure", { key: identity.subject });
         if (!ok) {
           const reason = `ensure retryAfter=${Math.ceil(retryAfter)}`;
           log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "RATE_LIMITED", reason });
           return { ok: false, code: "RATE_LIMITED" };
         }
-        data = await def.handler({ db: ctx.db, identity, now: Date.now(), requestId }, args);
+        data = await def.handler({ db: ctx.db, identity, sid, now: Date.now(), requestId }, args);
       } catch (e) {
         throw masked(e, requestId, def.action);
       }

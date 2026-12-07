@@ -267,8 +267,8 @@ const BUCKET_OF: Record<string, LimitName> = {
 const FIXED: LimitName[] = ["toolCreate", "toolWrite", "loanRequest", "loanAction", "adminAction"];
 
 describe("wiring", () => {
-  it("every public mutation but users.ensure has a bucket", () => {
-    const mutations = MATRIX.filter((r) => r.kind === "mutation" && r.fn !== "users.ensure").map((r) => r.fn);
+  it("every public mutation but the two identity mutations (users.ensure, users.endSession: the ensure bucket) has a bucket", () => {
+    const mutations = MATRIX.filter((r) => r.kind === "mutation" && r.fn !== "users.ensure" && r.fn !== "users.endSession").map((r) => r.fn);
     expect(Object.keys(BUCKET_OF).sort()).toEqual(mutations.sort());
   });
 
@@ -351,7 +351,7 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
     const spy = vi.spyOn(rateLimiter, "limit");
     for (let i = 0; i < 12; i++) {
       expect(await t.mutation(api.tools.create, toolInput)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
-      const ghost = t.withIdentity({ subject: "user_ghost", sts: "active" });
+      const ghost = t.withIdentity({ subject: "user_ghost", sts: "active", sid: "sess_user_ghost" });
       expect(await ghost.mutation(api.tools.create, toolInput)).toEqual({ ok: false, code: "NOT_PROVISIONED" });
     }
     expect(spy).not.toHaveBeenCalled();
@@ -471,6 +471,18 @@ describe("ensure", () => {
     expect(await ensure(t, "owner")).toEqual(RL);
     expect(await ensure(t, "other")).toEqual({ ok: true, data: null });
     expect(await t.withIdentity({ ...IDENTITIES.owner, issuer: "https://elsewhere.example" }).mutation(api.users.ensure, {})).toEqual(RL);
+  });
+
+  it("users.endSession shares the bucket: spent, it is refused and the sid stays open", async () => {
+    const t = makeT();
+    await exhaust(t, "ensure", IDENTITIES.owner.subject);
+    await t.run(async (ctx) => {
+      const userId = await ctx.db.insert("users", { tokenIdentifier: "seed|owner", clerkUserId: "user_owner", role: "user", trustedLender: false, createdAt: 1, lastSeenAt: 1 });
+      await ctx.db.insert("sessions", { sid: IDENTITIES.owner.sid, userId, firstSeenAt: 1, lastActiveAt: 1 });
+    });
+    expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual(RL);
+    expect(lastDeny()).toMatchObject({ fn: "users.endSession", code: "RATE_LIMITED" });
+    expect((await t.run((ctx) => ctx.db.query("sessions").withIndex("by_sid", (q) => q.eq("sid", IDENTITIES.owner.sid)).unique()))!.endedAt).toBeUndefined();
   });
 
   it("anonymous and pending-session calls are refused first and take nothing", async () => {

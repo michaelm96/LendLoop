@@ -112,6 +112,17 @@ export async function anonymizeAccount(db: DatabaseWriter, userId: Id<"users">, 
   return out;
 }
 
+// Ends every open session row of a user (ASVS 7.4.1): their tokens are refused from this transaction on. Returns how
+// many it ended. Already-ended rows keep their endedAt.
+export async function endSessionsOf(db: DatabaseWriter, userId: Id<"users">, now: number): Promise<number> {
+  const open = await db
+    .query("sessions")
+    .withIndex("by_user", (q) => q.eq("userId", userId).eq("endedAt", undefined))
+    .collect();
+  for (const s of open) await db.patch(s._id, { endedAt: now });
+  return open.length;
+}
+
 // Both suspend paths (admin and operator). The caller's check has already refused admins (admin path only),
 // self-targets and a second suspension. suspendedBy has no "system" (the job never suspends).
 export async function suspendAccount(db: DatabaseWriter, u: Doc<"users">, reason: string, c: Ctx & { actor: Exclude<Actor, "system"> }) {

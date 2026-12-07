@@ -56,10 +56,9 @@ test("public page shows tool name and category but not the owner", async ({ as, 
   await form.getByRole("button", { name: "Add listing" }).click();
   await expect(form.getByRole("status")).toHaveText("Listing added.");
 
-  // Through the user menu: sign-out ends on a full page load (/signed-out, then /), which would destroy the
-  // page.evaluate that clerk.signOut runs in.
-  await page.locator(".cl-userButtonTrigger").click();
-  await page.locator(".cl-userButtonPopoverActionButton__signOut").click();
+  // Through the app's Sign out control (the user menu's own sign-out item is hidden: it would skip users.endSession).
+  // Sign-out ends on a full page load (/signed-out, then /), which would destroy a page.evaluate running clerk.signOut.
+  await page.getByRole("banner").getByRole("button", { name: "Sign out" }).click();
   await page.waitForURL((u) => u.pathname === "/");
   await clerk.loaded({ page });
   expect(await page.evaluate(() => window.Clerk.user)).toBeNull();

@@ -15,7 +15,7 @@ import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 const probe = anyApi.testProbe;
 const makeProbeT = () => makeT({ "../../convex/testProbe.ts": () => import("./probe") });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const TABLES = ["users", "tools", "loans", "outbox", "reminders", "automationEvents", "auditEvents", "usedNonces"] as const;
+const TABLES = ["users", "sessions", "tools", "loans", "outbox", "reminders", "automationEvents", "auditEvents", "usedNonces"] as const;
 
 type Line = Record<string, unknown>;
 function captureLogs() {
@@ -79,7 +79,7 @@ describe("query wrappers", () => {
 
   it("identity without users row → NOT_PROVISIONED", async () => {
     const t = makeT();
-    const err = await convexErrorOf(t.withIdentity({ subject: "user_ghost", name: "Ghost", sts: "active" }).query(api.users.me, {}));
+    const err = await convexErrorOf(t.withIdentity({ subject: "user_ghost", name: "Ghost", sts: "active", sid: "sess_user_ghost" }).query(api.users.me, {}));
     expect(err.data).toEqual({ code: "NOT_PROVISIONED" });
     expect(await t.run((ctx) => ctx.db.query("users").collect())).toHaveLength(0);
   });
@@ -251,7 +251,7 @@ describe("mutation wrappers", () => {
   it("identity without users row: NOT_PROVISIONED is logged only and writes nothing", async () => {
     const t = makeProbeT();
     const logs = captureLogs();
-    const res = await t.withIdentity({ subject: "user_ghost", sts: "active" }).mutation(probe.allow, { targetId: "t-1" });
+    const res = await t.withIdentity({ subject: "user_ghost", sts: "active", sid: "sess_user_ghost" }).mutation(probe.allow, { targetId: "t-1" });
     expect(res).toEqual({ ok: false, code: "NOT_PROVISIONED" });
     expect(await snapshot(t)).toEqual(Object.fromEntries(TABLES.map((n) => [n, []])));
     const deny = logs.find((l) => l.event === "authz.deny");
@@ -618,8 +618,8 @@ describe("log encoder", () => {
 describe("session status: only an active (MFA-complete) session reaches the API", () => {
   // sts undefined: the claim is absent, not present-but-undefined.
   const session = (sts: string | undefined, who: keyof typeof IDENTITIES = "owner") => {
-    const { subject, name, email } = IDENTITIES[who];
-    return sts === undefined ? { subject, name, email } : { subject, name, email, sts };
+    const { subject, name, email, sid } = IDENTITIES[who];
+    return sts === undefined ? { subject, name, email, sid } : { subject, name, email, sid, sts };
   };
   const page1 = { paginationOpts: { numItems: 10, cursor: null } };
   const tool = { name: "Drill", category: "power_tools", condition: "good", description: "d" } as const;

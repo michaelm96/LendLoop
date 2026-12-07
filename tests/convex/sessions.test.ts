@@ -1,0 +1,213 @@
+// The ended-session list (7.4.1, C5b part 1): users.ensure records the caller's Clerk session (sid), users.endSession
+// ends it, and every entry point refuses an ended sid or an identity with no sid, before any users row is read.
+// Retention drops ended rows after a day and idle ones after 8 days.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConvexError } from "convex/values";
+import { api, internal } from "../../convex/_generated/api";
+import type { Id } from "../../convex/_generated/dataModel";
+import { endSessionsOf } from "../../convex/lib/cascade";
+import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
+
+const DAY = 86_400_000;
+const NOW = Date.UTC(2026, 11, 10, 12);
+const tool = { name: "Drill", category: "power_tools", condition: "good", description: "d" } as const;
+
+let logs: Record<string, unknown>[] = [];
+beforeEach(() => {
+  logs = [];
+  for (const m of ["log", "info", "warn", "error", "debug"] as const)
+    vi.spyOn(console, m).mockImplementation((...a: unknown[]) => {
+      try {
+        const o = JSON.parse(String(a[0]));
+        if (o && typeof o === "object" && "event" in o) logs.push(o);
+      } catch {
+        /* not ours */
+      }
+    });
+  vi.useFakeTimers({ toFake: ["Date"] }); // real setTimeout, so scheduled retention steps run
+  vi.setSystemTime(NOW);
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+const sessions = (t: T) => t.run((ctx) => ctx.db.query("sessions").collect());
+const rowOf = async (t: T, sid: string) => (await sessions(t)).find((r) => r.sid === sid);
+const denies = () => logs.filter((l) => l.event === "authz.deny");
+async function errorData(p: Promise<unknown>): Promise<unknown> {
+  const e = await p.then(
+    () => {
+      throw new Error("expected rejection");
+    },
+    (err: unknown) => err,
+  );
+  expect(e).toBeInstanceOf(ConvexError);
+  return (e as ConvexError<{ code: string }>).data;
+}
+
+describe("the session row", () => {
+  it("ensure records the sid with firstSeenAt and lastActiveAt = now", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    expect(await rowOf(t, IDENTITIES.owner.sid)).toMatchObject({ sid: IDENTITIES.owner.sid, userId: users.owner, firstSeenAt: NOW, lastActiveAt: NOW });
+    expect((await rowOf(t, IDENTITIES.owner.sid))!.endedAt).toBeUndefined();
+    // A later ensure on the same sid moves lastActiveAt only, and adds no second row.
+    vi.setSystemTime(NOW + 5000);
+    expect(await as(t, "owner").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    expect(await rowOf(t, IDENTITIES.owner.sid)).toMatchObject({ firstSeenAt: NOW, lastActiveAt: NOW + 5000 });
+    expect((await sessions(t)).filter((r) => r.sid === IDENTITIES.owner.sid)).toHaveLength(1);
+  });
+
+  it("endSession sets endedAt, and a second call is a no-op", async () => {
+    const t = makeT();
+    await seedUsers(t);
+    vi.setSystemTime(NOW + 1000);
+    expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual({ ok: true, data: null });
+    expect((await rowOf(t, IDENTITIES.owner.sid))!.endedAt).toBe(NOW + 1000);
+    vi.setSystemTime(NOW + 9000);
+    expect(await as(t, "owner").mutation(api.users.endSession, {})).toEqual({ ok: true, data: null });
+    expect((await rowOf(t, IDENTITIES.owner.sid))!.endedAt).toBe(NOW + 1000);
+    // Only the caller's own sid: the others are untouched.
+    expect((await rowOf(t, IDENTITIES.other.sid))!.endedAt).toBeUndefined();
+  });
+
+  it("endSession on a sid ensure never saw inserts it already ended", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const fresh = t.withIdentity({ ...IDENTITIES.owner, sid: "sess_owner_unseen" });
+    vi.setSystemTime(NOW + 1000);
+    expect(await fresh.mutation(api.users.endSession, {})).toEqual({ ok: true, data: null });
+    const at = NOW + 1000;
+    expect(await rowOf(t, "sess_owner_unseen")).toMatchObject({ userId: users.owner, firstSeenAt: at, lastActiveAt: at, endedAt: at });
+    expect(await errorData(fresh.query(api.users.me, {}))).toEqual({ code: "UNAUTHENTICATED" });
+  });
+
+  it("endSessionsOf ends every open row of one user and leaves ended rows and other users alone", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    await t.withIdentity({ ...IDENTITIES.owner, sid: "sess_owner_2" }).mutation(api.users.ensure, {});
+    vi.setSystemTime(NOW + 1000);
+    await t.withIdentity({ ...IDENTITIES.owner, sid: "sess_owner_2" }).mutation(api.users.endSession, {});
+    expect(await t.run((ctx) => endSessionsOf(ctx.db, users.owner, NOW + 7000))).toBe(1);
+    expect((await rowOf(t, IDENTITIES.owner.sid))!.endedAt).toBe(NOW + 7000);
+    expect((await rowOf(t, "sess_owner_2"))!.endedAt).toBe(NOW + 1000);
+    expect((await rowOf(t, IDENTITIES.other.sid))!.endedAt).toBeUndefined();
+  });
+});
+
+describe("an ended sid is refused", () => {
+  it("a query or mutation from an ended sid is refused UNAUTHENTICATED with reason session_ended, and the deny is logged", async () => {
+    const t = makeT();
+    await seedUsers(t);
+    const owner = as(t, "owner");
+    expect((await owner.query(api.users.me, {})).displayName).toBe("Olive Owner"); // control: accepted before
+    vi.setSystemTime(NOW + 1000);
+    await owner.mutation(api.users.endSession, {});
+    const auditBefore = (await auditRows(t)).length;
+    logs.length = 0;
+
+    expect(await errorData(owner.query(api.users.me, {}))).toEqual({ code: "UNAUTHENTICATED" });
+    expect(await owner.mutation(api.tools.create, tool)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect(await owner.mutation(api.users.ensure, {})).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect((await as(t, "other").query(api.users.me, {})).displayName).toBe("Oscar Other"); // other users unaffected
+    expect(denies().map((l) => [l.fn, l.code, l.reason, l.subject])).toEqual([
+      ["users:me", "UNAUTHENTICATED", "session_ended", IDENTITIES.owner.subject],
+      ["tools.create", "UNAUTHENTICATED", "session_ended", IDENTITIES.owner.subject],
+      ["users.ensure", "UNAUTHENTICATED", "session_ended", IDENTITIES.owner.subject],
+    ]);
+    // Log-only, like every UNAUTHENTICATED deny: no audit row, no tool, and ensure did not reopen the row.
+    expect((await auditRows(t)).length).toBe(auditBefore);
+    expect(await t.run((ctx) => ctx.db.query("tools").collect())).toEqual([]);
+    expect((await rowOf(t, IDENTITIES.owner.sid))!.endedAt).toBe(NOW + 1000);
+  });
+
+  it("an ended sid of a suspended user is UNAUTHENTICATED, not ACCOUNT_SUSPENDED (the session check comes first)", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    await as(t, "owner").mutation(api.users.endSession, {});
+    await t.run((ctx) => ctx.db.patch(users.owner, { suspendedAt: 1, suspendedBy: users.admin, suspensionReason: "spam" }));
+    expect(await errorData(as(t, "owner").query(api.users.me, {}))).toEqual({ code: "UNAUTHENTICATED" });
+  });
+
+  it("another sid of the same user keeps working after one sid ends", async () => {
+    const t = makeT();
+    await seedUsers(t);
+    const laptop = as(t, "owner");
+    const phone = t.withIdentity({ ...IDENTITIES.owner, sid: "sess_owner_phone" });
+    expect(await phone.mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    await laptop.mutation(api.users.endSession, {});
+    expect(await errorData(laptop.query(api.users.me, {}))).toEqual({ code: "UNAUTHENTICATED" });
+    expect((await phone.query(api.users.me, {})).displayName).toBe("Olive Owner");
+    expect((await phone.mutation(api.tools.create, tool)).ok).toBe(true);
+    expect(await phone.mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+  });
+});
+
+describe("an identity with no sid is refused", () => {
+  it("an identity with no sid is refused UNAUTHENTICATED no_sid", async () => {
+    const t = makeT();
+    await seedUsers(t);
+    const { subject, name, email, sts } = IDENTITIES.owner;
+    const noSid = { subject, name, email, sts };
+    const bare = t.withIdentity(noSid);
+    const numeric = t.withIdentity({ ...noSid, sid: 42 } as unknown as typeof noSid); // a non-string claim counts as none
+    const rowsBefore = await sessions(t);
+    logs.length = 0;
+    for (const who of [bare, numeric]) {
+      expect(await errorData(who.query(api.users.me, {}))).toEqual({ code: "UNAUTHENTICATED" });
+      expect(await who.mutation(api.tools.create, tool)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+      expect(await who.mutation(api.users.ensure, {})).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+      expect(await who.mutation(api.users.endSession, {})).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    }
+    expect(denies().map((l) => [l.fn, l.reason, l.subject])).toEqual(
+      [1, 2].flatMap(() => [
+        ["users:me", "no_sid", IDENTITIES.owner.subject],
+        ["tools.create", "no_sid", IDENTITIES.owner.subject],
+        ["users.ensure", "no_sid", IDENTITIES.owner.subject],
+        ["users.endSession", "no_sid", IDENTITIES.owner.subject],
+      ]),
+    );
+    expect(await sessions(t)).toEqual(rowsBefore);
+    // Positive control: the same identity with its sid is accepted everywhere.
+    const withSid = as(t, "owner");
+    expect((await withSid.query(api.users.me, {})).displayName).toBe("Olive Owner");
+    expect((await withSid.mutation(api.tools.create, tool)).ok).toBe(true);
+    expect(await withSid.mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+  });
+});
+
+describe("retention of session rows", () => {
+  it("retention deletes an ended row after 1 day and an idle row after 8 days, and keeps a fresh one", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const RUN = NOW + 3_600_000;
+    const add = (sid: string, lastActiveAt: number, endedAt?: number) =>
+      t.run((ctx) => ctx.db.insert("sessions", { sid, userId: users.other, firstSeenAt: lastActiveAt, lastActiveAt, ...(endedAt === undefined ? {} : { endedAt }) }));
+    const ids: Record<string, Id<"sessions">> = {
+      endedOld: await add("s_ended_old", RUN - DAY - 1, RUN - DAY - 1),
+      endedAtCutoff: await add("s_ended_cutoff", RUN - DAY, RUN - DAY),
+      endedRecent: await add("s_ended_recent", RUN - 1000, RUN - 1000),
+      idleOld: await add("s_idle_old", RUN - 8 * DAY - 1),
+      idleAtCutoff: await add("s_idle_cutoff", RUN - 8 * DAY),
+      open: await add("s_open", RUN - 1000),
+    };
+    vi.setSystemTime(RUN);
+    await t.mutation(internal.retention.run, {});
+    await t.finishAllScheduledFunctions(() => {});
+    const left = new Set((await sessions(t)).map((r) => r._id));
+    expect(Object.fromEntries(Object.entries(ids).map(([k, id]) => [k, left.has(id)]))).toEqual({
+      endedOld: false,
+      endedAtCutoff: true,
+      endedRecent: true,
+      idleOld: false,
+      idleAtCutoff: true,
+      open: true,
+    });
+    // seedUsers' own rows are fresh and stay.
+    for (const who of ["owner", "other", "admin"] as const) expect(await rowOf(t, IDENTITIES[who].sid)).toBeDefined();
+    const run = (await auditRows(t)).filter((r) => r.action === "retention.run");
+    expect(run.map((r) => r.reason)).toEqual(["loans=0 reminders=0 automationEvents=0 outbox=0 tools=0 auditEvents=0 sessions=2 anonymized=0"]);
+    expect(logs.filter((l) => l.event === "retention.step" && l.step === "sessions").map((l) => l.count)).toEqual([2]);
+  });
+});
