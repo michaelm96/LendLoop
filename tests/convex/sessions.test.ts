@@ -6,6 +6,7 @@ import { ConvexError } from "convex/values";
 import { api, internal } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { OPEN_SESSIONS_MAX, endSessionsOf } from "../../convex/lib/cascade";
+import { RATE_LIMITS, rateLimiter } from "../../convex/lib/limits";
 import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
 
 const DAY = 86_400_000;
@@ -234,5 +235,28 @@ describe("retention of session rows", () => {
     const run = (await auditRows(t)).filter((r) => r.action === "retention.run");
     expect(run.map((r) => r.reason)).toEqual(["loans=0 reminders=0 automationEvents=0 outbox=0 tools=0 auditEvents=0 sessions=2 anonymized=0"]);
     expect(logs.filter((l) => l.event === "retention.step" && l.step === "sessions").map((l) => l.count)).toEqual([2]);
+  });
+
+  // Review M-1: endSession's bucket is keyed by sid, and the limiter deletes a row only on reset.
+  it("deleting a session row also deletes its sid's endSession bucket, from either range; a kept row's bucket stays", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const RUN = NOW + 3_600_000;
+    const add = (sid: string, lastActiveAt: number, endedAt?: number) =>
+      t.run((ctx) => ctx.db.insert("sessions", { sid, userId: users.other, firstSeenAt: lastActiveAt, lastActiveAt, ...(endedAt === undefined ? {} : { endedAt }) }));
+    await add("s_ended_old", RUN - 8 * DAY - 1, RUN - 8 * DAY - 1);
+    await add("s_idle_old", RUN - 8 * DAY - 1);
+    await add("s_ended_recent", RUN - 1000, RUN - 1000);
+    const sids = ["s_ended_old", "s_idle_old", "s_ended_recent"];
+    const spend = (key: string) => t.run((ctx) => rateLimiter.limit(ctx, "endSession", { key, count: RATE_LIMITS.endSession.rate }));
+    const free = (key: string) => t.run(async (ctx) => (await rateLimiter.check(ctx, "endSession", { key })).ok);
+    vi.setSystemTime(RUN); // spent at the run's own time, so no window refills before the check below
+    for (const sid of sids) expect((await spend(sid)).ok).toBe(true);
+    expect(await Promise.all(sids.map(free))).toEqual([false, false, false]); // control: every bucket spent
+    await t.mutation(internal.retention.run, {});
+    await t.finishAllScheduledFunctions(() => {});
+    expect((await sessions(t)).map((r) => r.sid).filter((s) => sids.includes(s))).toEqual(["s_ended_recent"]);
+    // Same clock as the spend, so only a deleted bucket is free again.
+    expect(await Promise.all(sids.map(free))).toEqual([true, true, false]);
   });
 });

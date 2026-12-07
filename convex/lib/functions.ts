@@ -364,7 +364,7 @@ export function systemMutation<A extends PropertyValidators, R>(def: {
   action: string;
   args: A;
   handler: (
-    ctx: { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string; limit: (name: "n8nAuthProbe") => Promise<{ ok: boolean }> },
+    ctx: { db: DatabaseWriter; scheduler: Scheduler; now: number; today: string; requestId: string; limit: (name: "n8nAuthProbe") => Promise<{ ok: boolean }>; resetLimit: (name: "endSession", key: string) => Promise<void> },
     args: ObjectType<A>,
   ) => Promise<R>;
 }): RegisteredMutation<"internal", ObjectType<A>, Promise<R>> {
@@ -374,8 +374,9 @@ export function systemMutation<A extends PropertyValidators, R>(def: {
       const requestId = crypto.randomUUID();
       const now = Date.now();
       const limit = (name: "n8nAuthProbe") => rateLimiter.limit(ctx, name);
+      const resetLimit = (name: "endSession", key: string) => rateLimiter.reset(ctx, name, { key });
       try {
-        return await def.handler({ db: ctx.db, scheduler: ctx.scheduler, now, today: todayUtc(now), requestId, limit }, args);
+        return await def.handler({ db: ctx.db, scheduler: ctx.scheduler, now, today: todayUtc(now), requestId, limit, resetLimit }, args);
       } catch (e) {
         throw masked(e, requestId, def.action);
       }
