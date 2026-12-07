@@ -216,7 +216,7 @@ After an operator suspension, also **ban the user in the Clerk dashboard** (use 
 
 **Erasure request** (spec §6.8), in this order:
 
-1. Delete the user in the Clerk dashboard first, so they can't sign in and recreate their data mid-way. Then wait more than 60 seconds, the lifetime of a Clerk token, before step 4: `users.ensure` reactivates an anonymized row, so a token up to 60 seconds old could restore a profile you just erased (inferred, not reproduced; Layer 4 plans to make `ensure` refuse an operator-anonymized row).
+1. Delete the user in the Clerk dashboard first, so they can't sign in and recreate their data mid-way. Then wait more than 60 seconds, the lifetime of a Clerk token, before step 4. `users.ensure` refuses a row `anonymizeUser` erased (`NOT_PROVISIONED`, an audit row with reason `operator_erased`), so a token up to 60 seconds old can no longer restore the profile; the wait is now only belt and braces. Rows anonymized before this change carry no marker and are refused too.
 2. Find their `userId` in the Convex dashboard (http://127.0.0.1:6791, `users` table).
 3. For each loan they **lend** that is in progress or overdue (`loans` table: `lenderId` = their id, `status` approved, `startDate` on or before today), run `closeLoan`. `anonymizeUser` refuses until none is left, and `bash scripts/convex.sh logs` lists the loan ids.
 4. Run `anonymizeUser`.

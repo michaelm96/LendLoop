@@ -15,7 +15,7 @@ export function renderAuthzDoc(rows: Row[], operator: OperatorFn[], system: Syst
     "",
     "- **Anonymous**: no identity. **Owner**: a signed-in user who owns the object or is the relevant party. **Other user**: a signed-in user who is not. **Admin**: `role: \"admin\"` in the `users` table.",
     "- Roles and suspension are read from the `users` table on every call, never from token claims (ASVS 8.3.2).",
-    "- Every `userQuery`, `userMutation`, `adminQuery` and `adminMutation` also denies an identity with no `users` row or an anonymized one (`NOT_PROVISIONED`: the client must call `users.ensure`, which reactivates the account and audits it) and a suspended caller (`ACCOUNT_SUSPENDED`). Only `users.ensure` works without a row and while suspended.",
+    "- Every `userQuery`, `userMutation`, `adminQuery` and `adminMutation` also denies an identity with no `users` row or an anonymized one (`NOT_PROVISIONED`: the client must call `users.ensure`, which reactivates a row that retention anonymized and audits it; a row the operator anonymized, or a legacy one with no `anonymizedBy`, is refused with `NOT_PROVISIONED`) and a suspended caller (`ACCOUNT_SUSPENDED`). Only `users.ensure` works without a row and while suspended.",
     "- Mutations return `{ ok: false, code }` on deny and write an audit row when the caller has a `users` row (`UNAUTHENTICATED` and `NOT_PROVISIONED` are logged only, which bounds audit-table growth). Queries throw `ConvexError({ code })` and log the decision. Callers only ever see the code.",
     "",
     "| Function | Kind | Rule | Anonymous | Owner | Other user | Admin |",

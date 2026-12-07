@@ -4,7 +4,7 @@ import { LIMITS } from "./lib/domain";
 import { toMe } from "./lib/dto";
 import { isRecipientAddress } from "./lib/email";
 import { AppError } from "./lib/errors";
-import { identityMutation, userQuery } from "./lib/functions";
+import { Denied, identityMutation, userQuery } from "./lib/functions";
 import { cleanText, hasLink } from "./lib/validation";
 import type { DatabaseWriter } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
@@ -36,6 +36,7 @@ export const ensure = identityMutation({
   args: {},
   handler: async ({ db, identity, sid, now, requestId }) => {
     const userId = await upsertUser(db, identity, now, requestId);
+    if (userId instanceof Denied) return userId;
     // The caller's session row (identityMutation has refused an ended sid, so this never reopens one).
     const row = await sessionRow(db, sid);
     if (row === null) await db.insert("sessions", { sid, userId, firstSeenAt: now, lastActiveAt: now });
@@ -44,7 +45,7 @@ export const ensure = identityMutation({
   },
 });
 
-async function upsertUser(db: DatabaseWriter, identity: UserIdentity, now: number, requestId: string): Promise<Id<"users">> {
+async function upsertUser(db: DatabaseWriter, identity: UserIdentity, now: number, requestId: string): Promise<Id<"users"> | Denied> {
   // Only these fields come from the token. role, trustedLender and suspension never do.
   const profile = { displayName: displayNameFrom(identity.name), email: emailFrom(identity.email), lastSeenAt: now };
   const existing = await db
@@ -63,9 +64,14 @@ async function upsertUser(db: DatabaseWriter, identity: UserIdentity, now: numbe
     await writeAudit(db, { requestId, actorId: id, actor: "user", action: "user.first_seen", targetType: "users", targetId: id, decision: "allow" });
     return id;
   }
-  // Re-sync from the current identity (undefined email clears it). An anonymized user who signs in again
+  // An operator's erasure (or a legacy row with no anonymizedBy) is final: refuse, change nothing, audit the deny.
+  if (existing.anonymizedAt !== undefined && existing.anonymizedBy !== "retention") {
+    await writeAudit(db, { requestId, actorId: existing._id, actor: "user", action: "users.ensure", targetType: "users", targetId: existing._id, decision: "deny", reason: "operator_erased" });
+    return new Denied("NOT_PROVISIONED", "operator_erased");
+  }
+  // Re-sync from the current identity (undefined email clears it). A user retention anonymized who signs in again
   // is reactivated with fresh data; old loans and audit rows are untouched.
-  await db.patch(existing._id, { ...profile, anonymizedAt: undefined });
+  await db.patch(existing._id, { ...profile, anonymizedAt: undefined, anonymizedBy: undefined });
   if (existing.anonymizedAt !== undefined) {
     await writeAudit(db, {
       requestId,

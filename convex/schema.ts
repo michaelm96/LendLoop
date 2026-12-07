@@ -26,6 +26,9 @@ export default defineSchema({
     createdAt: v.number(),
     lastSeenAt: v.number(),
     anonymizedAt: v.optional(v.number()),
+    // Who erased the row. users.ensure reactivates only "retention" (an inactive user coming back); an operator's erasure
+    // (and a legacy row with no value) is refused, so signing in can't undo it.
+    anonymizedBy: v.optional(v.union(v.literal("operator"), v.literal("retention"))),
     suspendedAt: v.optional(v.number()),
     suspendedBy: v.optional(v.union(v.id("users"), v.literal("operator"))),
     suspensionReason: v.optional(v.string()),

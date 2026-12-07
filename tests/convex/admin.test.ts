@@ -1323,6 +1323,7 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     // By design: audit rows are append-only (spec §6.2); the README's erasure steps say so.
     expect(await rowsFor(t, "admin.users.suspend")).toEqual([allowRow(ids.admin, "admin.users.suspend", "users", ids.owner, "lent a ladder to Bob Smith")]);
     // Still suspended after users.ensure reactivates the row.
+    await patchUser(t, ids.owner, { anonymizedBy: "retention" }); // ensure reactivates only retention-erased rows (the operator's stay erased)
     expect(await act(t, "owner").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
     expect(await convexCode(act(t, "owner").query(api.users.me, {}))).toEqual({ code: "ACCOUNT_SUSPENDED" });
   });
@@ -1394,6 +1395,7 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     expect(await rowsFor(t, "operator.users.anonymize")).toEqual([
       operatorRow("operator.users.anonymize", ids.admin2, "role admin -> user, trustedLender true -> false"),
     ]);
+    await patchUser(t, ids.admin2, { anonymizedBy: "retention" }); // ensure reactivates only retention-erased rows (the operator's stay erased)
     expect(await act(t, "admin2").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
     expect(await act(t, "admin2").query(api.users.me, {})).toMatchObject({ displayName: PEOPLE.admin2.name, role: "user", trustedLender: false });
     expect(await convexCode(act(t, "admin2").query(api.admin.listLoans, PAGE))).toEqual({ code: "FORBIDDEN" });
@@ -1423,6 +1425,7 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     expect(await convexCode(act(t, "owner").query(api.users.me, {}))).toEqual({ code: "NOT_PROVISIONED" });
     expect(await act(t, "owner").mutation(api.tools.create, TOOL)).toEqual({ ok: false, code: "NOT_PROVISIONED" });
     expect(await rowsFor(t, "tools.create")).toEqual([]); // NOT_PROVISIONED is log-only
+    await patchUser(t, ids.owner, { anonymizedBy: "retention" }); // ensure reactivates only retention-erased rows (the operator's stay erased)
     expect(await act(t, "owner").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
     expect(await rowsFor(t, "user.reactivated")).toEqual([expect.objectContaining({ actorId: ids.owner, targetId: ids.owner, decision: "allow" })]);
     expect(await act(t, "owner").query(api.users.me, {})).toMatchObject({ displayName: PEOPLE.owner.name });

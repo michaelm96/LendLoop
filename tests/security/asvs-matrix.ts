@@ -1249,7 +1249,7 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Deleting a Clerk user removes its sessions (404s; C1 probe), but an earlier token works until exp: after anonymizeUser, functions needing a users row refuse it, yet users.ensure can reactivate the row (carry 38); disabling is tested, but a direct admin.suspendUser call skips the Clerk ban; Layer 4.",
+      "Deleting a Clerk user removes its sessions (404s; C1 probe), but an earlier token works until exp: after anonymizeUser, users.ensure refuses an operator-erased row (carry 38 closed); disabling is tested, but a direct admin.suspendUser call skips the Clerk ban; Layer 4.",
     evidence: [
       "convex/lib/authz.ts#assertNotSuspended",
       "tests/convex/admin.test.ts#suspended user is refused on their very next call",
@@ -1258,6 +1258,8 @@ export const MATRIX: Record<string, Row> = {
       "README.md#Delete the user in the Clerk dashboard first",
       "tests/integration/auth-probes.int.test.ts#deleting the Clerk user ends its session",
       "convex/users.ts#is reactivated with fresh data",
+      "convex/users.ts#An operator's erasure",
+      "tests/convex/users.test.ts#ensure refuses a row",
       "docs/security/data-classification.md#An erasure race",
     ],
   },

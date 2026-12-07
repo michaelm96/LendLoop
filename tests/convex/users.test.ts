@@ -218,16 +218,46 @@ describe("re-sync and reactivation", () => {
   it("anonymized user who signs in again is reactivated with the current identity's data", async () => {
     const t = makeT();
     const users = await seedUsers(t);
-    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, displayName: undefined, email: undefined }));
+    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, anonymizedBy: "retention", displayName: undefined, email: undefined }));
     vi.setSystemTime(Date.UTC(2026, 11, 3, 8));
     await ensureAs(t, { ...IDENTITIES.owner, name: "Olive Back", email: "back@example.test" });
     const u = await t.run((ctx) => ctx.db.get(users.owner));
     expect(u).not.toHaveProperty("anonymizedAt");
+    expect(u).not.toHaveProperty("anonymizedBy");
     expect(u).toMatchObject({ displayName: "Olive Back", email: "back@example.test", lastSeenAt: Date.UTC(2026, 11, 3, 8) });
     const rows = (await auditRows(t)).filter((r) => r.action === "user.reactivated");
     expect(rows).toEqual([
       expect.objectContaining({ actor: "user", actorId: users.owner, targetType: "users", targetId: users.owner, decision: "allow" }),
     ]);
+  });
+  it.each([
+    ["the operator anonymized", { anonymizedBy: "operator" as const }],
+    ["a legacy anonymized row with no anonymizedBy", {}],
+  ])("ensure refuses a row %s and leaves it unchanged", async (_label, by) => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, displayName: undefined, email: undefined, ...by }));
+    const before = await t.run((ctx) => ctx.db.get(users.owner));
+    const sessionsBefore = await t.run((ctx) => ctx.db.query("sessions").collect());
+    const logs: Record<string, unknown>[] = [];
+    vi.spyOn(console, "warn").mockImplementation((...a: unknown[]) => void logs.push(JSON.parse(String(a[0]))));
+    vi.setSystemTime(Date.UTC(2026, 11, 3, 8));
+    expect(await ensureAs(t, { ...IDENTITIES.owner, name: "Olive Back", email: "back@example.test" })).toEqual({ ok: false, code: "NOT_PROVISIONED" });
+    expect(await t.run((ctx) => ctx.db.get(users.owner))).toEqual(before);
+    expect(await t.run((ctx) => ctx.db.query("sessions").collect())).toEqual(sessionsBefore);
+    expect(logs).toContainEqual(expect.objectContaining({ event: "authz.deny", fn: "users.ensure", code: "NOT_PROVISIONED", reason: "operator_erased" }));
+    expect((await auditRows(t)).filter((r) => r.action === "users.ensure")).toEqual([
+      expect.objectContaining({ actor: "user", actorId: users.owner, action: "users.ensure", decision: "deny", reason: "operator_erased" }),
+    ]);
+  });
+
+  it("ensure refuses a second time without growing anything but the audit trail", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, anonymizedBy: "operator" }));
+    for (let i = 0; i < 2; i++) expect(await ensureAs(t, IDENTITIES.owner)).toEqual({ ok: false, code: "NOT_PROVISIONED" });
+    expect((await auditRows(t)).filter((r) => r.action === "users.ensure")).toHaveLength(2);
+    expect(await t.run((ctx) => ctx.db.get(users.owner))).toMatchObject({ anonymizedAt: 5, anonymizedBy: "operator" });
   });
 });
 
@@ -238,7 +268,7 @@ describe("anonymized callers (spec 6.8)", () => {
   it("an anonymized row is NOT_PROVISIONED (query throws; mutation denies log-only) until ensure reactivates it", async () => {
     const t = makeT();
     const users = await seedUsers(t);
-    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, displayName: undefined, email: undefined }));
+    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, anonymizedBy: "retention", displayName: undefined, email: undefined }));
     expect(await code(as(t, "owner").query(api.users.me, {}))).toEqual({ code: "NOT_PROVISIONED" });
     const before = await auditRows(t);
     expect(await as(t, "owner").mutation(api.tools.create, TOOL)).toEqual({ ok: false, code: "NOT_PROVISIONED" });
@@ -254,7 +284,7 @@ describe("anonymized callers (spec 6.8)", () => {
   it("an anonymized, suspended user is still suspended after reactivation", async () => {
     const t = makeT();
     const users = await seedUsers(t);
-    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, email: undefined, suspendedAt: 1, suspendedBy: "operator", suspensionReason: "abuse" }));
+    await t.run((ctx) => ctx.db.patch(users.owner, { anonymizedAt: 5, anonymizedBy: "retention", email: undefined, suspendedAt: 1, suspendedBy: "operator", suspensionReason: "abuse" }));
     expect(await code(as(t, "owner").query(api.users.me, {}))).toEqual({ code: "NOT_PROVISIONED" });
     expect(await as(t, "owner").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
     expect(await code(as(t, "owner").query(api.users.me, {}))).toEqual({ code: "ACCOUNT_SUSPENDED" });

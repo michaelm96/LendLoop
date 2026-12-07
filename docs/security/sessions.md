@@ -188,7 +188,7 @@ Suspension is how an account is disabled.
   - After `users.deleteUser`, Clerk answers 404 `resource_not_found` for the user's session and for a token request on it. The session is gone, not just ended.
   - A token minted before the deletion is still accepted at Convex until its `exp`, up to 60 s, as after sign-out.
   - The erasure's next step, `internal/admin:anonymizeUser`, makes every function that needs a `users` row refuse that token: it then gets `NOT_PROVISIONED`.
-  - It does not close the window. Until the token's `exp`, the same token can still call `users.ensure`, which checks only the identity and `sts` and reactivates the anonymized row (`convex/users.ts#is reactivated with fresh data`). This is the erasure race, carry 38 (`docs/security/data-classification.md#An erasure race`); the closure plan's C5a, planned for Layer 4, fixes it.
+  - It does not close the window. Until the token's `exp`, the same token can still call `users.ensure`, which checks only the identity and `sts`. For a row the operator anonymized it now refuses (`convex/users.ts#An operator's erasure`), so the erasure race (carry 38, `docs/security/data-classification.md#An erasure race`) is closed; the token itself still works until `exp` for anything that needs no users row.
 - Matrix 7.4.2 stays a gap for both halves:
   - deletion: the token window and the erasure race above;
   - disabling: a direct `admin.suspendUser` call skips the Clerk ban (Suspension, above).

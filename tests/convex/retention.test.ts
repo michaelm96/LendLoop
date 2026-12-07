@@ -240,7 +240,7 @@ describe("inactive users (spec §6.8)", () => {
     const auditBefore = (await auditRows(w.t)).length;
     await retain(w.t);
     const after = (await get(w.t, u))!;
-    const expected: Partial<Doc<"users">> = { ...before, role: "user", trustedLender: false, anonymizedAt: after.anonymizedAt };
+    const expected: Partial<Doc<"users">> = { ...before, role: "user", trustedLender: false, anonymizedAt: after.anonymizedAt, anonymizedBy: "retention" };
     for (const k of ["email", "displayName", "suspensionReason"] as const) delete expected[k];
     expect(after).toEqual(expected);
     expect(after.anonymizedAt! - RUN).toBeGreaterThanOrEqual(0);
@@ -352,6 +352,16 @@ describe("inactive users (spec §6.8)", () => {
     await retain(t);
     expect(await get(t, u)).toEqual(before);
     expect(await lastCounts(t)).toEqual(ZERO);
+  });
+
+  it.each([
+    ["operator", "operator"],
+    ["system", "retention"],
+  ] as const)("anonymizeAccount for actor %s sets anonymizedBy %s", async (actor, by) => {
+    const w = await world();
+    const u = await addUser(w.t, {});
+    await w.t.run((ctx) => anonymizeAccount(ctx.db, u, { now: RUN, today: "2026-12-10", requestId: "r-by", actor }));
+    expect(await get(w.t, u)).toMatchObject({ anonymizedAt: RUN, anonymizedBy: by });
   });
 
   it("anonymizeAccount attributes a cascade it runs for the system to actor system, with no actorId and no removedBy", async () => {

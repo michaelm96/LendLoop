@@ -103,12 +103,12 @@ export async function unsuspendAccount(db: DatabaseWriter, userId: Id<"users">) 
 
 // Spec §6.8, for the operator's anonymizeUser and retention's inactive users: close open activity, soft-remove
 // listings, then wipe the personal fields. Loans and audit rows keep only the id, so the user shows as "deleted user".
-// Privileges drop too (least privilege, ASVS 8.2): signing in again reactivates the row through users.ensure as a plain,
-// untrusted user.
+// Privileges drop too (least privilege, ASVS 8.2). anonymizedBy records who: signing in again reactivates only a
+// retention-anonymized row (through users.ensure, as a plain, untrusted user); an operator-erased row stays erased.
 export async function anonymizeAccount(db: DatabaseWriter, userId: Id<"users">, c: Ctx) {
   const out = await closeOpenActivity(db, userId, { ...c, mode: "anonymize" });
   // suspendedAt and suspendedBy stay, so a reactivated row is still suspended; the reason is free text and goes.
-  await db.patch(userId, { email: undefined, displayName: undefined, suspensionReason: undefined, anonymizedAt: c.now, role: "user", trustedLender: false });
+  await db.patch(userId, { email: undefined, displayName: undefined, suspensionReason: undefined, anonymizedAt: c.now, anonymizedBy: c.actor === "operator" ? "operator" : "retention", role: "user", trustedLender: false });
   return out;
 }
 

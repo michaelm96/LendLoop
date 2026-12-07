@@ -234,6 +234,15 @@ export function adminMutation<A extends PropertyValidators, P extends Plan, O>(d
 // users.ensure and users.endSession: identity required, users row not required. The session checks (checkSession) run
 // first; endedOk lets users.endSession through on an ended sid, so it stays idempotent. Limited by `ensure`, keyed by
 // identity.subject (there may be no users row yet); no humanTiming. Every deny is log-only.
+// A handler returns this to refuse the call after writing its own audit row: the wrapper logs the deny and answers
+// {ok:false}. Throwing would roll the audit row back.
+export class Denied {
+  constructor(
+    readonly code: Extract<AppError["code"], "NOT_PROVISIONED">,
+    readonly reason: string,
+  ) {}
+}
+
 export function identityMutation<A extends PropertyValidators, R>(def: {
   action: string;
   args: A;
@@ -241,7 +250,7 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
   handler: (
     ctx: { db: DatabaseWriter; identity: UserIdentity; sid: string; now: number; requestId: string },
     args: ObjectType<A>,
-  ) => Promise<R>;
+  ) => Promise<R | Denied>;
 }): RegisteredMutation<"public", ObjectType<A>, Promise<Result<R>>> {
   const m = mutation({
     args: def.args,
@@ -268,7 +277,12 @@ export function identityMutation<A extends PropertyValidators, R>(def: {
           log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: "RATE_LIMITED", reason });
           return { ok: false, code: "RATE_LIMITED" };
         }
-        data = await def.handler({ db: ctx.db, identity, sid, now: Date.now(), requestId }, args);
+        const out = await def.handler({ db: ctx.db, identity, sid, now: Date.now(), requestId }, args);
+        if (out instanceof Denied) {
+          log("warn", "authz.deny", { requestId, fn: def.action, subject: identity.subject, decision: "deny", code: out.code, reason: out.reason });
+          return { ok: false, code: out.code };
+        }
+        data = out;
       } catch (e) {
         throw masked(e, requestId, def.action);
       }
