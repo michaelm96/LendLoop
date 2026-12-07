@@ -106,11 +106,11 @@ describe("the app image's Dockerfile (13.4.1)", () => {
   // A plain `docker compose up` never starts it, and env_file would also hand it .env.local's Convex admin key.
   // CONVEX_SERVER_URL (C7b): the server reaches Convex by its service name on the default network, as 127.0.0.1 inside the
   // container is the container itself; the browser keeps the public URL built into the bundles.
-  it("compose builds it only under the app profile and passes it no secret but CLERK_SECRET_KEY, at run time, and Convex's in-compose address", () => {
+  it("compose builds it only under the app profile and passes it no secret but CLERK_SECRET_KEY and ADMIN_ASSERTION_KEY, at run time, and Convex's in-compose address", () => {
     const app = /^ {2}app:\n([\s\S]*?)(?=^ {2}\S|^\S)/m.exec(COMPOSE)?.[1] ?? "";
     expect(app).toMatch(/^ {4}profiles: \["app"\]$/m);
     expect(app).not.toMatch(/env_file/);
-    expect(app).toMatch(/^ {4}environment:\n {6}- CLERK_SECRET_KEY\n {6}- CONVEX_SERVER_URL=http:\/\/convex-backend:3210\n(?! {6})/m);
+    expect(app).toMatch(/^ {4}environment:\n {6}- CLERK_SECRET_KEY\n {6}- ADMIN_ASSERTION_KEY\n {6}- CONVEX_SERVER_URL=http:\/\/convex-backend:3210\n(?! {6})/m);
     expect(app).toMatch(/^ {4}networks: \[default\]$/m);
     expect(COMPOSE).toMatch(/^ {2}convex-backend:\n[\s\S]*?^ {4}networks: \[default, automation\]$/m);
   });

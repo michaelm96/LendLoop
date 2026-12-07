@@ -2,8 +2,8 @@
 # Connects Convex and n8n. Idempotent: run it again after any change to n8n/workflows.
 #   0. The HMAC keys: the pair in secrets/compose.env (scripts/gen-automation-keys.sh), or, when the host holds none, a
 #      fresh pair it generates there, so every re-run on the dev stack installs new keys on both sides.
-#   1. Convex env: the webhook base URL and the four LENDLOOP_* values, each piped on stdin (never in argv), through
-#      scripts/convex.sh (the admin key from secrets/convex-admin.env).
+#   1. Convex env: the webhook base URL, the four LENDLOOP_* values and ADMIN_ASSERTION_KEY (from the Next server's env
+#      file), each piped on stdin (never in argv), through scripts/convex.sh (the admin key from secrets/convex-admin.env).
 #   2. n8n credentials: both HMAC keys and the Mailpit SMTP, from a private temp file removed on exit.
 #   3. The three workflows: imported (the same ID overwrites) and published, the error reporter first.
 #   4. Once the webhook answers, removes the keys from secrets/compose.env: Convex and n8n are their only holders (ASVS
@@ -42,6 +42,12 @@ hex64='^[0-9a-f]{64}$'
 [ "$c2n_key" != "$n2c_key" ] || { echo "LENDLOOP_C2N_KEY and LENDLOOP_N2C_KEY must differ" >&2; exit 1; }
 # The workflows pin these IDs (n8n can't read env), so any other value would fail every signature check.
 [ "$c2n_id" = c2n-1 ] && [ "$n2c_id" = n2c-1 ] || { echo "LENDLOOP_C2N_KEY_ID must be c2n-1 and LENDLOOP_N2C_KEY_ID n2c-1" >&2; exit 1; }
+# The admin assertion key (7.4.2) from the Next server's env file, where scripts/gen-secrets.sh made it: .env.local on
+# the dev stack, the stack's own compose.env on the test stack. It stays there: the Next server signs with it.
+server_env=$env
+[ "$env" != secrets/compose.env ] || server_env=.env.local
+admin_key=$(if [ -e "$server_env" ]; then sed -n 's/^ADMIN_ASSERTION_KEY=//p' "$server_env" | tail -n 1; fi)
+[[ $admin_key =~ $hex64 ]] || { echo "$server_env has no ADMIN_ASSERTION_KEY of 64 lowercase hex: run bash scripts/gen-secrets.sh --add-missing first" >&2; exit 1; }
 
 # 1. Convex env. printf is a shell builtin, so the value never reaches a process's argv (convex prints only the name).
 set_convex() { printf '%s' "$2" | bash scripts/convex.sh env set "$1"; }
@@ -50,6 +56,8 @@ set_convex LENDLOOP_C2N_KEY "$c2n_key"
 set_convex LENDLOOP_N2C_KEY "$n2c_key"
 set_convex LENDLOOP_C2N_KEY_ID "$c2n_id"
 set_convex LENDLOOP_N2C_KEY_ID "$n2c_id"
+set_convex ADMIN_ASSERTION_KEY "$admin_key"
+unset admin_key
 
 # 2 and 3 copy files into the n8n container. Copies arrive root-owned, so root removes them, on exit too.
 in_creds=/tmp/lendloop-credentials.json

@@ -6,7 +6,7 @@ import type { NotificationKind } from "../../convex/schema";
 import { TERMINAL_STATUSES } from "../../convex/lib/domain";
 import { ACTIVITY_SCAN } from "../../convex/lib/dto";
 import { enqueueNotification } from "../../convex/lib/notify";
-import { IDENTITIES, auditRows, makeT, seedUsers, type T } from "./setup";
+import { IDENTITIES, auditRows, makeT, minted, seedUsers, type T } from "./setup";
 
 // Freeze only Date so "today" is deterministic; convex-test still needs real setTimeout.
 beforeEach(() => {
@@ -1186,7 +1186,7 @@ describe("closedAt (Layer 2 retention groundwork)", () => {
     // A cascade (admin.removeListing) goes through transition too: declines requested, cancels future approved.
     const cReq = await seed("requested", "2026-12-12", "2026-12-14", { toolId: tool2 });
     const cApp = await seed("approved", "2026-12-20", "2026-12-22", { toolId: tool2 });
-    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId: tool2, reason: "spam" })).toMatchObject({ ok: true });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, await minted(PEOPLE.admin.subject, "admin.tools.remove", { toolId: tool2, reason: "spam" }))).toMatchObject({ ok: true });
     expect(await getLoan(t, cReq)).toMatchObject({ status: "declined", closedAt: NOWISH });
     expect(await getLoan(t, cApp)).toMatchObject({ status: "cancelled", closedAt: NOWISH });
     // The approved loan from the top is still open.

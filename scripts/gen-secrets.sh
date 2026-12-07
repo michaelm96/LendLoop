@@ -142,3 +142,19 @@ if [ "${1:-}" = "" ] && [ "$secrets" = secrets ]; then
     echo "wrote .env.local from .env.local.example: add the Clerk keys (README §2)"
   fi
 fi
+# ADMIN_ASSERTION_KEY (7.4.2): the Next server signs admin assertions with it and Convex verifies them, so it lives in the
+# server's env file, never under a NEXT_PUBLIC_ name: .env.local on the dev stack (Next.js loads it), the stack's own
+# compose.env on any other (playwright.config.ts hands the test stack's to the E2E server). scripts/setup-automation.sh
+# copies it into the Convex env. Made when that file holds no 64-hex value (a fresh install, or --add-missing on an
+# older stack); any other line naming it is replaced. Through a temp file beside it (mode 600), so a failure leaves it whole.
+server_env=$env
+[ "$secrets" != secrets ] || server_env=.env.local
+if [ -e "$server_env" ] && ! grep -qE '^ADMIN_ASSERTION_KEY=[0-9a-f]{64}$' "$server_env"; then
+  admin_assertion_key=$(openssl rand -hex 32)
+  [[ $admin_assertion_key =~ ^[0-9a-f]{64}$ ]] || { echo "openssl rand returned no key" >&2; exit 1; }
+  kept=$(mktemp "$server_env.XXXXXX")
+  { grep -vE '^[[:space:]]*(export[[:space:]]+)?ADMIN_ASSERTION_KEY[[:space:]]*[=:]' "$server_env" || [ $? = 1 ]; echo "ADMIN_ASSERTION_KEY=$admin_assertion_key"; } > "$kept"
+  mv "$kept" "$server_env"
+  unset admin_assertion_key
+  echo "wrote ADMIN_ASSERTION_KEY to $server_env: run scripts/setup-automation.sh to install it in Convex, then restart the Next server"
+fi

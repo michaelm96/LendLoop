@@ -12,7 +12,7 @@ import { anonymizeAccount } from "../../convex/lib/cascade";
 import { TERMINAL_STATUSES } from "../../convex/lib/domain";
 import { RETENTION } from "../../convex/lib/retention";
 import { nextPass } from "../../convex/retention";
-import { as, auditRows, makeT, modules, seedUsers, type T, type Users } from "./setup";
+import { as, auditRows, makeT, mintedAs, modules, seedUsers, type T, type Users } from "./setup";
 
 const DAY = 86_400_000;
 const NOW = Date.UTC(2026, 11, 10, 12); // seeding time
@@ -73,6 +73,7 @@ const row = {
   outbox: (db: DatabaseWriter, w: W, status: Doc<"outbox">["status"], ts: number) =>
     db.insert("outbox", { eventKey: `k${++seq}`, kind: "request_created", loanId: w.loanId, recipientId: w.users.owner, status, attempts: 1, nextAttemptAt: ts }),
   nonce: (db: DatabaseWriter, ts: number) => db.insert("usedNonces", { nonce: `n${++seq}`, expiresAt: ts }),
+  adminNonce: (db: DatabaseWriter, ts: number) => db.insert("adminNonces", { nonce: `a${++seq}`, exp: ts }),
 };
 
 async function retain(t: T, at = RUN) {
@@ -279,7 +280,7 @@ describe("inactive users (spec §6.8)", () => {
     const u = await seedUsers(t);
     const toolId = await addTool(t, u.other);
     // The real admin path: suspension hides the listing but leaves removedAt unset (spec §4.8).
-    expect(await as(t, "admin").mutation(api.admin.suspendUser, { userId: u.other, reason: "fraud" })).toMatchObject({ ok: true });
+    expect(await as(t, "admin").mutation(api.admin.suspendUser, await mintedAs("admin", "admin.users.suspend", { userId: u.other, reason: "fraud" }))).toMatchObject({ ok: true });
     expect(await get(t, toolId)).not.toHaveProperty("removedAt");
     await t.run((ctx) => ctx.db.patch(u.other, { lastSeenAt: OLD })); // the Clerk ban froze lastSeenAt
     const suspendedAt = (await get(t, u.other))!.suspendedAt;
@@ -981,5 +982,33 @@ describe("purgeNonces", () => {
     await bulk(w.t, 1000, (db, i) => row.nonce(db, P - 1 - i));
     await purge(w.t);
     expect(await count(w.t, "usedNonces")).toBe(0);
+  });
+
+  it("retention purges expired adminNonces: exp === now is kept (its assertion still verifies then), now − 1 is deleted", async () => {
+    const w = await world();
+    const ids = await w.t.run(async (ctx) => ({
+      exact: await row.adminNonce(ctx.db, P),
+      expired: await row.adminNonce(ctx.db, P - 1),
+      fresh: await row.adminNonce(ctx.db, P + 60_000),
+    }));
+    const audit = (await auditRows(w.t)).length;
+    await purge(w.t);
+    expect({ exact: await exists(w.t, ids.exact), expired: await exists(w.t, ids.expired), fresh: await exists(w.t, ids.fresh) }).toEqual({
+      exact: true,
+      expired: false,
+      fresh: true,
+    });
+    expect((await auditRows(w.t)).length).toBe(audit);
+    expect(logs.filter((l) => l.event === "retention.purge_nonces")).toEqual([expect.objectContaining({ count: 0, adminCount: 1 })]);
+  });
+
+  it("adminNonces have their own cap of 1000 a run, beside usedNonces'", async () => {
+    const w = await world();
+    await bulk(w.t, 1001, (db, i) => row.adminNonce(db, P - 1 - i));
+    await bulk(w.t, 1000, (db, i) => row.nonce(db, P - 1 - i));
+    await purge(w.t);
+    expect([await count(w.t, "adminNonces"), await count(w.t, "usedNonces")]).toEqual([1, 0]);
+    await purge(w.t, P + 1);
+    expect(await count(w.t, "adminNonces")).toBe(0);
   });
 });

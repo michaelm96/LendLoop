@@ -3,7 +3,7 @@ import type { Id } from "../../convex/_generated/dataModel";
 import { addDays, todayUtc } from "../../convex/lib/dates";
 import type { LoanStatus } from "../../convex/lib/domain";
 import type { ErrorCode } from "../../convex/lib/errors";
-import { caller, type T, type Users } from "../convex/setup";
+import { IDENTITIES, caller, minted, type T, type Users } from "../convex/setup";
 
 export type Role = "anonymous" | "owner" | "other" | "admin";
 export type Outcome = "allow" | `deny:${ErrorCode}`;
@@ -16,7 +16,10 @@ export type Row = {
   owner: Outcome;
   other: Outcome;
   admin: Outcome;
-  invoke: (t: T, who: Role, fx: Fixtures) => Promise<unknown>;
+  // Admin mutations only: the admin calling with no assertion, as a browser calling Convex directly would (7.4.2).
+  adminNoAssertion?: Outcome;
+  // assert: false sends an admin mutation without its assertion (the adminNoAssertion column).
+  invoke: (t: T, who: Role, fx: Fixtures, assert?: boolean) => Promise<unknown>;
 };
 
 const toolInput = { name: "Drill", category: "power_tools", condition: "good", description: "Cordless drill" } as const;
@@ -57,6 +60,12 @@ const suspendedOutsider = (t: T, by: Id<"users">) =>
       suspensionReason: "matrix fixture",
     }),
   );
+// Admin mutations take a server-minted assertion (convex/lib/assertion.ts): every caller gets a valid one for itself, as
+// the Next server would mint it, so the role decides; assert false sends none.
+const adminArgs = async <A extends Record<string, unknown>>(who: Role, action: string, args: A, assert = true) =>
+  assert && who !== "anonymous" ? minted(IDENTITIES[who].subject, action, args) : args;
+const ASSERTED =
+  "Called only through the admin page's server actions: the call carries a single-use assertion the Next server minted (HMAC-SHA256 with ADMIN_ASSERTION_KEY) for this admin, this action and exactly these args, valid 60 s; it is checked after the role and adminAction, before the target is read, and without a valid one the call is FORBIDDEN and audited (reason assertion_malformed, _bad_signature, _expired, _mismatch or _replayed; 7.4.2).";
 const ADMIN_ONLY = "Admin only (role read from the users table on every call); every other caller gets FORBIDDEN before the target is read.";
 const USER_CASCADE =
   "their own requested loans are cancelled (lender notified), requested loans on their tools are declined (borrower notified), approved loans with today < startDate on either side are cancelled (counterparty notified), loans in progress are untouched";
@@ -241,12 +250,13 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.removeListing",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} Soft-removes any live tool (missing NOT_FOUND, already removed CONFLICT) with a reason of 1-200 characters, cleaned (else INVALID_INPUT), recording removedAt, removedBy and removalReason. In the same transaction: requested loans on the tool are declined (borrower notified), approved loans with today < startDate are cancelled (both parties notified), loans in progress are untouched; one loans.cascade_tool_removed audit row per closed loan. Returns the declined and cancelled counts.`,
+    rule: `${ADMIN_ONLY} ${ASSERTED} Soft-removes any live tool (missing NOT_FOUND, already removed CONFLICT) with a reason of 1-200 characters, cleaned (else INVALID_INPUT), recording removedAt, removedBy and removalReason. In the same transaction: requested loans on the tool are declined (borrower notified), approved loans with today < startDate are cancelled (both parties notified), loans in progress are untouched; one loans.cascade_tool_removed audit row per closed loan. Returns the declined and cancelled counts.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
     admin: "allow",
-    invoke: async (t, who, fx) => caller(t, who).mutation(api.admin.removeListing, { toolId: await ownedTool(t, fx), reason: "spam" }),
+    adminNoAssertion: "deny:FORBIDDEN",
+    invoke: async (t, who, fx, assert) => caller(t, who).mutation(api.admin.removeListing, await adminArgs(who, "admin.tools.remove", { toolId: await ownedTool(t, fx), reason: "spam" }, assert)),
   },
   {
     fn: "admin.listLoans",
@@ -271,32 +281,35 @@ export const MATRIX: Row[] = [
   {
     fn: "admin.setTrustedLender",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} Sets or clears a user's trustedLender flag (missing user NOT_FOUND, anonymized user CONFLICT). The flag is a badge only and grants no permission.`,
+    rule: `${ADMIN_ONLY} ${ASSERTED} Sets or clears a user's trustedLender flag (missing user NOT_FOUND, anonymized user CONFLICT). The flag is a badge only and grants no permission.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
     admin: "allow",
-    invoke: (t, who, fx) => caller(t, who).mutation(api.admin.setTrustedLender, { userId: fx.users.owner, trusted: true }),
+    adminNoAssertion: "deny:FORBIDDEN",
+    invoke: async (t, who, fx, assert) => caller(t, who).mutation(api.admin.setTrustedLender, await adminArgs(who, "admin.users.setTrusted", { userId: fx.users.owner, trusted: true }, assert)),
   },
   {
     fn: "admin.suspendUser",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND) and not be anonymized (CONFLICT), must not be the caller and must have role user (FORBIDDEN: only the operator suspends an admin), and must not already be suspended (CONFLICT); reason 1-200 characters, cleaned (INVALID_INPUT). Sets suspendedAt, suspendedBy and suspensionReason, so the target is denied ACCOUNT_SUSPENDED on their next call. In the same transaction ${USER_CASCADE}; their listings are hidden by the owner filter, not removed; one loans.cascade_suspend audit row per closed loan. Returns clerkUserId (for the Clerk ban) and the counts.`,
+    rule: `${ADMIN_ONLY} ${ASSERTED} The target must exist (NOT_FOUND) and not be anonymized (CONFLICT), must not be the caller and must have role user (FORBIDDEN: only the operator suspends an admin), and must not already be suspended (CONFLICT); reason 1-200 characters, cleaned (INVALID_INPUT). Sets suspendedAt, suspendedBy and suspensionReason and ends every open session of the target (ASVS 7.4.2), so a token they already hold is refused UNAUTHENTICATED (session_ended) and a new sign-in is denied ACCOUNT_SUSPENDED. In the same transaction ${USER_CASCADE}; their listings are hidden by the owner filter, not removed; one loans.cascade_suspend audit row per closed loan. Returns clerkUserId (for the Clerk ban) and the counts.`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
     admin: "allow",
-    invoke: (t, who, fx) => caller(t, who).mutation(api.admin.suspendUser, { userId: fx.users.owner, reason: "spam" }),
+    adminNoAssertion: "deny:FORBIDDEN",
+    invoke: async (t, who, fx, assert) => caller(t, who).mutation(api.admin.suspendUser, await adminArgs(who, "admin.users.suspend", { userId: fx.users.owner, reason: "spam" }, assert)),
   },
   {
     fn: "admin.unsuspendUser",
     kind: "mutation",
-    rule: `${ADMIN_ONLY} The target must exist (NOT_FOUND), not be anonymized (CONFLICT), have role user (FORBIDDEN: an admin's suspension is lifted by the operator), be suspended (CONFLICT) and not have been suspended by the operator (FORBIDDEN: only the operator lifts its own suspensions). Clears the suspension: access and listings come back; loans closed by the suspension stay closed. Returns clerkUserId (for the Clerk unban).`,
+    rule: `${ADMIN_ONLY} ${ASSERTED} The target must exist (NOT_FOUND), not be anonymized (CONFLICT), have role user (FORBIDDEN: an admin's suspension is lifted by the operator), be suspended (CONFLICT) and not have been suspended by the operator (FORBIDDEN: only the operator lifts its own suspensions). Clears the suspension: access and listings come back; loans closed by the suspension stay closed. Returns clerkUserId (for the Clerk unban).`,
     anonymous: "deny:UNAUTHENTICATED",
     owner: "deny:FORBIDDEN",
     other: "deny:FORBIDDEN",
     admin: "allow",
-    invoke: async (t, who, fx) => caller(t, who).mutation(api.admin.unsuspendUser, { userId: await suspendedOutsider(t, fx.users.admin) }),
+    adminNoAssertion: "deny:FORBIDDEN",
+    invoke: async (t, who, fx, assert) => caller(t, who).mutation(api.admin.unsuspendUser, await adminArgs(who, "admin.users.unsuspend", { userId: await suspendedOutsider(t, fx.users.admin) }, assert)),
   },
   {
     fn: "admin.confirmSuspended",
@@ -331,7 +344,7 @@ export const OPERATOR_FUNCTIONS: OperatorFn[] = [
   },
   {
     fn: "internal.admin.suspendUser",
-    rule: `Suspends the one non-anonymized user with exactly that email (NOT_FOUND or CONFLICT as for setRole), admins included. Already suspended CONFLICT; reason 1-200 characters, cleaned (INVALID_INPUT). In the same transaction ${USER_CASCADE}; their listings are hidden. One loans.cascade_suspend audit row per closed loan. Returns userId and clerkUserId; the Clerk ban is a manual step.`,
+    rule: `Suspends the one non-anonymized user with exactly that email (NOT_FOUND or CONFLICT as for setRole), admins included. Already suspended CONFLICT; reason 1-200 characters, cleaned (INVALID_INPUT). Ends every open session of the target, as the admin path does. In the same transaction ${USER_CASCADE}; their listings are hidden. One loans.cascade_suspend audit row per closed loan. Returns userId and clerkUserId; the Clerk ban is a manual step.`,
   },
   {
     fn: "internal.admin.unsuspendUser",
@@ -427,7 +440,7 @@ export const SYSTEM_FUNCTIONS: SystemFn[] = [
     fn: "retention.purgeNonces",
     kind: "systemMutation",
     trigger: "Cron nonce-purge, hourly at :30.",
-    rule: "Deletes usedNonces whose expiresAt is strictly before now, at most 1000 per run (the rest wait for the next run). A nonce whose expiresAt equals now is kept: its TTL equals the freshness span, so its envelope may still be fresh. Logs retention.purge_nonces with the count; writes no audit row.",
+    rule: "Deletes usedNonces whose expiresAt is strictly before now, and adminNonces (spent admin assertions) whose exp is strictly before now, at most 1000 of each per run (the rest wait for the next run). A nonce whose expiry equals now is kept: an n8n envelope may still be fresh then, and an admin assertion still verifies at its exp. Logs retention.purge_nonces with both counts; writes no audit row.",
   },
 ];
 

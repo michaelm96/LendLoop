@@ -48,8 +48,8 @@ up() {
     bash scripts/gen-secrets.sh
     bash scripts/gen-automation-keys.sh
     changed=true
-  elif ! [ -s secrets-test/n8n-encryption-key ] || ! [ -s secrets-test/n8n-db-password ] || ! [ -s secrets-test/postgres-superuser-password ] || ! [ -s secrets-test/n8n-runners-auth-token ]; then
-    bash scripts/gen-secrets.sh --add-missing # remakes a missing file from compose.env, byte for byte
+  elif ! [ -s secrets-test/n8n-encryption-key ] || ! [ -s secrets-test/n8n-db-password ] || ! [ -s secrets-test/postgres-superuser-password ] || ! [ -s secrets-test/n8n-runners-auth-token ] || ! grep -qE '^ADMIN_ASSERTION_KEY=[0-9a-f]{64}$' "$env"; then
+    bash scripts/gen-secrets.sh --add-missing # remakes a missing file from compose.env, byte for byte; adds a missing ADMIN_ASSERTION_KEY
     changed=true
   fi
 
@@ -130,9 +130,9 @@ up() {
     changed=true
   fi
 
-  # 6. n8n's credentials and workflows, and the Convex env for them (setup-automation.sh), whenever the workflows, the
-  # script, the keys or n8n's volume changed. The keys enter only as part of one fingerprint, never alone.
-  s=$({ find n8n/workflows scripts/setup-automation.sh -type f -print0 | sort -z | xargs -0 shasum; grep '^LENDLOOP_' "$env"; volume_born n8n-db; } | hash_of)
+  # 6. n8n's credentials and workflows, and the Convex env for them and ADMIN_ASSERTION_KEY (setup-automation.sh), whenever
+  # the workflows, the script, the keys or n8n's volume changed. The keys enter only as part of one fingerprint, never alone.
+  s=$({ find n8n/workflows scripts/setup-automation.sh -type f -print0 | sort -z | xargs -0 shasum; grep -E '^(LENDLOOP_|ADMIN_ASSERTION_KEY=)' "$env"; volume_born n8n-db; } | hash_of)
   if [ "$(val automation "$stamps")" != "$s" ]; then
     LENDLOOP_N8N_URL=$n8n bash scripts/setup-automation.sh
     stamp automation "$s"

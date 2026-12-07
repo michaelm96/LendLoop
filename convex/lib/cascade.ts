@@ -124,8 +124,10 @@ export async function endSessionsOf(db: DatabaseWriter, userId: Id<"users">, now
 }
 
 // Both suspend paths (admin and operator). The caller's check has already refused admins (admin path only),
-// self-targets and a second suspension. suspendedBy has no "system" (the job never suspends).
+// self-targets and a second suspension. suspendedBy has no "system" (the job never suspends). Disabling the account
+// ends its sessions at once (ASVS 7.4.2): a token it already holds is refused UNAUTHENTICATED (session_ended).
 export async function suspendAccount(db: DatabaseWriter, u: Doc<"users">, reason: string, c: Ctx & { actor: Exclude<Actor, "system"> }) {
   await db.patch(u._id, { suspendedAt: c.now, suspendedBy: c.actor, suspensionReason: reason });
+  await endSessionsOf(db, u._id, c.now);
   return closeOpenActivity(db, u._id, { ...c, mode: "suspend" });
 }

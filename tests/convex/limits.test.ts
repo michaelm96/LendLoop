@@ -9,11 +9,11 @@ import type { Id } from "../../convex/_generated/dataModel";
 import { addDays, todayUtc } from "../../convex/lib/dates";
 import { RATE_LIMITS, rateLimiter, type LimitName } from "../../convex/lib/limits";
 import { MATRIX } from "../authz/matrix";
-import { IDENTITIES, as, auditRows, makeT, seedUsers, type T, type Users, type Who } from "./setup";
+import { IDENTITIES, as, auditRows, makeT, mintedAs, seedUsers, type T, type Users, type Who } from "./setup";
 
 const probe = anyApi.testProbe;
 const makeProbeT = () => makeT({ "../../convex/testProbe.ts": () => import("./probe") });
-const TABLES = ["users", "tools", "loans", "outbox", "reminders", "automationEvents", "auditEvents", "usedNonces"] as const;
+const TABLES = ["users", "tools", "loans", "outbox", "reminders", "automationEvents", "auditEvents", "usedNonces", "adminNonces"] as const;
 const RL = { ok: false, code: "RATE_LIMITED" };
 const toolInput = { name: "Drill", category: "power_tools", condition: "good", description: "Cordless drill" } as const;
 const T0 = Date.UTC(2026, 11, 10, 12); // today = 2026-12-10, twelve hours from either midnight
@@ -156,7 +156,7 @@ const BUCKETS: Case[] = [
     name: "adminAction",
     who: "admin",
     fn: "admin.users.setTrusted",
-    setup: async (t, users) => (i) => as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: i % 2 === 0 }),
+    setup: async (t, users) => async (i) => as(t, "admin").mutation(api.admin.setTrustedLender, await mintedAs("admin", "admin.users.setTrusted", { userId: users.owner, trusted: i % 2 === 0 })),
   },
 ];
 
@@ -294,7 +294,7 @@ describe("wiring", () => {
   });
 });
 
-describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, adminAction, def.limit, check", () => {
+describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, adminAction, the admin assertion, def.limit, check", () => {
   it("names and keys: humanTiming then the function's bucket, keyed by users._id", async () => {
     const t = makeProbeT();
     const users = await seedUsers(t);
@@ -306,7 +306,7 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
       ["toolCreate", users.owner],
     ]);
     spy.mockClear();
-    await as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: true });
+    await as(t, "admin").mutation(api.admin.setTrustedLender, await mintedAs("admin", "admin.users.setTrusted", { userId: users.owner, trusted: true }));
     expect(calls()).toEqual([
       ["humanTiming", users.admin],
       ["adminAction", users.admin],
@@ -314,6 +314,27 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
     spy.mockClear();
     await as(t, "other").mutation(probe.allow, { targetId: "x" }); // no def.limit
     expect(calls()).toEqual([["humanTiming", users.other]]);
+  });
+
+  it("the admin assertion is checked once adminAction is taken, before check: a bad one is FORBIDDEN, and a flood of them is bounded by adminAction", async () => {
+    const t = makeT();
+    const users = await seedUsers(t);
+    const spy = vi.spyOn(rateLimiter, "limit");
+    const bad = () => as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: true, assertion: "garbage" });
+    expect(await bad()).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(spy.mock.calls.map(([, name, opts]) => [name, opts?.key])).toEqual([
+      ["humanTiming", users.admin],
+      ["adminAction", users.admin],
+    ]);
+    expect(lastDeny()).toMatchObject({ fn: "admin.users.setTrusted", actorId: users.admin, code: "FORBIDDEN", reason: "assertion_malformed" });
+    const t2 = makeT();
+    const users2 = await seedUsers(t2);
+    await exhaust(t2, "adminAction", users2.admin);
+    const before = await snapshot(t2);
+    tick();
+    const bad2 = { userId: users2.owner, trusted: true, assertion: "garbage" };
+    expect(await as(t2, "admin").mutation(api.admin.setTrustedLender, bad2)).toEqual(RL); // no audit row once the bucket is spent
+    expect(await snapshot(t2)).toEqual(before);
   });
 
   it("a limited call never reaches check: check would crash, but the call returns RATE_LIMITED and writes nothing", async () => {
@@ -338,9 +359,9 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
     const t = makeT();
     const users = await seedUsers(t);
     const spy = vi.spyOn(rateLimiter, "limit");
-    for (let i = 0; i < 10; i++) await as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: true });
+    for (let i = 0; i < 10; i++) await as(t, "admin").mutation(api.admin.setTrustedLender, await mintedAs("admin", "admin.users.setTrusted", { userId: users.owner, trusted: true }));
     spy.mockClear();
-    expect(await as(t, "admin").mutation(api.admin.setTrustedLender, { userId: users.owner, trusted: true })).toEqual(RL);
+    expect(await as(t, "admin").mutation(api.admin.setTrustedLender, await mintedAs("admin", "admin.users.setTrusted", { userId: users.owner, trusted: true }))).toEqual(RL);
     expect(await as(t, "admin").mutation(api.tools.create, toolInput)).toEqual(RL);
     expect(spy.mock.calls.map(([, name]) => name)).toEqual(["humanTiming", "humanTiming"]);
     expect(denies().slice(-2).map((d) => d.reason)).toEqual(["humanTiming retryAfter=1000", "humanTiming retryAfter=1000"]);
@@ -385,7 +406,7 @@ describe("wrapper order: resolve caller, humanTiming, suspension, assertAdmin, a
     const users = await seedUsers(t);
     const denyRows = async () => (await auditRows(t)).filter((r) => r.action === "admin.users.setTrusted" && r.decision === "deny");
     const spy = vi.spyOn(rateLimiter, "limit");
-    const call = () => as(t, "owner").mutation(api.admin.setTrustedLender, { userId: users.other, trusted: true });
+    const call = async () => as(t, "owner").mutation(api.admin.setTrustedLender, await mintedAs("owner", "admin.users.setTrusted", { userId: users.other, trusted: true }));
     tick();
     for (let i = 0; i < 10; i++) expect(await call()).toEqual({ ok: false, code: "FORBIDDEN" });
     expect(await denyRows()).toHaveLength(10);

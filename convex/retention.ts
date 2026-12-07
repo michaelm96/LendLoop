@@ -273,12 +273,14 @@ export const step = systemMutation({
 
 // A nonce lives exactly the freshness span (lib/functions.ts NONCE_TTL_MS = 2 × WINDOW_MS, with no margin), so an
 // envelope can still be fresh at the very millisecond its nonce expires: only expiresAt < now is purged, as `<=` would
-// let a replay through at that millisecond.
+// let a replay through at that millisecond. Likewise an admin assertion still verifies at its exp (lib/assertion.ts), so
+// only adminNonces with exp < now go. Each table has its own cap.
 export const purgeNonces = systemMutation({
   action: "retention.purge_nonces",
   args: {},
   handler: async ({ db, now, requestId }) => {
     const n = await drop(db, await db.query("usedNonces").withIndex("by_expires", (q) => q.lt("expiresAt", now)).take(R.nonces));
-    log("info", "retention.purge_nonces", { requestId, count: n });
+    const a = await drop(db, await db.query("adminNonces").withIndex("by_exp", (q) => q.lt("exp", now)).take(R.nonces));
+    log("info", "retention.purge_nonces", { requestId, count: n, adminCount: a });
   },
 });

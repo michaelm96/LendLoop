@@ -122,7 +122,7 @@ The numbers are in "Settings" below.
 | retention.run | Deletions per table per pass | at most 500 | `convex/lib/retention.ts#perTable:` |
 | retention.run | Passes per step per run | at most 200 | `convex/lib/retention.ts#maxPasses:` |
 | retention.run | Anonymizations a run | at most 100 | `convex/lib/retention.ts#anonymizations:` |
-| retention.purgeNonces | Nonces deleted a run | at most 1,000 | `convex/lib/retention.ts#nonces:` |
+| retention.purgeNonces | Nonces deleted a run | at most 1,000 of each kind (n8n and admin assertion) | `convex/lib/retention.ts#nonces:` |
 | admin.health | Rows counted per status | at most 1,000 | `convex/lib/dto.ts#export const HEALTH_COUNT_CAP` |
 | Loan activity (convex/lib/dto.ts) | Events read per loan | at most 50 | `convex/lib/dto.ts#export const ACTIVITY_SCAN` |
 

@@ -13,6 +13,7 @@ import type * as crons from "../crons.js";
 import type * as http from "../http.js";
 import type * as internal_admin from "../internal/admin.js";
 import type * as jobs from "../jobs.js";
+import type * as lib_assertion from "../lib/assertion.js";
 import type * as lib_audit from "../lib/audit.js";
 import type * as lib_authz from "../lib/authz.js";
 import type * as lib_availability from "../lib/availability.js";
@@ -50,6 +51,7 @@ declare const fullApi: ApiFromModules<{
   http: typeof http;
   "internal/admin": typeof internal_admin;
   jobs: typeof jobs;
+  "lib/assertion": typeof lib_assertion;
   "lib/audit": typeof lib_audit;
   "lib/authz": typeof lib_authz;
   "lib/availability": typeof lib_availability;

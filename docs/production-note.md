@@ -412,7 +412,7 @@ The owner moved these on 2026-12-04, to submit sooner; the decision is final. Ea
 - 13.4.1: the build-output image (C7b): done in Layer 4; the image serves the app (README, Tests).
 - 7.4.1: the ended-session list (part of C5b).
 - 14.3.1: clearing client storage at every session end (C11).
-- 7.4.2: refusing to reactivate an operator-anonymized account, and a suspension path that can't skip the Clerk ban (part of C5a).
+- 7.4.2: refusing to reactivate an operator-anonymized account (Layer 4 Task 7), and a suspension path that can't skip the Clerk ban, which also ends the user's sessions (Task 8): done; still a gap for a token minted before a Clerk deletion, up to 60 s, which the Clerk session events below would close (End captured tokens at sign-out).
 
 **Level 2 work:**
 - Client error reporting (C3; 16.3.4, 16.5.4).

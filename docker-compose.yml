@@ -203,7 +203,7 @@ services:
   # Only with --profile app: the app from an image of build output only, no .git and no sources (ASVS 13.4.1), the
   # production path (README §6); its runtime has no npm, corepack or yarn, whose bytes stay in the base layers. Its base image is pinned by digest in the Dockerfile. The values come from .env.local,
   # passed with --env-file secrets/compose.env --env-file .env.local: the two public ones as build arguments, the Clerk
-  # secret at run time only. CONVEX_SERVER_URL (C7b): the server reaches Convex by its service name, as 127.0.0.1 inside
+  # secret and ADMIN_ASSERTION_KEY (the admin assertion's signing key, 7.4.2) at run time only. CONVEX_SERVER_URL (C7b): the server reaches Convex by its service name, as 127.0.0.1 inside
   # the container is the container itself; the browser keeps NEXT_PUBLIC_CONVEX_URL (lib/convexServer.ts).
   app:
     profiles: ["app"]
@@ -216,6 +216,7 @@ services:
       - "127.0.0.1:3000:3000"
     environment:
       - CLERK_SECRET_KEY
+      - ADMIN_ASSERTION_KEY
       - CONVEX_SERVER_URL=http://convex-backend:3210
     networks: [default]
     depends_on:

@@ -25,6 +25,7 @@ import {
 } from "../_generated/server";
 import { internal } from "../_generated/api";
 import type { Doc } from "../_generated/dataModel";
+import { argsHash, verifyAssertion, withoutAssertion } from "./assertion";
 import { writeAudit } from "./audit";
 import { SessionError, SuspendedCallerError, assertAdmin, assertNotSuspended, checkSession, getCaller, resolveCaller } from "./authz";
 import { todayUtc } from "./dates";
@@ -151,11 +152,27 @@ async function limit(ctx: MutationCtx, name: LimitName, key: string): Promise<vo
   if (!ok) throw new AppError("RATE_LIMITED", `${name} retryAfter=${Math.ceil(retryAfter)}`);
 }
 
+// 7.4.2 part 2: an admin mutation carries an assertion the Next server minted (lib/assertion.ts) for this admin (by Clerk
+// id), this action and exactly these args, within 60 s. Verified with ADMIN_ASSERTION_KEY (unset or empty fails closed),
+// then its nonce is spent in adminNonces, in this transaction: a replay, even of a call that check then refused, is
+// assertion_replayed; a call that rolls back gives the nonce back. Every refusal is FORBIDDEN, audited as any deny with
+// reason assertion_<why>, which never holds the token or the key.
+async function spendAssertion(ctx: MutationCtx, user: Doc<"users">, action: string, args: Record<string, unknown>, now: number, requestId: string) {
+  const key = process.env.ADMIN_ASSERTION_KEY;
+  if (!key) log("error", "admin.assertion_key_missing", { requestId, fn: action });
+  const token = typeof args.assertion === "string" ? args.assertion : undefined;
+  const r = await verifyAssertion(key, token, { action, argsHash: await argsHash(args), sub: user.clerkUserId }, now);
+  if (!r.ok) throw new AppError("FORBIDDEN", `assertion_${r.reason}`);
+  if (await ctx.db.query("adminNonces").withIndex("by_nonce", (q) => q.eq("nonce", r.nonce)).first()) throw new AppError("FORBIDDEN", "assertion_replayed");
+  await ctx.db.insert("adminNonces", { nonce: r.nonce, exp: r.exp });
+}
+
 // check (reader-only) decides; run (writer) acts. A deny commits only its audit row, because check
 // had nothing it could write with. Non-AppError throws propagate (foreign ConvexErrors masked):
 // rollback, generic client error. humanTiming is taken as soon as the caller's users row is resolved, before the
 // suspension and admin checks, so every deny that writes an audit row is bounded too (R50). The other limits follow
-// the admin check. All limits run before check, so a limited call reads no target; a call any later step denies has
+// the admin check; an admin's assertion is checked and spent after adminAction (so adminAction bounds a flood of bad
+// ones) and before def.limit. All limits run before check, so a limited call reads no target; a call any later step denies has
 // still spent its tokens, and a call that rolls back gets them back.
 function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
   kind: string,
@@ -163,12 +180,14 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
   def: MutationDef<A, P, O>,
 ): RegisteredMutation<"public", ObjectType<A>, Promise<Result<O>>> {
   const m = mutation({
-    args: def.args,
-    handler: async (ctx, args: ObjectType<A>): Promise<Result<O>> => {
+    // optional, so a call without one is refused FORBIDDEN and audited, not dropped by the validator unaudited
+    args: (admin ? { ...def.args, assertion: v.optional(v.string()) } : def.args) as A,
+    handler: async (ctx, all: ObjectType<A>): Promise<Result<O>> => {
       const requestId = crypto.randomUUID();
       const now = Date.now();
       const today = todayUtc(now);
       const db = readOnly(ctx.db);
+      const args = (admin ? withoutAssertion(all) : all) as ObjectType<A>; // check and run never see the assertion
       let user: Doc<"users"> | undefined;
       let plan: P;
       // Only the caller checks, the limits and check may deny. An AppError from run is a bug and must roll back.
@@ -178,6 +197,7 @@ function auditedMutation<A extends PropertyValidators, P extends Plan, O>(
         assertNotSuspended(user);
         if (admin) assertAdmin(user);
         if (admin) await limit(ctx, "adminAction", user._id);
+        if (admin) await spendAssertion(ctx, user, def.action, all, now, requestId);
         if (def.limit) await limit(ctx, def.limit, user._id);
         plan = await def.check({ db, user, now, today }, args);
       } catch (e) {
@@ -227,8 +247,9 @@ export function userMutation<A extends PropertyValidators, P extends Plan, O>(de
   return auditedMutation("userMutation", false, def);
 }
 
+// The public args gain `assertion` (see spendAssertion); check and run get def.args only.
 export function adminMutation<A extends PropertyValidators, P extends Plan, O>(def: MutationDef<A, P, O>) {
-  return auditedMutation("adminMutation", true, def);
+  return auditedMutation("adminMutation", true, def) as unknown as RegisteredMutation<"public", ObjectType<A> & { assertion?: string }, Promise<Result<O>>>;
 }
 
 // users.ensure and users.endSession: identity required, users row not required. The session checks (checkSession) run

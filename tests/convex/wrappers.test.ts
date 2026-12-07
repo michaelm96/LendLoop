@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { anyApi } from "convex/server";
 import { ConvexError } from "convex/values";
 import { api, internal } from "../../convex/_generated/api";
+import { argsHash, mintAssertion } from "../../convex/lib/assertion";
 import { todayUtc } from "../../convex/lib/dates";
 import { encodeLogValue, log } from "../../convex/lib/log";
 import { n8nRoute, systemMutation } from "../../convex/lib/functions";
@@ -10,12 +11,12 @@ import { MAX_BODY_BYTES, SIGNATURE_HEADER, buildBody, hmacHex, oneOf, text } fro
 import { FORBIDDEN } from "../../convex/lib/validation";
 import { SERVICE_HEADERS, serviceHeadersOf } from "../fixtures/service-headers";
 import { metaSwitch, serviceRef } from "./probe";
-import { IDENTITIES, as, auditRows, makeT, seedUsers, type T } from "./setup";
+import { ASSERTION_KEY, IDENTITIES, as, auditRows, makeT, mintedAs, seedUsers, type T } from "./setup";
 
 const probe = anyApi.testProbe;
 const makeProbeT = () => makeT({ "../../convex/testProbe.ts": () => import("./probe") });
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const TABLES = ["users", "sessions", "tools", "loans", "outbox", "reminders", "automationEvents", "auditEvents", "usedNonces"] as const;
+const TABLES = ["users", "sessions", "tools", "loans", "outbox", "reminders", "automationEvents", "auditEvents", "usedNonces", "adminNonces"] as const;
 
 type Line = Record<string, unknown>;
 function captureLogs() {
@@ -330,8 +331,8 @@ describe("mutation wrappers", () => {
     expect(await t.mutation(probe.adminOnly, { conflict: false })).toEqual({ ok: false, code: "UNAUTHENTICATED" });
     expect(await as(t, "owner").mutation(probe.adminOnly, { conflict: true })).toEqual({ ok: false, code: "FORBIDDEN" });
     expect(await as(t, "other").mutation(probe.adminOnly, { conflict: false })).toEqual({ ok: false, code: "FORBIDDEN" });
-    expect(await as(t, "admin").mutation(probe.adminOnly, { conflict: true })).toEqual({ ok: false, code: "CONFLICT" });
-    expect(await as(t, "admin").mutation(probe.adminOnly, { conflict: false })).toEqual({ ok: true, data: { role: "admin" } });
+    expect(await as(t, "admin").mutation(probe.adminOnly, await mintedAs("admin", "probe.adminOnly", { conflict: true }))).toEqual({ ok: false, code: "CONFLICT" });
+    expect(await as(t, "admin").mutation(probe.adminOnly, await mintedAs("admin", "probe.adminOnly", { conflict: false }))).toEqual({ ok: true, data: { role: "admin" } });
     const rows = (await auditRows(t)).filter((r) => r.action === "probe.adminOnly");
     expect(rows.map((r) => [r.decision, r.actorId, r.targetType, r.targetId])).toEqual([
       ["deny", users.owner, "unresolved", undefined],
@@ -340,6 +341,107 @@ describe("mutation wrappers", () => {
       ["allow", users.admin, "users", "probe-target"],
     ]);
     expect(rows.slice(0, 2).every((r) => typeof r.reason === "string" && r.reason.length > 0)).toBe(true);
+  });
+
+  // 7.4.2 part 2: every admin mutation carries an assertion the Next server minted (convex/lib/assertion.ts).
+  describe("the admin assertion", () => {
+    const ADMIN_SUB = IDENTITIES.admin.subject;
+    const claim = async (args: Record<string, unknown>, over: { action?: string; sub?: string } = {}) => ({
+      action: over.action ?? "probe.adminOnly",
+      argsHash: await argsHash(args),
+      sub: over.sub ?? ADMIN_SUB,
+    });
+    const adminRows = async (t: T) => (await auditRows(t)).filter((r) => r.action === "probe.adminOnly");
+    const spent = (t: T) => t.run((ctx) => ctx.db.query("adminNonces").collect());
+
+    it("an admin mutation without a valid assertion is refused FORBIDDEN and audited; the same call with a minted one passes", async () => {
+      const t = makeProbeT();
+      const users = await seedUsers(t);
+      const logs = captureLogs();
+      const otherKey = await mintAssertion("o".repeat(64), await claim({ conflict: false }), Date.now());
+      const expired = await mintAssertion(ASSERTION_KEY, await claim({ conflict: false }), Date.now() - 60_001);
+      const cases: [Record<string, unknown>, string][] = [
+        [{ conflict: false }, "assertion_malformed"],
+        [{ conflict: false, assertion: "" }, "assertion_malformed"],
+        [{ conflict: false, assertion: "garbage" }, "assertion_malformed"],
+        [{ conflict: false, assertion: otherKey }, "assertion_bad_signature"],
+        [{ conflict: false, assertion: expired }, "assertion_expired"],
+      ];
+      for (const [args] of cases) expect(await as(t, "admin").mutation(probe.adminOnly, args)).toEqual({ ok: false, code: "FORBIDDEN" });
+      expect((await adminRows(t)).map((r) => [r.decision, r.actorId, r.targetType, r.reason])).toEqual(cases.map(([, reason]) => ["deny", users.admin, "unresolved", reason]));
+      expect(logs.filter((l) => l.event === "authz.deny").map((l) => l.reason)).toEqual(cases.map(([, reason]) => reason));
+      expect(await spent(t)).toEqual([]); // a refused assertion spends no nonce
+      // Neither the token nor the key reaches an audit row or a log line.
+      const recorded = JSON.stringify([await auditRows(t), logs]);
+      for (const secret of [otherKey, expired, otherKey.split(".")[1], expired.split(".")[0], ASSERTION_KEY]) expect(recorded).not.toContain(secret);
+
+      const good = await mintedAs("admin", "probe.adminOnly", { conflict: false });
+      expect(await as(t, "admin").mutation(probe.adminOnly, good)).toEqual({ ok: true, data: { role: "admin" } });
+      expect((await spent(t)).map((n) => n.exp)).toEqual([expect.any(Number)]);
+      expect(JSON.stringify([await auditRows(t), logs])).not.toContain(good.assertion);
+    });
+
+    it("an unset or empty ADMIN_ASSERTION_KEY fails closed: a correctly minted assertion is refused, and the missing key is logged", async () => {
+      const t = makeProbeT();
+      const users = await seedUsers(t);
+      const logs = captureLogs();
+      for (const key of ["", undefined]) {
+        vi.stubEnv("ADMIN_ASSERTION_KEY", key);
+        expect(await as(t, "admin").mutation(probe.adminOnly, await mintedAs("admin", "probe.adminOnly", { conflict: false }))).toEqual({ ok: false, code: "FORBIDDEN" });
+      }
+      expect((await adminRows(t)).map((r) => [r.actorId, r.reason])).toEqual([
+        [users.admin, "assertion_bad_signature"],
+        [users.admin, "assertion_bad_signature"],
+      ]);
+      expect(logs.filter((l) => l.event === "admin.assertion_key_missing").map((l) => [l._method, l.fn])).toEqual([
+        ["error", "probe.adminOnly"],
+        ["error", "probe.adminOnly"],
+      ]);
+      expect(await spent(t)).toEqual([]);
+    });
+
+    it("a replayed assertion is refused assertion_replayed, also once check has refused its first use", async () => {
+      const t = makeProbeT();
+      const users = await seedUsers(t);
+      const once = await mintedAs("admin", "probe.adminOnly", { conflict: false });
+      expect(await as(t, "admin").mutation(probe.adminOnly, once)).toMatchObject({ ok: true });
+      expect(await as(t, "admin").mutation(probe.adminOnly, once)).toEqual({ ok: false, code: "FORBIDDEN" });
+      const denied = await mintedAs("admin", "probe.adminOnly", { conflict: true });
+      expect(await as(t, "admin").mutation(probe.adminOnly, denied)).toEqual({ ok: false, code: "CONFLICT" }); // spends it
+      expect(await as(t, "admin").mutation(probe.adminOnly, denied)).toEqual({ ok: false, code: "FORBIDDEN" });
+      expect((await adminRows(t)).map((r) => [r.decision, r.actorId, r.reason])).toEqual([
+        ["allow", users.admin, undefined],
+        ["deny", users.admin, "assertion_replayed"],
+        ["deny", users.admin, "probe conflict"],
+        ["deny", users.admin, "assertion_replayed"],
+      ]);
+      expect(await spent(t)).toHaveLength(2);
+    });
+
+    it("an assertion for another target, action or admin is refused mismatch, and spends no nonce", async () => {
+      const t = makeProbeT();
+      const users = await seedUsers(t);
+      await t.run((ctx) => ctx.db.patch(users.other, { role: "admin" })); // a second admin
+      const args = { conflict: false };
+      const forTarget = await mintAssertion(ASSERTION_KEY, await claim({ conflict: true }), Date.now()); // other args
+      const forAction = await mintAssertion(ASSERTION_KEY, await claim(args, { action: "admin.users.suspend" }), Date.now());
+      const forAdmin = await mintAssertion(ASSERTION_KEY, await claim(args, { sub: IDENTITIES.other.subject }), Date.now());
+      for (const assertion of [forTarget, forAction, forAdmin]) {
+        expect(await as(t, "admin").mutation(probe.adminOnly, { ...args, assertion })).toEqual({ ok: false, code: "FORBIDDEN" });
+      }
+      expect((await adminRows(t)).map((r) => [r.actorId, r.reason])).toEqual(Array(3).fill([users.admin, "assertion_mismatch"]));
+      expect(await spent(t)).toEqual([]);
+      // Control: the second admin's own assertion passes for them.
+      expect(await as(t, "other").mutation(probe.adminOnly, { ...args, assertion: forAdmin })).toMatchObject({ ok: true });
+    });
+
+    it("is checked after assertAdmin, before check: a non-admin is refused for the role, an admin's bad assertion before check runs", async () => {
+      const t = makeProbeT();
+      await seedUsers(t);
+      expect(await as(t, "owner").mutation(probe.adminOnly, await mintedAs("owner", "probe.adminOnly", { conflict: false }))).toEqual({ ok: false, code: "FORBIDDEN" });
+      expect(await as(t, "admin").mutation(probe.adminOnly, { conflict: true, assertion: "garbage" })).toEqual({ ok: false, code: "FORBIDDEN" }); // not CONFLICT
+      expect((await adminRows(t)).map((r) => r.reason)).toEqual(["admin role required", "assertion_malformed"]);
+    });
   });
 
   const toolRow = (owner: unknown) => ({ ownerId: owner as never, name: "n", category: "other" as const, condition: "good" as const, description: "d", createdAt: 1, updatedAt: 1 });

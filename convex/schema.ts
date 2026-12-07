@@ -148,6 +148,14 @@ export default defineSchema({
     cursor: v.union(v.string(), v.null()), // null: start from the beginning
   }).index("by_name", ["name"]),
 
+  // Spent admin assertion nonces (lib/functions.ts spendAssertion), kept until their assertion's exp has passed.
+  adminNonces: defineTable({
+    nonce: v.string(),
+    exp: v.number(),
+  })
+    .index("by_nonce", ["nonce"])
+    .index("by_exp", ["exp"]),
+
   usedNonces: defineTable({
     nonce: v.string(),
     expiresAt: v.number(),

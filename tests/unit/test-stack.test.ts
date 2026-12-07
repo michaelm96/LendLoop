@@ -6,7 +6,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, s
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { TEST_STACK, envLocalProblem, loadTestStack, privateOutputDirs, sharedFromEnvLocal, testStackDown, testStackProblem } from "../test-stack";
+import { TEST_STACK, envLocalProblem, loadTestStack, privateOutputDirs, sharedFromEnvLocal, testStackAssertionKey, testStackDown, testStackProblem } from "../test-stack";
 
 const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const BASE = read("docker-compose.yml");
@@ -224,6 +224,27 @@ describe("the guard refuses a checkout with a root .env (15.2.5)", () => {
       process.chdir(cwd);
       rmSync(d, { recursive: true, force: true });
     }
+  });
+});
+
+describe("the E2E server's ADMIN_ASSERTION_KEY (7.4.2)", () => {
+  it("is the test stack's own, from secrets-test/compose.env, handed to Playwright's server only; a missing or malformed one refuses, printing no value", () => {
+    const cwd = process.cwd();
+    const d = mkdtempSync(join(tmpdir(), "lendloop-assertion-key-"));
+    try {
+      process.chdir(d);
+      expect(() => testStackAssertionKey()).toThrow(/^refusing to run: secrets-test\/compose\.env has no ADMIN_ASSERTION_KEY; run scripts\/test-stack\.sh up/);
+      mkdirSync("secrets-test");
+      writeFileSync(TEST_STACK.envFile, "INSTANCE_NAME=lendloop\nADMIN_ASSERTION_KEY=value-do-not-print\n");
+      expect(() => testStackAssertionKey()).toThrow(/has no ADMIN_ASSERTION_KEY/);
+      expect(() => testStackAssertionKey()).not.toThrow(/value-do-not-print/);
+      writeFileSync(TEST_STACK.envFile, `INSTANCE_NAME=lendloop\nADMIN_ASSERTION_KEY=${"ab".repeat(32)}\n`);
+      expect(testStackAssertionKey()).toBe("ab".repeat(32));
+    } finally {
+      process.chdir(cwd);
+      rmSync(d, { recursive: true, force: true });
+    }
+    expect(read("playwright.config.ts")).toMatch(/webServer: imageUrl \? undefined : \{[\s\S]*env: \{ \.\.\.\(process\.env as Record<string, string>\), NEXT_DIST_DIR: TEST_STACK\.distDir, ADMIN_ASSERTION_KEY: testStackAssertionKey\(\) \}/);
   });
 });
 

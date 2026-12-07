@@ -144,6 +144,9 @@ const COMPOSE_ENV = [
 ].join("\n");
 const KEYS = [`LENDLOOP_C2N_KEY=${HEX("a")}`, `LENDLOOP_N2C_KEY=${HEX("b")}`, "LENDLOOP_C2N_KEY_ID=c2n-1", "LENDLOOP_N2C_KEY_ID=n2c-1"].join("\n");
 const ADMIN = "CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\nCONVEX_SELF_HOSTED_ADMIN_KEY=made-up-admin-key\n";
+// The admin assertion key (7.4.2) in the Next server's env file: .env.local on the dev stack, compose.env on the test stack.
+const AKEY = (c: string) => `ADMIN_ASSERTION_KEY=${HEX(c)}`;
+const ENV_LOCAL = `CLERK_SECRET_KEY=sk_test_x\n${AKEY("c")}\n`;
 
 describe("no compose secret or admin key in any file Next.js loads (13.3.2, 15.2.5)", () => {
   it("no compose secret name appears in any file Next.js loads", () => {
@@ -181,7 +184,12 @@ describe("scripts/gen-secrets.sh on the split layout", () => {
     expect(lines(join(d, "secrets/compose.env")).map((l) => l.split("=")[0])).toEqual([...COMPOSE_NAMES, "LENDLOOP_C6_LAYOUT", "LENDLOOP_SECRET_FILES"]);
     // The URL of the dev Convex, and an empty key for the operator to fill in (README §2); the CLI refuses it until then.
     expect(readFileSync(join(d, "secrets/convex-admin.env"), "utf8")).toBe("CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\nCONVEX_SELF_HOSTED_ADMIN_KEY=\n");
-    expect(readFileSync(join(d, ".env.local"), "utf8")).toBe(read(".env.local.example"));
+    // The example, with a fresh ADMIN_ASSERTION_KEY in place of its empty line.
+    const local = readFileSync(join(d, ".env.local"), "utf8");
+    const key = /^ADMIN_ASSERTION_KEY=([0-9a-f]{64})$/m.exec(local)?.[1];
+    expect(key).toBeDefined();
+    expect(local).toBe(read(".env.local.example").replace(/^ADMIN_ASSERTION_KEY=\n/m, "") + `ADMIN_ASSERTION_KEY=${key}\n`);
+    expect(r.out).not.toContain(key!);
     expect(existsSync(join(d, ".env"))).toBe(false);
     for (const l of lines(join(d, "secrets/compose.env")).slice(1, -2)) expect(r.out).not.toContain(l.slice(l.indexOf("=") + 1));
     const again = run(d, "gen-secrets.sh");
@@ -248,7 +256,7 @@ describe("scripts/gen-secrets.sh on the split layout", () => {
 });
 
 describe("the HMAC keys leave the host once setup has installed them (11.1.1)", () => {
-  const dev = () => repo({ "secrets/compose.env": [`${COMPOSE_ENV}\n${KEYS}\n`, 0o600], "secrets/convex-admin.env": [ADMIN, 0o600] });
+  const dev = () => repo({ "secrets/compose.env": [`${COMPOSE_ENV}\n${KEYS}\n`, 0o600], "secrets/convex-admin.env": [ADMIN, 0o600], ".env.local": [ENV_LOCAL, 0o600] });
 
   it("setup-automation removes the HMAC keys from the host after installing them on the dev stack, and keeps them on the test stack", () => {
     const d = dev();
@@ -259,11 +267,11 @@ describe("the HMAC keys leave the host once setup has installed them (11.1.1)", 
     expect(mode(join(d, "secrets/compose.env"))).toBe(0o600);
     expect(r.out).not.toContain(HEX("a"));
 
-    const t = repo({ "secrets-test/compose.env": [`${COMPOSE_ENV}\n${KEYS}\n`, 0o600], "secrets-test/convex-admin.env": [ADMIN.replace("3210", "13210"), 0o600] });
+    const t = repo({ "secrets-test/compose.env": [`${COMPOSE_ENV}\n${AKEY("d")}\n${KEYS}\n`, 0o600], "secrets-test/convex-admin.env": [ADMIN.replace("3210", "13210"), 0o600] });
     const kept = run(t, "setup-automation.sh", [], { LENDLOOP_ENV_FILE: "secrets-test/compose.env", LENDLOOP_SECRETS_DIR: "secrets-test", LENDLOOP_KEEP_HMAC_KEYS: "1" });
     expect(kept.status).toBe(0);
     expect(installed(t)).toEqual({ c2n: HEX("a"), n2c: HEX("b"), n8nC2n: HEX("a"), n8nN2c: HEX("b") });
-    expect(readFileSync(join(t, "secrets-test/compose.env"), "utf8")).toBe(`${COMPOSE_ENV}\n${KEYS}\n`); // the integration helpers sign with them
+    expect(readFileSync(join(t, "secrets-test/compose.env"), "utf8")).toBe(`${COMPOSE_ENV}\n${AKEY("d")}\n${KEYS}\n`); // the integration helpers sign with them
     expect(lines(join(t, "npx-env.txt"))[0]).toBe("url=http://127.0.0.1:13210 key=made-up-admin-key"); // the test stack's Convex
   });
 
@@ -335,6 +343,73 @@ describe("the HMAC keys leave the host once setup has installed them (11.1.1)", 
     const r = run(d, "setup-automation.sh", [], { LENDLOOP_ENV_FILE: ".env.test" });
     expect(r.status).toBe(2);
     expect(r.calls).toEqual([]);
+  });
+});
+
+describe("ADMIN_ASSERTION_KEY (7.4.2): in the Next server's env file and the Convex env, never NEXT_PUBLIC_", () => {
+  const stack = (local?: string) =>
+    repo({ "secrets/compose.env": [`${COMPOSE_ENV}\n${KEYS}\n`, 0o600], "secrets/convex-admin.env": [ADMIN, 0o600], ...(local === undefined ? {} : { ".env.local": [local, 0o600] as [string, number] }) });
+  const keyIn = (path: string) => /^ADMIN_ASSERTION_KEY=([0-9a-f]{64})$/m.exec(readFileSync(path, "utf8"))?.[1];
+
+  it("setup-automation installs the dev stack's key from .env.local in the Convex env, on stdin, and leaves it in .env.local", () => {
+    const d = stack(ENV_LOCAL);
+    const r = run(d, "setup-automation.sh");
+    expect(r.status, r.stderr).toBe(0);
+    expect(lines(join(d, "convex-env.txt"))).toContain(AKEY("c"));
+    expect(r.calls).toContain("npx convex env set ADMIN_ASSERTION_KEY"); // the value never in argv
+    expect(r.out).not.toContain(HEX("c"));
+    expect(readFileSync(join(d, ".env.local"), "utf8")).toBe(ENV_LOCAL);
+    expect(readFileSync(join(d, "secrets/compose.env"), "utf8")).not.toContain("ADMIN_ASSERTION_KEY");
+  });
+
+  it.each([
+    ["no .env.local", undefined],
+    ["no key in .env.local", "CLERK_SECRET_KEY=sk_test_x\n"],
+    ["an empty key", "ADMIN_ASSERTION_KEY=\n"],
+    ["a key that is not 64 lowercase hex", `ADMIN_ASSERTION_KEY=${"C".repeat(64)}\n`],
+  ])("setup-automation refuses with %s, before any Convex call, naming gen-secrets.sh --add-missing", (_what, local) => {
+    const d = stack(local);
+    const r = run(d, "setup-automation.sh");
+    expect(r.status).toBe(1);
+    expect(r.stderr).toContain(".env.local has no ADMIN_ASSERTION_KEY of 64 lowercase hex: run bash scripts/gen-secrets.sh --add-missing");
+    expect(r.calls.filter((c) => c.startsWith("npx"))).toEqual([]);
+    expect(readFileSync(join(d, "secrets/compose.env"), "utf8")).toBe(`${COMPOSE_ENV}\n${KEYS}\n`);
+  });
+
+  it("gen-secrets --add-missing adds a key to an existing .env.local that lacks one or holds an empty or malformed one, keeps the rest, and keeps a good key", () => {
+    // A split dev stack set up before the key existed (the owner's): every own key, the layout markers.
+    const old = ["INSTANCE_NAME=lendloop", `INSTANCE_SECRET=${HEX("1")}`, `N8N_ENCRYPTION_KEY=${HEX("2")}`, `N8N_RUNNERS_AUTH_TOKEN=${HEX("3")}`, `POSTGRES_PASSWORD=${HEX("4")}`, `POSTGRES_SUPERUSER_PASSWORD=${HEX("5")}`, "LENDLOOP_C6_LAYOUT=c6", "LENDLOOP_SECRET_FILES=c6b"];
+    for (const before of ["CLERK_SECRET_KEY=sk_test_x\n", "CLERK_SECRET_KEY=sk_test_x\nADMIN_ASSERTION_KEY=\n", "export ADMIN_ASSERTION_KEY=short\nCLERK_SECRET_KEY=sk_test_x\n"]) {
+      const d = repo({ "secrets/compose.env": [`${old.join("\n")}\n`, 0o600], ".env.local": [before, 0o600] });
+      const r = run(d, "gen-secrets.sh", ["--add-missing"]);
+      expect(r.status, r.stderr).toBe(0);
+      const key = keyIn(join(d, ".env.local"));
+      expect(key).toBeDefined();
+      expect(readFileSync(join(d, ".env.local"), "utf8")).toBe(`CLERK_SECRET_KEY=sk_test_x\nADMIN_ASSERTION_KEY=${key}\n`);
+      expect(mode(join(d, ".env.local"))).toBe(0o600);
+      expect(r.out).not.toContain(key!);
+      expect(readFileSync(join(d, "secrets/compose.env"), "utf8")).not.toContain("ADMIN_ASSERTION_KEY"); // the dev key lives in .env.local only
+      expect(run(d, "gen-secrets.sh", ["--add-missing"]).status).toBe(0);
+      expect(keyIn(join(d, ".env.local"))).toBe(key); // a second run keeps it
+    }
+  });
+
+  it("on the test layout gen-secrets puts the key in secrets-test/compose.env, not .env.local", () => {
+    const d = repo({ ".env.local": [ENV_LOCAL, 0o600] });
+    const r = run(d, "gen-secrets.sh", [], { LENDLOOP_SECRETS_DIR: "secrets-test", LENDLOOP_ENV_FILE: "secrets-test/compose.env" });
+    expect(r.status, r.stderr).toBe(0);
+    expect(keyIn(join(d, "secrets-test/compose.env"))).toMatch(/^[0-9a-f]{64}$/);
+    expect(keyIn(join(d, "secrets-test/compose.env"))).not.toBe(HEX("c"));
+    expect(readFileSync(join(d, ".env.local"), "utf8")).toBe(ENV_LOCAL);
+  });
+
+  it("no NEXT_PUBLIC_ name carries it, and in the app only the server-only minting module reads it", () => {
+    const tracked = execFileSync("git", ["ls-files", "-co", "--exclude-standard"], { cwd: REPO, encoding: "utf8" }).split("\n").filter((f) => f && existsSync(new URL(f, REPO)) && !f.startsWith("node_modules/"));
+    const texts = tracked.filter((f) => /\.(ts|tsx|js|mjs|json|ya?ml|sh|md|example)$/.test(f) || f.startsWith(".env")).map((f) => [f, read(f)] as const);
+    expect(texts.filter(([, t]) => /NEXT_PUBLIC_\w*ASSERTION/.test(t)).map(([f]) => f)).toEqual([]);
+    const readers = texts.filter(([f, t]) => /^(app|components|lib)\//.test(f) && /ADMIN_ASSERTION_KEY/.test(t)).map(([f]) => f);
+    expect(readers).toEqual(["app/(signed-in)/admin/assert.ts"]);
+    expect(read("app/(signed-in)/admin/assert.ts")).toMatch(/^import "server-only";/m);
   });
 });
 
@@ -579,15 +654,20 @@ describe("scripts/test-stack.sh up (U1): every call goes to the test stack, and 
     const targets = lines(join(d, "compose-env.txt"));
     expect(targets.length).toBeGreaterThan(5);
     expect(new Set(targets)).toEqual(new Set([`${TEST_STACK.project} ${TEST_STACK.composeFile} ${TEST_STACK.envFile}`]));
-    // Every Convex CLI call (the issuer, the deploy, setup's five values) to the test Convex, with its own admin key.
+    // Every Convex CLI call (the issuer, the deploy, setup's six values) to the test Convex, with its own admin key.
     const handed = lines(join(d, "npx-env.txt"));
-    expect(handed.length).toBe(7);
+    expect(handed.length).toBe(8);
     expect(new Set(handed)).toEqual(new Set(["url=http://127.0.0.1:13210 key=made-up-test-admin-key"]));
     expect(r.calls.filter((c) => c.startsWith("npx"))).toEqual([
       "npx convex env set CLERK_JWT_ISSUER_DOMAIN",
       "npx convex deploy -y",
-      ...["N8N_WEBHOOK_BASE_URL", "LENDLOOP_C2N_KEY", "LENDLOOP_N2C_KEY", "LENDLOOP_C2N_KEY_ID", "LENDLOOP_N2C_KEY_ID"].map((n) => `npx convex env set ${n}`),
+      ...["N8N_WEBHOOK_BASE_URL", "LENDLOOP_C2N_KEY", "LENDLOOP_N2C_KEY", "LENDLOOP_C2N_KEY_ID", "LENDLOOP_N2C_KEY_ID", "ADMIN_ASSERTION_KEY"].map((n) => `npx convex env set ${n}`),
     ]);
+    // The test stack's own admin assertion key: in its compose.env (the E2E server's), the same in its Convex, never in .env.local.
+    const testKey = /^ADMIN_ASSERTION_KEY=([0-9a-f]{64})$/m.exec(readFileSync(join(d, TEST_STACK.envFile), "utf8"))?.[1];
+    expect(testKey).toBeDefined();
+    expect(lines(join(d, "convex-env.txt"))).toContain(`ADMIN_ASSERTION_KEY=${testKey}`);
+    expect(readFileSync(join(d, ".env.local"), "utf8")).toBe(LOCAL);
     expect(lines(join(d, "convex-env.txt"))[0]).toBe(`CLERK_JWT_ISSUER_DOMAIN=https://${HOST}`);
     // What every test process loads: the guard passes it (test ports, project lendloop-test, LENDLOOP_SECRETS_DIR=secrets-test).
     const envTest = parseEnv(readFileSync(join(d, TEST_STACK.envLocal), "utf8"));

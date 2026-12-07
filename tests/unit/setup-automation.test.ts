@@ -54,6 +54,7 @@ function run(mode: Mode) {
   mkdirSync(join(dir, "secrets"), { mode: 0o700 });
   writeFileSync(join(dir, "secrets", "compose.env"), `${env.join("\n")}\n`, { mode: 0o600 });
   writeFileSync(join(dir, "secrets", "convex-admin.env"), "CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\nCONVEX_SELF_HOSTED_ADMIN_KEY=made-up\n", { mode: 0o600 });
+  writeFileSync(join(dir, ".env.local"), `ADMIN_ASSERTION_KEY=${"c".repeat(64)}\n`, { mode: 0o600 }); // the Next server's, which setup installs in Convex
   for (const [name, body] of Object.entries(STUBS)) {
     writeFileSync(join(dir, "bin", name), body);
     chmodSync(join(dir, "bin", name), 0o755);

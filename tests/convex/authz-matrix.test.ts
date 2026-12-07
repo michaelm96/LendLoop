@@ -35,6 +35,17 @@ describe.each(MATRIX)("$fn", (row) => {
   });
 });
 
+// The pseudo-role: the admin, sending no assertion (7.4.2). The deny is audited like any other.
+describe.each(MATRIX.filter((r) => r.adminNoAssertion !== undefined))("$fn: admin without an assertion", (row) => {
+  it(`is ${row.adminNoAssertion}, audited assertion_malformed`, async () => {
+    const t = makeT();
+    const fx = { users: await seedUsers(t) };
+    expect(await row.invoke(t, "admin", fx, false)).toEqual({ ok: false, code: row.adminNoAssertion!.slice("deny:".length) });
+    const rows = await t.run((ctx) => ctx.db.query("auditEvents").collect());
+    expect(rows.at(-1)).toMatchObject({ actorId: fx.users.admin, decision: "deny", reason: "assertion_malformed" });
+  });
+});
+
 it("docs/security/authorization.md is generated from the matrix", () => {
   const doc = renderAuthzDoc(MATRIX, OPERATOR_FUNCTIONS, SYSTEM_FUNCTIONS, HTTP_ROUTES);
   if (process.env.UPDATE_DOCS === "1") {
@@ -136,6 +147,11 @@ describe("matrix completeness", () => {
     // This line is the compile-time one: tsc fails if `internal` ever appears in the public api.
     // @ts-expect-error internal/admin is internal, so the public api has no `internal` module
     expect(api.internal).toBeDefined();
+  });
+  it("exactly the adminMutation functions have an admin-without-an-assertion column", () => {
+    const admins = ids(tagged.filter((f) => f.kind === "adminMutation"));
+    expect(admins).toContain("admin.suspendUser"); // not vacuous
+    expect(MATRIX.filter((r) => r.adminNoAssertion !== undefined).map((r) => r.fn).sort()).toEqual(admins);
   });
   it("identityMutation is used only by users.ensure and users.endSession", () => {
     expect(tagged.filter((f) => f.kind === "identityMutation").map((f) => f.id).sort()).toEqual(["users.endSession", "users.ensure"]);

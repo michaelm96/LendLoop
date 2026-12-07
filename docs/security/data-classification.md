@@ -56,7 +56,7 @@ No privacy regulation is named for LendLoop in the spec or the posting, so none 
 | `reminders.*` | Internal | The operator. | Nobody. | 90 days. |
 | `automationEvents.*` (`detail` is categorical) | Internal | Parties see three activity kinds; admins the failure kinds. | Nobody. | 90 days. |
 | `auditEvents.*` | Internal, but `reason` is Personal when it is an admin's free text | The operator. | Nobody. | 365 days. |
-| `retentionCursors.*`, `usedNonces.*` | Internal | The operator. | Nobody. | Cursors kept; nonces purged once expired. |
+| `retentionCursors.*`, `usedNonces.*`, `adminNonces.*` (spent admin assertion nonces and their `exp`) | Internal | The operator. | Nobody. | Cursors kept; nonces purged once expired (`convex/retention.ts#only adminNonces with exp < now go`). |
 | The rate limiter's tables (`@convex-dev/rate-limiter`, not in `convex/schema.ts`) | Internal: keys are `users._id`, the Clerk subject for `users.ensure`, and one global key (`convex/lib/limits.ts#keyed by users._id`) | The operator. | Nobody. | Refilled per window; not deleted. |
 | Convex's scheduled-function records | Internal: arguments are ids, step names and counts | The operator. | Nobody. | 7 days after completion (`SCHEDULED_JOB_RETENTION`'s default, at the image revision below). |
 | Convex's document history | Every earlier version of every row above | The backend (point-in-time reads); the operator. | Nobody. | At least 14 days (below). |

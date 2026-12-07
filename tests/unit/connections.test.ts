@@ -135,7 +135,7 @@ const PINS: Record<string, () => string> = {
   "retention.run | Deletions per table per pass": () => `at most ${RETENTION.perTable}`,
   "retention.run | Passes per step per run": () => `at most ${RETENTION.maxPasses}`,
   "retention.run | Anonymizations a run": () => `at most ${RETENTION.anonymizations}`,
-  "retention.purgeNonces | Nonces deleted a run": () => `at most ${n(RETENTION.nonces)}`,
+  "retention.purgeNonces | Nonces deleted a run": () => `at most ${n(RETENTION.nonces)} of each kind (n8n and admin assertion)`,
   "admin.health | Rows counted per status": () => `at most ${n(constIn("convex/lib/dto.ts", "HEALTH_COUNT_CAP"))}`,
   "Loan activity (convex/lib/dto.ts) | Events read per loan": () => `at most ${constIn("convex/lib/dto.ts", "ACTIVITY_SCAN")}`,
 };

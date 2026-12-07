@@ -120,6 +120,15 @@ export function testStackDown(env: Env): string | null {
   return down === "" ? null : `the test stack does not answer at ${down}; ${UP}`;
 }
 
+// The E2E server's ADMIN_ASSERTION_KEY: the test stack's own, from its compose.env, where scripts/test-stack.sh up made it
+// and installed it in the test Convex. Handed to the server Playwright starts, so it wins over any dev key in .env.local,
+// which Next.js would load otherwise; never put in this process's environment. Never printed.
+export function testStackAssertionKey(): string {
+  const key = existsSync(TEST_STACK.envFile) ? parseEnv(readFileSync(TEST_STACK.envFile, "utf8")).ADMIN_ASSERTION_KEY : undefined;
+  if (key === undefined || !/^[0-9a-f]{64}$/.test(key)) throw new Error(`refusing to run: ${TEST_STACK.envFile} has no ADMIN_ASSERTION_KEY; ${UP}`);
+  return key;
+}
+
 // For the global setups: the test stack answers, and which URLs this run uses (URLs only, for the run log).
 export async function assertTestStackUp(suite: string): Promise<void> {
   const convex = process.env.CONVEX_SELF_HOSTED_URL!;

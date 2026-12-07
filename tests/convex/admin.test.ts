@@ -1,12 +1,13 @@
 // Admin moderation (spec §4 roles, §4.5, §4.8) and operator commands (§4.9, §6.8).
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { anyApi } from "convex/server";
 import { ConvexError } from "convex/values";
 import { api, internal } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import type { NotificationKind } from "../../convex/schema";
 import { addDays } from "../../convex/lib/dates";
 import * as operatorModule from "../../convex/internal/admin";
-import { IDENTITIES, auditRows, caller, makeT, seedUsers, type T } from "./setup";
+import { IDENTITIES, auditRows, caller, makeT, minted, seedUsers, type T } from "./setup";
 
 // Freeze only Date so "today" is deterministic; convex-test still needs real setTimeout.
 beforeEach(() => {
@@ -34,6 +35,13 @@ const PEOPLE = {
 type P = keyof typeof PEOPLE;
 type Ids = Record<P, Id<"users">>;
 const act = (t: T, p: P) => t.withIdentity(PEOPLE[p]);
+// Admin mutations take a server-minted assertion (convex/lib/assertion.ts). Every call below carries a valid one for its
+// caller, for exactly its args, as the Next server mints it, so the rules under test decide. The assertion's own rules
+// are in "the admin assertion" below and in wrappers.test.ts.
+const ACTION = { removeListing: "admin.tools.remove", setTrustedLender: "admin.users.setTrusted", suspendUser: "admin.users.suspend", unsuspendUser: "admin.users.unsuspend" } as const;
+// The same person signing in again: a new Clerk session (sid), which a suspension, having ended their sessions, never saw.
+const again = (t: T, p: P) => t.withIdentity({ ...PEOPLE[p], sid: `${PEOPLE[p].sid}_again` });
+const signed = <A extends Record<string, unknown>>(p: P, fn: keyof typeof ACTION, args: A) => minted(PEOPLE[p].subject, ACTION[fn], args);
 
 const idBySubject = (t: T, subject: string) =>
   t.run(async (ctx) => (await ctx.db.query("users").withIndex("by_clerk_id", (q) => q.eq("clerkUserId", subject)).unique())!._id);
@@ -246,18 +254,18 @@ type Client = ReturnType<typeof caller>;
 type Fx = { ids: Ids; toolId: Id<"tools"> };
 // What a query returns to the admin: the positive control that the grid's admin row really ran the handler.
 const PAGED = expect.objectContaining({ page: expect.any(Array), isDone: expect.any(Boolean), continueCursor: expect.any(String) });
-const ADMIN_FNS: { fn: string; action: string; kind: "query" | "mutation"; shape?: unknown; invoke: (c: Client, fx: Fx) => Promise<unknown> }[] = [
-  { fn: "removeListing", action: "admin.tools.remove", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.removeListing, { toolId: fx.toolId, reason: "spam" }) },
+const ADMIN_FNS: { fn: string; action: string; kind: "query" | "mutation"; shape?: unknown; invoke: (c: Client, fx: Fx, sub: string) => Promise<unknown> }[] = [
+  { fn: "removeListing", action: "admin.tools.remove", kind: "mutation", invoke: async (c, fx, sub) => c.mutation(api.admin.removeListing, await minted(sub, ACTION.removeListing, { toolId: fx.toolId, reason: "spam" })) },
   { fn: "listLoans", action: "admin.loans.list", kind: "query", shape: PAGED, invoke: (c) => c.query(api.admin.listLoans, PAGE) },
   { fn: "listUsers", action: "admin.users.list", kind: "query", shape: PAGED, invoke: (c) => c.query(api.admin.listUsers, PAGE) },
   {
     fn: "setTrustedLender",
     action: "admin.users.setTrusted",
     kind: "mutation",
-    invoke: (c, fx) => c.mutation(api.admin.setTrustedLender, { userId: fx.ids.owner, trusted: true }),
+    invoke: async (c, fx, sub) => c.mutation(api.admin.setTrustedLender, await minted(sub, ACTION.setTrustedLender, { userId: fx.ids.owner, trusted: true })),
   },
-  { fn: "suspendUser", action: "admin.users.suspend", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.suspendUser, { userId: fx.ids.owner, reason: "spam" }) },
-  { fn: "unsuspendUser", action: "admin.users.unsuspend", kind: "mutation", invoke: (c, fx) => c.mutation(api.admin.unsuspendUser, { userId: fx.ids.b2 }) },
+  { fn: "suspendUser", action: "admin.users.suspend", kind: "mutation", invoke: async (c, fx, sub) => c.mutation(api.admin.suspendUser, await minted(sub, ACTION.suspendUser, { userId: fx.ids.owner, reason: "spam" })) },
+  { fn: "unsuspendUser", action: "admin.users.unsuspend", kind: "mutation", invoke: async (c, fx, sub) => c.mutation(api.admin.unsuspendUser, await minted(sub, ACTION.unsuspendUser, { userId: fx.ids.b2 })) },
   { fn: "confirmSuspended", action: "admin.users.confirmSuspended", kind: "query", shape: { clerkUserId: expect.any(String), suspended: true }, invoke: (c, fx) => c.query(api.admin.confirmSuspended, { userId: fx.ids.b2 }) },
   { fn: "automationHealth", action: "admin.automation_health", kind: "query", shape: { pending: expect.any(Number), dead: expect.any(Number), recent: expect.any(Array) }, invoke: (c) => c.query(api.admin.automationHealth, {}) },
 ];
@@ -271,7 +279,7 @@ describe.each(ADMIN_FNS)("admin.$fn by caller", (f) => {
     const toolId = await seedTool(t, ids.owner);
     await seedLoan(t, toolId, ids.other, "requested", 3, 5); // gives the cascades something to close
     const before = { state: await state(t), audit: await auditRows(t) };
-    const p = f.invoke(who === "anonymous" ? t : act(t, AS[who]), { ids, toolId });
+    const p = f.invoke(who === "anonymous" ? t : act(t, AS[who]), { ids, toolId }, who === "anonymous" ? "anonymous" : PEOPLE[AS[who]].subject);
     if (who === "admin") {
       if (f.kind === "mutation") {
         expect(await p).toMatchObject({ ok: true });
@@ -378,7 +386,7 @@ describe("admin.removeListing (spec 4.5)", () => {
   it("non-admin removeListing returns FORBIDDEN with deny audit", async () => {
     const { t, ids } = await setup();
     const toolId = await seedTool(t, ids.owner);
-    expect(await act(t, "owner").mutation(api.admin.removeListing, { toolId, reason: "mine" })).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await act(t, "owner").mutation(api.admin.removeListing, await signed("owner", "removeListing", { toolId, reason: "mine" }))).toEqual({ ok: false, code: "FORBIDDEN" });
     expect(await rowsFor(t, "admin.tools.remove")).toEqual([denyRow(ids.owner, "admin.tools.remove")]);
     expect(await getTool(t, toolId)).not.toHaveProperty("removedAt");
   });
@@ -400,7 +408,7 @@ describe("admin.removeListing (spec 4.5)", () => {
       spareRequested: await seedLoan(t, spare, ids.b2, "requested", 3, 5),
       ladderFuture: await seedLoan(t, ladder, ids.b2, "approved", 1, 2),
     };
-    const res = await act(t, "admin").mutation(api.admin.removeListing, { toolId, reason: "  counterfeit listing  " });
+    const res = await act(t, "admin").mutation(api.admin.removeListing, await signed("admin", "removeListing", { toolId, reason: "  counterfeit listing  " }));
     expect(res).toEqual({ ok: true, data: { declined: 1, cancelled: 1 } });
     expect(await states(t, L)).toEqual({
       requested: ["declined", 2],
@@ -441,7 +449,7 @@ describe("admin.removeListing (spec 4.5)", () => {
     const { t, ids } = await setup();
     const toolId = await seedTool(t, ids.owner);
     const stale = await seedLoan(t, toolId, ids.other, "requested", -3, 1);
-    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId, reason: "spam" })).toEqual({ ok: true, data: { declined: 1, cancelled: 0 } });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, await signed("admin", "removeListing", { toolId, reason: "spam" }))).toEqual({ ok: true, data: { declined: 1, cancelled: 0 } });
     expect(await getLoan(t, stale)).toMatchObject({ status: "declined", version: 2 });
   });
 
@@ -450,7 +458,7 @@ describe("admin.removeListing (spec 4.5)", () => {
     const toolId = await seedTool(t, ids.owner);
     await seedLoan(t, toolId, ids.other, "requested", 3, 5);
     const before = await state(t);
-    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId, reason })).toEqual({ ok: false, code: "INVALID_INPUT" });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, await signed("admin", "removeListing", { toolId, reason }))).toEqual({ ok: false, code: "INVALID_INPUT" });
     expect(await state(t)).toEqual(before);
     expect(await rowsFor(t, "admin.tools.remove")).toEqual([denyRow(ids.admin, "admin.tools.remove")]);
   });
@@ -458,7 +466,7 @@ describe("admin.removeListing (spec 4.5)", () => {
   it.each(GOOD_REASONS)("removeListing reason %s is accepted and stored cleaned", async (_label, reason, stored) => {
     const { t, ids } = await setup();
     const toolId = await seedTool(t, ids.owner);
-    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId, reason })).toEqual({ ok: true, data: { declined: 0, cancelled: 0 } });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, await signed("admin", "removeListing", { toolId, reason }))).toEqual({ ok: true, data: { declined: 0, cancelled: 0 } });
     expect(await getTool(t, toolId)).toMatchObject({ removalReason: stored });
   });
 
@@ -466,14 +474,14 @@ describe("admin.removeListing (spec 4.5)", () => {
     const { t, ids } = await setup();
     const gone = await seedTool(t, ids.owner);
     await t.run((ctx) => ctx.db.delete(gone));
-    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId: gone, reason: "spam" })).toEqual({ ok: false, code: "NOT_FOUND" });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, await signed("admin", "removeListing", { toolId: gone, reason: "spam" }))).toEqual({ ok: false, code: "NOT_FOUND" });
 
     const toolId = await seedTool(t, ids.owner);
-    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId, reason: "first" })).toMatchObject({ ok: true });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, await signed("admin", "removeListing", { toolId, reason: "first" }))).toMatchObject({ ok: true });
     const first = await getTool(t, toolId);
     await seedLoan(t, toolId, ids.other, "requested", 3, 5); // would be declined by a second cascade
     const before = await state(t);
-    expect(await act(t, "admin2").mutation(api.admin.removeListing, { toolId, reason: "second" })).toEqual({ ok: false, code: "CONFLICT" });
+    expect(await act(t, "admin2").mutation(api.admin.removeListing, await signed("admin2", "removeListing", { toolId, reason: "second" }))).toEqual({ ok: false, code: "CONFLICT" });
     expect(await state(t)).toEqual(before);
     expect(await getTool(t, toolId)).toEqual(first);
     expect(await rowsFor(t, "loans.cascade_tool_removed")).toEqual([]);
@@ -483,7 +491,7 @@ describe("admin.removeListing (spec 4.5)", () => {
     const { t, ids } = await setup();
     const toolId = await seedTool(t, ids.sus);
     await patchUser(t, ids.sus, suspension(ids.admin));
-    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId, reason: "spam" })).toMatchObject({ ok: true });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, await signed("admin", "removeListing", { toolId, reason: "spam" }))).toMatchObject({ ok: true });
     expect(await getTool(t, toolId)).toMatchObject({ removedBy: ids.admin });
   });
 });
@@ -753,9 +761,9 @@ describe("admin.setTrustedLender (spec 4 item 4)", () => {
     await seedTool(t, ids.owner, { name: "Drill" });
     const badge = async () => (await act(t, "other").query(api.tools.browse, PAGE)).page.map((c) => c.owner.trustedLender);
     expect(await badge()).toEqual([false]);
-    expect(await act(t, "admin").mutation(api.admin.setTrustedLender, { userId: ids.owner, trusted: true })).toEqual({ ok: true, data: null });
+    expect(await act(t, "admin").mutation(api.admin.setTrustedLender, await signed("admin", "setTrustedLender", { userId: ids.owner, trusted: true }))).toEqual({ ok: true, data: null });
     expect(await badge()).toEqual([true]);
-    expect(await act(t, "admin").mutation(api.admin.setTrustedLender, { userId: ids.owner, trusted: false })).toEqual({ ok: true, data: null });
+    expect(await act(t, "admin").mutation(api.admin.setTrustedLender, await signed("admin", "setTrustedLender", { userId: ids.owner, trusted: false }))).toEqual({ ok: true, data: null });
     expect(await badge()).toEqual([false]);
     expect(await rowsFor(t, "admin.users.setTrusted")).toEqual([
       allowRow(ids.admin, "admin.users.setTrusted", "users", ids.owner, "trustedLender true"),
@@ -765,21 +773,21 @@ describe("admin.setTrustedLender (spec 4 item 4)", () => {
 
   it("the badge grants no permission", async () => {
     const { t, ids } = await setup();
-    await act(t, "admin").mutation(api.admin.setTrustedLender, { userId: ids.owner, trusted: true });
+    await act(t, "admin").mutation(api.admin.setTrustedLender, await signed("admin", "setTrustedLender", { userId: ids.owner, trusted: true }));
     expect(await getUser(t, ids.owner)).toMatchObject({ role: "user", trustedLender: true });
     expect(await convexCode(act(t, "owner").query(api.admin.listLoans, PAGE))).toEqual({ code: "FORBIDDEN" });
   });
 
   it("a missing user is NOT_FOUND", async () => {
     const { t } = await setup();
-    expect(await act(t, "admin").mutation(api.admin.setTrustedLender, { userId: await goneUser(t), trusted: true })).toEqual({ ok: false, code: "NOT_FOUND" });
+    expect(await act(t, "admin").mutation(api.admin.setTrustedLender, await signed("admin", "setTrustedLender", { userId: await goneUser(t), trusted: true }))).toEqual({ ok: false, code: "NOT_FOUND" });
   });
 });
 
 // ---------------------------------------------------------------------------------------------------------------
 describe("admin suspension (spec 4.8)", () => {
-  const suspend = (t: T, by: P, userId: Id<"users">, reason = "spam") => act(t, by).mutation(api.admin.suspendUser, { userId, reason });
-  const unsuspend = (t: T, by: P, userId: Id<"users">) => act(t, by).mutation(api.admin.unsuspendUser, { userId });
+  const suspend = async (t: T, by: P, userId: Id<"users">, reason = "spam") => act(t, by).mutation(api.admin.suspendUser, await signed(by, "suspendUser", { userId, reason }));
+  const unsuspend = async (t: T, by: P, userId: Id<"users">) => act(t, by).mutation(api.admin.unsuspendUser, await signed(by, "unsuspendUser", { userId }));
   const lastDenyReason = async (t: T, action: string) => (await rowsFor(t, action)).at(-1)!.reason;
 
   it("suspendUser on self returns FORBIDDEN", async () => {
@@ -890,9 +898,11 @@ describe("admin suspension (spec 4.8)", () => {
     const { t, ids } = await setup();
     expect(await act(t, "owner").mutation(api.tools.create, TOOL)).toMatchObject({ ok: true });
     await suspend(t, "admin", ids.owner);
-    expect(await act(t, "owner").mutation(api.tools.create, TOOL)).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
+    // The session they had is ended (UNAUTHENTICATED, logged only); a new sign-in meets the suspension.
+    expect(await act(t, "owner").mutation(api.tools.create, TOOL)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    expect(await again(t, "owner").mutation(api.tools.create, TOOL)).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
     expect((await rowsFor(t, "tools.create")).at(-1)).toEqual(denyRow(ids.owner, "tools.create"));
-    expect(await convexCode(act(t, "owner").query(api.users.me, {}))).toEqual({ code: "ACCOUNT_SUSPENDED" });
+    expect(await convexCode(again(t, "owner").query(api.users.me, {}))).toEqual({ code: "ACCOUNT_SUSPENDED" });
   });
 
   it("unsuspendUser restores access and listings", async () => {
@@ -908,7 +918,7 @@ describe("admin suspension (spec 4.8)", () => {
     // Cancelled loans stay cancelled: no loan moved and nobody was notified again.
     expect(await states(t, m.loans)).toEqual(whileSuspended.loans);
     expect(await outbox(t)).toEqual(whileSuspended.outbox);
-    expect(await act(t, "owner").mutation(api.tools.create, TOOL)).toMatchObject({ ok: true });
+    expect(await again(t, "owner").mutation(api.tools.create, TOOL)).toMatchObject({ ok: true }); // signed in again: the old session stays ended
     expect(await browseNames(t)).toEqual(["B tent", "Drill", "O ladder", "U drill", "U saw"]);
   });
 
@@ -916,7 +926,7 @@ describe("admin suspension (spec 4.8)", () => {
     const { t, ids } = await setup();
     const loanId = await seedLoan(t, await seedTool(t, ids.owner), ids.other, "requested", 3, 5);
     expect(await suspend(t, "admin", ids.owner, "fraud")).toEqual({ ok: true, data: { clerkUserId: PEOPLE.owner.subject, declined: 1, cancelled: 0 } });
-    expect(await act(t, "owner").mutation(api.loans.approve, { loanId })).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
+    expect(await again(t, "owner").mutation(api.loans.approve, { loanId })).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
     expect(await rowsFor(t, "loans.approve")).toEqual([denyRow(ids.owner, "loans.approve")]);
     expect(await getLoan(t, loanId)).toMatchObject({ status: "declined", version: 2 });
     expect(await outbox(t)).toEqual([outRow(loanId, 2, "request_declined", ids.other)]);
@@ -961,7 +971,7 @@ describe("admin suspension (spec 4.8)", () => {
   // An anonymized row is no account (spec §6.8): admins can't flag, suspend, unsuspend or read it.
   type AnonCase = { fn: string; action: string; call: (t: T, userId: Id<"users">) => Promise<unknown>; suspended: boolean };
   const ANON: AnonCase[] = [
-    { fn: "setTrustedLender", action: "admin.users.setTrusted", call: (t, userId) => act(t, "admin").mutation(api.admin.setTrustedLender, { userId, trusted: true }), suspended: false },
+    { fn: "setTrustedLender", action: "admin.users.setTrusted", call: async (t, userId) => act(t, "admin").mutation(api.admin.setTrustedLender, await signed("admin", "setTrustedLender", { userId, trusted: true })), suspended: false },
     { fn: "suspendUser", action: "admin.users.suspend", call: (t, userId) => suspend(t, "admin", userId), suspended: false },
     { fn: "unsuspendUser", action: "admin.users.unsuspend", call: (t, userId) => unsuspend(t, "admin", userId), suspended: true },
     { fn: "confirmSuspended", action: "admin.users.confirmSuspended", call: (t, userId) => act(t, "admin").query(api.admin.confirmSuspended, { userId }), suspended: true },
@@ -1015,7 +1025,7 @@ describe("operator: setRole (spec 4.9)", () => {
     expect(await act(t, "admin").query(api.admin.listLoans, PAGE)).toMatchObject({ page: [] });
     expect(await t.mutation(op.setRole, { email: PEOPLE.admin.email, role: "user" })).toEqual({ userId: ids.admin });
     expect(await convexCode(act(t, "admin").query(api.admin.listLoans, PAGE))).toEqual({ code: "FORBIDDEN" });
-    expect(await act(t, "admin").mutation(api.admin.removeListing, { toolId, reason: "spam" })).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await act(t, "admin").mutation(api.admin.removeListing, await signed("admin", "removeListing", { toolId, reason: "spam" }))).toEqual({ ok: false, code: "FORBIDDEN" });
     expect(await rowsFor(t, "admin.tools.remove")).toEqual([denyRow(ids.admin, "admin.tools.remove")]);
     expect(await getTool(t, toolId)).not.toHaveProperty("removedAt");
     expect((await rowsFor(t, "operator.users.setRole")).at(-1)).toEqual(operatorRow("operator.users.setRole", ids.admin, "role admin -> user"));
@@ -1109,13 +1119,14 @@ describe("operator: suspendUser (spec 4.8)", () => {
     });
     expect(await getUser(t, ids.admin2)).toMatchObject({ role: "admin", suspendedAt: NOWISH, suspendedBy: "operator", suspensionReason: "compromised account" });
     expect(await rowsFor(t, "operator.users.suspend")).toEqual([operatorRow("operator.users.suspend", ids.admin2, "compromised account")]);
-    expect(await convexCode(act(t, "admin2").query(api.admin.listLoans, PAGE))).toEqual({ code: "ACCOUNT_SUSPENDED" });
-    expect(await act(t, "admin2").mutation(api.admin.removeListing, { toolId: await seedTool(t, ids.owner), reason: "x" })).toEqual({
+    expect(await convexCode(act(t, "admin2").query(api.admin.listLoans, PAGE))).toEqual({ code: "UNAUTHENTICATED" }); // their session ended
+    expect(await convexCode(again(t, "admin2").query(api.admin.listLoans, PAGE))).toEqual({ code: "ACCOUNT_SUSPENDED" });
+    expect(await again(t, "admin2").mutation(api.admin.removeListing, await signed("admin2", "removeListing", { toolId: await seedTool(t, ids.owner), reason: "x" }))).toEqual({
       ok: false,
       code: "ACCOUNT_SUSPENDED",
     });
     // An admin cannot lift an operator's suspension of another admin.
-    expect(await act(t, "admin").mutation(api.admin.unsuspendUser, { userId: ids.admin2 })).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await act(t, "admin").mutation(api.admin.unsuspendUser, await signed("admin", "unsuspendUser", { userId: ids.admin2 }))).toEqual({ ok: false, code: "FORBIDDEN" });
   });
 
   it("cascades like the admin path, audited as operator", async () => {
@@ -1161,7 +1172,7 @@ describe("operator: unsuspendUser (spec 4.8)", () => {
     for (const k of ["suspendedAt", "suspendedBy", "suspensionReason"]) expect(u).not.toHaveProperty(k);
     expect(u).toMatchObject({ role: "admin" });
     expect(await rowsFor(t, "operator.users.unsuspend")).toEqual([operatorRow("operator.users.unsuspend", ids.admin2)]);
-    expect((await act(t, "admin2").query(api.admin.listLoans, PAGE)).page.map((r) => r.id)).toEqual([loanId]);
+    expect((await again(t, "admin2").query(api.admin.listLoans, PAGE)).page.map((r) => r.id)).toEqual([loanId]);
     expect(await browseNames(t)).toContain("Admin saw");
     expect(await getLoan(t, loanId)).toEqual(closed.loan);
     expect(await outbox(t)).toEqual(closed.outbox);
@@ -1169,9 +1180,9 @@ describe("operator: unsuspendUser (spec 4.8)", () => {
 
   it("also lifts a suspension an admin imposed on a plain user", async () => {
     const { t, ids } = await setup();
-    await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.owner, reason: "spam" });
+    await act(t, "admin").mutation(api.admin.suspendUser, await signed("admin", "suspendUser", { userId: ids.owner, reason: "spam" }));
     expect(await t.mutation(op.unsuspendUser, { email: PEOPLE.owner.email })).toEqual({ userId: ids.owner, clerkUserId: PEOPLE.owner.subject });
-    expect(await act(t, "owner").query(api.users.me, {})).toMatchObject({ role: "user" });
+    expect(await again(t, "owner").query(api.users.me, {})).toMatchObject({ role: "user" });
   });
 
   it("a user who is not suspended is CONFLICT, and so is a double unsuspend; nothing changes", async () => {
@@ -1229,8 +1240,8 @@ describe("operator: closeLoan (spec 6.8)", () => {
   it("closes a suspended lender's loan, which the lender can't", async () => {
     const { t, ids } = await setup();
     const loanId = await seedLoan(t, await seedTool(t, ids.owner), ids.other, "approved", -1, 2);
-    await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.owner, reason: "fraud" });
-    expect(await act(t, "owner").mutation(api.loans.markReturned, { loanId })).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
+    await act(t, "admin").mutation(api.admin.suspendUser, await signed("admin", "suspendUser", { userId: ids.owner, reason: "fraud" }));
+    expect(await again(t, "owner").mutation(api.loans.markReturned, { loanId })).toEqual({ ok: false, code: "ACCOUNT_SUSPENDED" });
     expect(await t.mutation(op.closeLoan, { loanId, outcome: "returned" })).toEqual({ loanId, status: "returned" });
     expect(await getLoan(t, loanId)).toMatchObject({ status: "returned", version: 2 });
   });
@@ -1315,7 +1326,7 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
 
   it("clears suspensionReason (personal text) but keeps the suspension; the suspension's audit row keeps its reason", async () => {
     const { t, ids } = await setup();
-    await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.owner, reason: "lent a ladder to Bob Smith" });
+    await act(t, "admin").mutation(api.admin.suspendUser, await signed("admin", "suspendUser", { userId: ids.owner, reason: "lent a ladder to Bob Smith" }));
     expect(await t.mutation(op.anonymizeUser, { userId: ids.owner })).toMatchObject({ removedTools: 0 });
     const u = await getUser(t, ids.owner);
     expect(u).not.toHaveProperty("suspensionReason");
@@ -1324,8 +1335,8 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     expect(await rowsFor(t, "admin.users.suspend")).toEqual([allowRow(ids.admin, "admin.users.suspend", "users", ids.owner, "lent a ladder to Bob Smith")]);
     // Still suspended after users.ensure reactivates the row.
     await patchUser(t, ids.owner, { anonymizedBy: "retention" }); // ensure reactivates only retention-erased rows (the operator's stay erased)
-    expect(await act(t, "owner").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
-    expect(await convexCode(act(t, "owner").query(api.users.me, {}))).toEqual({ code: "ACCOUNT_SUSPENDED" });
+    expect(await again(t, "owner").mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    expect(await convexCode(again(t, "owner").query(api.users.me, {}))).toEqual({ code: "ACCOUNT_SUSPENDED" });
   });
 
   it("anonymizeUser wipes PII and shows deleted user", async () => {
@@ -1400,7 +1411,7 @@ describe("operator: anonymizeUser (spec 6.8)", () => {
     expect(await act(t, "admin2").query(api.users.me, {})).toMatchObject({ displayName: PEOPLE.admin2.name, role: "user", trustedLender: false });
     expect(await convexCode(act(t, "admin2").query(api.admin.listLoans, PAGE))).toEqual({ code: "FORBIDDEN" });
     const toolId = await seedTool(t, ids.owner);
-    expect(await act(t, "admin2").mutation(api.admin.removeListing, { toolId, reason: "spam" })).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await act(t, "admin2").mutation(api.admin.removeListing, await signed("admin2", "removeListing", { toolId, reason: "spam" }))).toEqual({ ok: false, code: "FORBIDDEN" });
     expect(await getTool(t, toolId)).not.toHaveProperty("removedAt");
   });
 
@@ -1446,7 +1457,7 @@ describe("closedAt on operator and cascade closes", () => {
   it("admin suspendUser stamps closedAt on exactly the loans its cascade closes", async () => {
     const { t, ids } = await setup();
     const m = await mixedSeed(t, ids);
-    expect(await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.owner, reason: "fraud" })).toMatchObject({ ok: true });
+    expect(await act(t, "admin").mutation(api.admin.suspendUser, await signed("admin", "suspendUser", { userId: ids.owner, reason: "fraud" }))).toMatchObject({ ok: true });
     expect(await closedAts(t, m)).toEqual(stamped(CLOSED_BY_USER_CASCADE));
   });
 
@@ -1473,5 +1484,119 @@ describe("closedAt on operator and cascade closes", () => {
     expect(await getLoan(t, loanId)).not.toHaveProperty("closedAt");
     await t.mutation(op.closeLoan, { loanId, outcome });
     expect((await getLoan(t, loanId))!.closedAt).toEqual(NOWISH);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// 7.4.2 part 2: every admin mutation needs an assertion the Next server minted (convex/lib/assertion.ts), single-use,
+// for one action, the exact args and the calling admin; and a suspension ends the target's sessions at once.
+// ---------------------------------------------------------------------------------------------------------------
+describe("the admin assertion (7.4.2)", () => {
+  type Fx = { ids: Ids; toolId: Id<"tools"> };
+  // Each admin mutation, with args valid for the admin: the target is owner (b2 for unsuspend, suspended by the admin).
+  const MUTATIONS = [
+    { fn: "removeListing", action: ACTION.removeListing, args: (fx: Fx) => ({ toolId: fx.toolId, reason: "spam" }), changed: (u: Doc<"users"> | null, tool: Doc<"tools"> | null) => tool?.removedAt !== undefined },
+    { fn: "setTrustedLender", action: ACTION.setTrustedLender, args: (fx: Fx) => ({ userId: fx.ids.owner, trusted: true }), changed: (u: Doc<"users"> | null) => u?.trustedLender === true },
+    { fn: "suspendUser", action: ACTION.suspendUser, args: (fx: Fx) => ({ userId: fx.ids.owner, reason: "spam" }), changed: (u: Doc<"users"> | null) => u?.suspendedAt !== undefined },
+    { fn: "unsuspendUser", action: ACTION.unsuspendUser, args: (fx: Fx) => ({ userId: fx.ids.b2 }), changed: (_u: Doc<"users"> | null, _t: Doc<"tools"> | null, b2?: Doc<"users"> | null) => b2?.suspendedAt === undefined },
+  ] as const;
+  async function fixture() {
+    const { t, ids } = await setup();
+    await patchUser(t, ids.b2, suspension(ids.admin));
+    const toolId = await seedTool(t, ids.owner);
+    return { t, ids, toolId };
+  }
+  const changedNow = async (t: T, fx: Fx, m: (typeof MUTATIONS)[number]) => m.changed(await getUser(t, fx.ids.owner), await getTool(t, fx.toolId), await getUser(t, fx.ids.b2));
+  const call = (t: T, fn: (typeof MUTATIONS)[number]["fn"], args: Record<string, unknown>) => act(t, "admin").mutation(anyApi.admin[fn], args) as Promise<unknown>; // untyped: some calls leave the assertion out on purpose
+
+  it.each(MUTATIONS)("$fn: an admin mutation without a valid assertion is refused FORBIDDEN and audited; with a minted one it succeeds", async (m) => {
+    const fx = await fixture();
+    const { t, ids } = fx;
+    const before = { state: await state(t), audit: await auditRows(t) };
+    const args = m.args(fx);
+    for (const bad of [{}, { assertion: "" }, { assertion: "not.an-assertion" }]) {
+      expect(await call(t, m.fn, { ...args, ...bad })).toEqual({ ok: false, code: "FORBIDDEN" });
+    }
+    expect(await state(t)).toEqual(before.state);
+    expect((await auditRows(t)).slice(before.audit.length)).toEqual(Array(3).fill({ ...denyRow(ids.admin, m.action), reason: "assertion_malformed" }));
+    // Positive control: the same call with an assertion minted for it.
+    expect(await call(t, m.fn, await signed("admin", m.fn, args))).toMatchObject({ ok: true });
+    expect(await changedNow(t, fx, m)).toBe(true);
+  });
+
+  it("a replayed assertion is refused assertion_replayed, and the action happens once", async () => {
+    const { t, ids } = await fixture();
+    const on = await signed("admin", "setTrustedLender", { userId: ids.owner, trusted: true });
+    const off = await signed("admin", "setTrustedLender", { userId: ids.owner, trusted: false });
+    expect(await act(t, "admin").mutation(api.admin.setTrustedLender, on)).toEqual({ ok: true, data: null });
+    expect(await act(t, "admin").mutation(api.admin.setTrustedLender, off)).toEqual({ ok: true, data: null });
+    expect(await act(t, "admin").mutation(api.admin.setTrustedLender, on)).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await getUser(t, ids.owner)).toMatchObject({ trustedLender: false }); // the replay changed nothing
+    expect((await rowsFor(t, ACTION.setTrustedLender)).map((r) => [r.decision, r.reason])).toEqual([
+      ["allow", "trustedLender true"],
+      ["allow", "trustedLender false"],
+      ["deny", "assertion_replayed"],
+    ]);
+    // A suspension's assertion can't be replayed either, even once the target is unsuspended again.
+    const s = await signed("admin", "suspendUser", { userId: ids.owner, reason: "spam" });
+    expect(await act(t, "admin").mutation(api.admin.suspendUser, s)).toMatchObject({ ok: true });
+    expect(await act(t, "admin").mutation(api.admin.unsuspendUser, await signed("admin", "unsuspendUser", { userId: ids.owner }))).toMatchObject({ ok: true });
+    expect(await act(t, "admin").mutation(api.admin.suspendUser, s)).toEqual({ ok: false, code: "FORBIDDEN" });
+    expect(await getUser(t, ids.owner)).not.toHaveProperty("suspendedAt");
+    expect((await rowsFor(t, ACTION.suspendUser)).at(-1)!.reason).toBe("assertion_replayed");
+  });
+
+  it("an assertion for another target, action or admin is refused mismatch", async () => {
+    const { t, ids } = await fixture();
+    const forOwner = await signed("admin", "suspendUser", { userId: ids.owner, reason: "spam" });
+    const asUnsuspend = await minted(PEOPLE.admin.subject, ACTION.unsuspendUser, { userId: ids.other, reason: "spam" });
+    const byAdmin2 = await signed("admin2", "suspendUser", { userId: ids.other, reason: "spam" });
+    const otherReason = await signed("admin", "suspendUser", { userId: ids.other, reason: "fraud" });
+    const before = await state(t);
+    for (const { assertion } of [forOwner, asUnsuspend, byAdmin2, otherReason]) {
+      expect(await act(t, "admin").mutation(api.admin.suspendUser, { userId: ids.other, reason: "spam", assertion })).toEqual({ ok: false, code: "FORBIDDEN" });
+    }
+    expect(await state(t)).toEqual(before);
+    expect((await rowsFor(t, ACTION.suspendUser)).map((r) => [r.actorId, r.reason])).toEqual(Array(4).fill([ids.admin, "assertion_mismatch"]));
+    // Control: the one minted for this call goes through.
+    expect(await act(t, "admin").mutation(api.admin.suspendUser, await signed("admin", "suspendUser", { userId: ids.other, reason: "spam" }))).toMatchObject({ ok: true });
+  });
+
+  it("suspension ends every open session of the target; a call from the target's sid is then UNAUTHENTICATED session_ended", async () => {
+    const { t, ids } = await fixture();
+    const second = { ...PEOPLE.owner, sid: "sess_owner_second" };
+    expect(await t.withIdentity(second).mutation(api.users.ensure, {})).toEqual({ ok: true, data: null });
+    const sessionsOf = (userId: Id<"users">) => t.run((ctx) => ctx.db.query("sessions").withIndex("by_user", (q) => q.eq("userId", userId)).collect());
+    const ended = await t.run(async (ctx) => ctx.db.insert("sessions", { sid: "sess_owner_old", userId: ids.owner, firstSeenAt: 1, lastActiveAt: 1, endedAt: 5 }));
+    expect((await sessionsOf(ids.owner)).filter((s) => s.endedAt === undefined)).toHaveLength(2);
+    const adminSessions = await sessionsOf(ids.admin);
+
+    expect(await act(t, "admin").mutation(api.admin.suspendUser, await signed("admin", "suspendUser", { userId: ids.owner, reason: "spam" }))).toMatchObject({ ok: true });
+    const after = await sessionsOf(ids.owner);
+    expect(after.map((s) => [s.sid, s.endedAt]).sort()).toEqual([
+      ["sess_owner", NOWISH],
+      ["sess_owner_old", 5], // already ended: keeps its endedAt
+      ["sess_owner_second", NOWISH],
+    ]);
+    expect(after.find((s) => s._id === ended)!.endedAt).toBe(5);
+    expect(await sessionsOf(ids.admin)).toEqual(adminSessions); // only the target's
+
+    const logs = captureLogs();
+    for (const who of [PEOPLE.owner, second]) {
+      expect(await convexCode(t.withIdentity(who).query(api.users.me, {}))).toEqual({ code: "UNAUTHENTICATED" });
+      expect(await t.withIdentity(who).mutation(api.tools.create, TOOL)).toEqual({ ok: false, code: "UNAUTHENTICATED" });
+    }
+    expect(logs.filter((l) => l.event === "authz.deny").map((l) => [l.subject, l.reason])).toEqual(Array(4).fill([PEOPLE.owner.subject, "session_ended"]));
+    // A new session (signing in again, where the Clerk ban doesn't stop it) still meets the suspension.
+    const fresh = t.withIdentity({ ...PEOPLE.owner, sid: "sess_owner_fresh" });
+    expect(await convexCode(fresh.query(api.users.me, {}))).toEqual({ code: "ACCOUNT_SUSPENDED" });
+  });
+
+  it("the operator's suspension ends the target's sessions too", async () => {
+    const { t, ids } = await fixture();
+    await t.mutation(op.suspendUser, { email: PEOPLE.owner.email, reason: "fraud" });
+    const open = await t.run((ctx) => ctx.db.query("sessions").withIndex("by_user", (q) => q.eq("userId", ids.owner).eq("endedAt", undefined)).collect());
+    expect(open).toEqual([]);
+    expect(await convexCode(act(t, "owner").query(api.users.me, {}))).toEqual({ code: "UNAUTHENTICATED" });
   });
 });

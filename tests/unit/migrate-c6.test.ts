@@ -212,7 +212,8 @@ describe("scripts/migrate-c6.sh", () => {
     expect(env.at(-1)).toBe("LENDLOOP_C6_LAYOUT=c6"); // written last, once every check passed
     expect(statSync(join(r.dir, ".env")).mode & 0o777).toBe(0o600);
     expect(statSync(join(r.dir, ".env.local")).mode & 0o777).toBe(0o600); // was 644
-    expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toBe("CONVEX_SELF_HOSTED_URL=http://127.0.0.1:3210\n"); // not replaced
+    // not replaced: gen-secrets.sh --add-missing only adds the admin assertion key (7.4.2) it lacked
+    expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toMatch(/^CONVEX_SELF_HOSTED_URL=http:\/\/127\.0\.0\.1:3210\nADMIN_ASSERTION_KEY=[0-9a-f]{64}\n$/);
     for (const line of env.slice(1, -1)) expect(r.stdout + r.stderr).not.toContain(line.slice(line.indexOf("=") + 1));
   });
 
@@ -308,7 +309,9 @@ describe("scripts/gen-secrets.sh (13.3.2)", () => {
     expect(statSync(join(r.dir, "secrets/compose.env")).mode & 0o777).toBe(0o600);
     expect(existsSync(join(r.dir, ".env"))).toBe(false);
     expect(statSync(join(r.dir, ".env.local")).mode & 0o777).toBe(0o600);
-    expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toBe(readFileSync(new URL(".env.local.example", REPO), "utf8"));
+    // The example, with a fresh admin assertion key (7.4.2) in place of its empty line.
+    const example = readFileSync(new URL(".env.local.example", REPO), "utf8").replace(/^ADMIN_ASSERTION_KEY=\n/m, "");
+    expect(readFileSync(join(r.dir, ".env.local"), "utf8")).toMatch(new RegExp(`^${example.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}ADMIN_ASSERTION_KEY=[0-9a-f]{64}\n$`));
     const env = r.env.trim().split("\n");
     expect(env.map((l) => l.split("=")[0])).toEqual([
       "INSTANCE_NAME", "INSTANCE_SECRET", "N8N_ENCRYPTION_KEY", "N8N_RUNNERS_AUTH_TOKEN",

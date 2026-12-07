@@ -152,7 +152,7 @@ This is matrix 6.1.1.
 - **Other tabs.** One manual probe ran (Chromium, one run, not a committed test). About 200 ms after tab A signed out, tab B fully reloaded and landed on Clerk's hosted sign-in, and B's heap was gone. B's storage being cleared is inferred: Clear-Site-Data covers the whole origin.
 - **Not tested:** the sign-out link on Clerk's MFA setup screen (`app/session-tasks/setup-mfa/page.tsx#TaskSetupMFA`). That session is pending, and Convex refuses pending tokens (see MFA enforcement).
 - **Residual (matrix 7.4.1).**
-  - Only the app's Sign out control writes to the list. A session ended anywhere else stays usable at Convex with a token captured before, until its `exp`, up to 60 s (P17): Sign out of device and the password change's sign-out of other devices on Clerk's account page (Users ending their own sessions, below), the sign-out link on Clerk's MFA setup screen (a pending session, which Convex refuses anyway), Clerk user deletion, and a ban made in Clerk only (an admin suspension's Convex flag refuses at once). Suspension is to end every open row of the user through `endSessionsOf` (`convex/lib/cascade.ts#export async function endSessionsOf`) once Layer 4 wires it in.
+  - Only the app's Sign out control writes to the list. A session ended anywhere else stays usable at Convex with a token captured before, until its `exp`, up to 60 s (P17): Sign out of device and the password change's sign-out of other devices on Clerk's account page (Users ending their own sessions, below), the sign-out link on Clerk's MFA setup screen (a pending session, which Convex refuses anyway), Clerk user deletion, and a ban made in Clerk only (an admin suspension's Convex flag refuses at once). A suspension, admin or operator, ends every open row of the user through `endSessionsOf` (`convex/lib/cascade.ts#export async function endSessionsOf`, `tests/convex/admin.test.ts#suspension ends every open session of the target`), so their captured tokens are refused at once.
   - Feeding the list from Clerk's session events would cover the rest, but Clerk cloud can't call a local Convex (spec §3). So this is tracked in the production note.
   - A sign-out whose `users.endSession` is refused (its own `endSession` limit, 60 an hour per Clerk user, spent; a spent `ensure` limit does not matter) or fails still signs out of Clerk, with the old 60 s window.
   - Retention deletes an ended row 8 days after `endedAt` (`convex/retention.ts#Ended 8 days ago`), the idle cutoff: Clerk's 7-day session lifetime plus a day, by which time Clerk has stopped honoring the session whether or not its `signOut` ran. Before that, a row is what keeps a sid Clerk never revoked refused: a sid with no row passes, and `users.ensure` re-inserts it open. Two cases where Clerk may not have: SignOut's `endSession` succeeds but Clerk's `signOut` then fails and the user leaves; and rows ended by `endSessionsOf` for an operator suspension, which skips the Clerk ban (the suspension flag still refuses that user).
@@ -163,17 +163,17 @@ This is matrix 6.1.1.
 Suspension is how an account is disabled.
 
 - **The admin page** (`/admin`) runs a server action:
-  1. It asks Convex first. Convex sets `suspendedAt`.
-  2. The flag is authoritative. The user's very next call to any function is refused (`convex/lib/authz.ts#assertNotSuspended`, `tests/convex/admin.test.ts#suspended user is refused on their very next call`).
+  1. It asks Convex first, with an assertion only the Next server can mint (below). Convex sets `suspendedAt` and ends every open session of the user (ASVS 7.4.2, `convex/lib/cascade.ts#ends its sessions at once`).
+  2. The flag is authoritative. A token the user already holds is refused `UNAUTHENTICATED` (`session_ended`), and a new sign-in, if Clerk still allowed one, gets `ACCOUNT_SUSPENDED` on its first call (`convex/lib/authz.ts#assertNotSuspended`, `tests/convex/admin.test.ts#suspended user is refused on their very next call`).
   3. Only after Convex returns ok, the action bans the user in Clerk (`app/(signed-in)/admin/actions.ts#users.banUser`). The ban stops token refresh and blocks sign-in (P17).
   4. If the Clerk call fails, the Convex change stands and the admin page offers a retry.
 - **Why both layers.** A token minted before the ban stays valid at Convex for up to 60 s (P17). The Convex flag closes that window, because every call re-reads the user's row. For a suspended user, the flag is the per-user cutoff that ASVS 7.4.1 asks for.
 - **Evidence end to end** (`tests/e2e/flows.spec.ts#suspension locks the user out`):
-  - A token taken before the ban is refused with `ACCOUNT_SUSPENDED` while it is still within its `exp`.
+  - A token taken before the ban is refused with `UNAUTHENTICATED` (its session ended) while it is still within its `exp`.
   - Clerk reports the user banned, and a fresh sign-in fails with `user_banned`.
   - After unsuspending, sign-in works again.
-- **The operator path** (`internal/admin:suspendUser`) sets the flag only. The Clerk ban is a manual dashboard step (`README.md#ban the user in the Clerk dashboard`).
-- **Known: a direct call skips the ban.** An admin can call `admin.suspendUser` directly and skip the Clerk ban. The flag still locks the user out of LendLoop, but their Clerk session lives on. Step-up closes this in Layer 4 (`tasks/todo.md#and skip the Clerk ban; step-up closes this`).
+- **The operator path** (`internal/admin:suspendUser`) sets the flag and ends the sessions, as the admin path does (`tests/convex/admin.test.ts#the operator's suspension ends the target's sessions too`). The Clerk ban is a manual dashboard step (`README.md#ban the user in the Clerk dashboard`).
+- **A direct call is refused** (Layer 4, Task 8). Every admin mutation needs an assertion that only the admin page's server actions mint on the Next server: HMAC-signed with `ADMIN_ASSERTION_KEY`, for that admin, that action and exactly those args, valid 60 s and spent once (`convex/lib/assertion.ts`, `docs/security/crypto-inventory.md#Admin assertion, Next server → Convex`). An admin's own session token can't call `admin.suspendUser` from the browser (`tests/e2e/flows.spec.ts#an admin calling admin.suspendUser straight from the browser is refused`), so an admin suspension always goes through the action that bans in Clerk. It is not a step-up: it proves where the call came from, not a fresh authentication.
 
 ### Admin termination (ASVS 7.4.5)
 
@@ -189,9 +189,7 @@ Suspension is how an account is disabled.
   - A token minted before the deletion is still accepted at Convex until its `exp`, up to 60 s, as after sign-out.
   - The erasure's next step, `internal/admin:anonymizeUser`, makes every function that needs a `users` row refuse that token: it then gets `NOT_PROVISIONED`.
   - It does not close the window. Until the token's `exp`, the same token can still call `users.ensure`, which checks only the identity and `sts`. For a row the operator anonymized it now refuses (`convex/users.ts#An operator's erasure`), so the erasure race (carry 38, `docs/security/data-classification.md#An erasure race`) is closed; the token itself still works until `exp` for anything that needs no users row.
-- Matrix 7.4.2 stays a gap for both halves:
-  - deletion: the token window and the erasure race above;
-  - disabling: a direct `admin.suspendUser` call skips the Clerk ban (Suspension, above).
+- Matrix 7.4.2 stays a gap for deletion only: a token minted before the Clerk deletion works until its `exp`, up to 60 s, until `anonymizeUser` runs. Disabling is covered: a suspension ends the user's sessions in Convex at once, and an admin's always bans in Clerk (Suspension, above).
 
 ### Users ending their own sessions
 

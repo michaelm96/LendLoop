@@ -164,7 +164,7 @@ test("a visit to /signed-out while signed in does not sign the user out", async 
 });
 
 test("the suspended panel's Sign out also clears site data", async ({ browser }) => {
-  test.setTimeout(120_000); // may wait for a fresh TOTP window, then runs the operator CLI twice
+  test.setTimeout(180_000); // two sign-ins may each wait for a fresh TOTP window, then the operator CLI runs twice
   const { email } = runUser("signout");
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -172,16 +172,24 @@ test("the suspended panel's Sign out also clears site data", async ({ browser })
   await page.goto("/tools");
   await expect(page.getByRole("navigation", { name: "Main" })).toBeVisible();
 
-  const loads = signedOutLoads(page);
   operator("internal/admin:suspendUser", { email, reason: "E2E sign-out" });
   try {
-    const alert = page.getByRole("main").getByRole("alert"); // not Next's route announcer, also an alert
+    // The suspension ended this session in Convex (7.4.2): the open page is refused at once and asks to sign in again.
+    await expect(page.getByRole("main").getByRole("alert")).toContainText("Please sign in again.");
+    // Signing in again (the operator's suspension leaves Clerk alone) meets the suspension: the suspended panel.
+    const again = await (await browser.newContext()).newPage();
+    expect(await signIn(again, "signout")).toEqual({ ok: true, sessionStatus: "active", task: null });
+    await again.goto("/tools");
+    const loads = signedOutLoads(again);
+    const alert = again.getByRole("main").getByRole("alert"); // not Next's route announcer, also an alert
     await expect(alert).toContainText("Your account is suspended.");
     await alert.getByRole("button", { name: "Sign out" }).click();
-    await expectSignedOutThrough(page, loads);
-    expect(await flushedCspViolations(page)).toEqual([]);
+    await expectSignedOutThrough(again, loads);
+    expect(await flushedCspViolations(again)).toEqual([]);
+    await again.context().close();
   } finally {
     operator("internal/admin:unsuspendUser", { email });
   }
+  expect(await flushedCspViolations(page)).toEqual([]);
   await context.close();
 });

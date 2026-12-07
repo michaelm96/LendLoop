@@ -1,5 +1,5 @@
 "use client";
-import { useMutation, usePaginatedQuery, useQuery } from "convex/react";
+import { usePaginatedQuery, useQuery } from "convex/react";
 import { useId, useState, type FormEvent } from "react";
 import Paged, { PAGE_SIZE } from "../../../components/Paged";
 import { ResultMessage, useSubmit } from "../../../components/ResultMessage";
@@ -10,7 +10,8 @@ import { countLabel } from "../../../lib/activity";
 import { errorMessage } from "../../../lib/errorMessages";
 import { CATEGORY_LABEL, PHASE_LABEL, STATUS_LABEL } from "../../../lib/labels";
 import { btn, field } from "../../../lib/ui";
-import { retryClerkBanAction, suspendUserAction, unsuspendUserAction, type AdminActionResult } from "./actions";
+// Every admin mutation goes through a server action, which adds the assertion Convex requires (7.4.2): never useMutation.
+import { removeListingAction, retryClerkBanAction, setTrustedLenderAction, suspendUserAction, unsuspendUserAction, type AdminActionResult } from "./actions";
 
 const BAN_FAILED = "User is locked out of LendLoop, but the sign-in ban failed —";
 const UNBAN_FAILED = "User is unsuspended in LendLoop, but the sign-in ban could not be lifted. Lift it in the Clerk dashboard.";
@@ -125,7 +126,6 @@ function LoansSection() {
 }
 
 function UserRow({ u }: { u: AdminUserDto }) {
-  const setTrusted = useMutation(api.admin.setTrustedLender);
   const { pending, outcome, submit } = useSubmit();
   const [reason, setReason] = useState("");
   const [banFailed, setBanFailed] = useState(false);
@@ -160,8 +160,8 @@ function UserRow({ u }: { u: AdminUserDto }) {
           onChange={async (e) => {
             const trusted = e.target.checked;
             setOptimistic(trusted);
-            await submit(() => setTrusted({ userId: u.id, trusted }), trusted ? "Marked as Trusted Lender." : "Trusted Lender removed.");
-            setOptimistic(null); // the query has the server's value by now; a failure snaps back
+            await submit(() => setTrustedLenderAction(u.id, trusted), trusted ? "Marked as Trusted Lender." : "Trusted Lender removed.");
+            setOptimistic(null); // the query has the server's value by now, or within moments (the action wrote over HTTP); a failure snaps back
           }}
         />
         <label htmlFor={`${id}-trusted`} className="sr-only">
@@ -269,7 +269,6 @@ function ListingRow({ tool, pending, onRemove }: { tool: ToolCardDto; pending: b
 
 // Lists what browse shows. A suspended owner's listings are hidden there too (spec §4.8).
 function ListingsSection() {
-  const removeListing = useMutation(api.admin.removeListing);
   const { results, status, loadMore } = usePaginatedQuery(api.tools.browse, {}, { initialNumItems: PAGE_SIZE });
   // Page level: a removed listing's row unmounts, so its own live region couldn't announce the result.
   const { pending, outcome, submit } = useSubmit();
@@ -292,7 +291,7 @@ function ListingsSection() {
           </thead>
           <tbody>
             {results.map((t) => (
-              <ListingRow key={t.id} tool={t} pending={pending} onRemove={(reason) => submit(() => removeListing({ toolId: t.id, reason }), `Removed ${t.name}.`)} />
+              <ListingRow key={t.id} tool={t} pending={pending} onRemove={(reason) => submit(() => removeListingAction(t.id, reason), `Removed ${t.name}.`)} />
             ))}
           </tbody>
         </table>
