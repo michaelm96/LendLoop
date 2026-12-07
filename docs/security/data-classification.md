@@ -132,18 +132,16 @@ Spec §6.7. Each is the minimum the email needs. Two Convex ids reach n8n:
 Matrix 14.3.1 is a gap. The mechanism is in `docs/security/sessions.md#Other tabs.` and the sign-out section around it.
 
 **Covered**
-- Sign-out through the app's Sign out control, in the top bar and in the suspended panel, lands on `/signed-out` (`components/SignOut.tsx#redirectUrl: "/signed-out"`); the user menu's own sign-out item is hidden. Clerk's other sign-outs use `app/layout.tsx#afterSignOutUrl="/signed-out"`.
+- Every sign-out lands on `/signed-out`: the app's Sign out control, in the top bar and in the suspended panel (`components/SignOut.tsx#redirectUrl: "/signed-out"`; the user menu's own sign-out item is hidden), and Clerk's other sign-outs, the MFA setup screen's link among them (`app/layout.tsx#afterSignOutUrl="/signed-out"`).
+- Every other end of a session in an open tab lands there too: `components/SessionEndWatcher.tsx` sends the tab to `/signed-out` when Clerk's state goes from signed in to signed out, so a sign-out in another tab, a ban or a revocation found at the next token refresh, or an expiry.
 - That response sends `Clear-Site-Data: "cache", "storage"` (`app/signed-out/route.ts#Clear-Site-Data`), without `"cookies"` by decision D5, and forces a full page load. The load drops the JS heap and with it the Convex client's cached query results.
-- **The top-bar path is proven to clear.** E2E shows the heap marker, a localStorage entry and a Cache Storage entry gone after that sign-out (`tests/e2e/signout.spec.ts#signing out from the Sign out control clears site data and the page can't come back`).
-- **The suspended-panel path is shown to reach the same response:** the header, exactly one full load of `/signed-out`, and Clerk signed out (`tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data`). That test sets and checks no markers, so its clearing is inferred from the header.
-- Clerk's own localStorage entries are in the same origin, so the same directive clears them.
+- **Proven in Chromium, Firefox and WebKit** (E2E, 2026-12-07), each with markers set first: the top-bar Sign out (localStorage, sessionStorage, Cache Storage and heap markers gone), another tab's sign-out, a ban and the MFA setup link (each: the tab's own `/signed-out` load, both storages empty there, heap marker gone), and the suspended panel (the headers and exactly one load). `tests/e2e/signout.spec.ts#signing out in one tab sends the other tab to /signed-out with storage cleared`, `tests/e2e/signout.spec.ts#a ban sends the signed-in tab to /signed-out within one token refresh`, `tests/e2e/signout.spec.ts#the MFA-setup page's sign-out link lands on /signed-out with storage cleared`.
+- Clerk's own localStorage entries are in the same origin, so the same directive clears them. Clerk writes a few back on the next signed-out page (its environment and bot-protection entries; 14.3.3).
 
 **Not covered, or caveats.** Each is tracked in Layer 4: a change or a test in this repo could close it.
-- **A session that ends any other way** (expiry, a ban, a revocation from another device, or the server unreachable at sign-out): Clerk ends the session, but nothing clears client storage. Layer 4: a client-side clear on Clerk's session-end event.
-- **The sign-out link on Clerk's MFA setup screen** (`app/session-tasks/setup-mfa/page.tsx#TaskSetupMFA`) is untested. That session is pending, and Convex refuses pending tokens. Layer 4: an E2E test.
-- **Other open tabs.** One manual Chromium probe saw a second tab fully reload to Clerk's sign-in about 200 ms after the first signed out, with its heap gone. That its storage was cleared is inferred from Clear-Site-Data's origin-wide scope. It ran once and is not a committed test. Layer 4: a two-tab E2E test.
+- **Expiry** goes through the same watcher, but no test waits out Clerk's session lifetime.
+- **A session that ends while no tab is open, or while the server is unreachable**: nothing runs, or `/signed-out` doesn't load, so client storage stays until the next visit's sign-out.
 - **The `"cache"` directive's effect** was not measurable: Playwright disables the HTTP cache while routes are registered and runs Chromium without bfcache. Layer 4: a test without route interception.
-- **Chromium only.** All of this evidence comes from Chromium. Layer 4: run the sign-out tests in Firefox and WebKit.
 - **A cross-site link to `/signed-out`** clears LendLoop's storage and cache in the visitor's browser, but it cannot sign anyone out (`tests/e2e/signout.spec.ts#a visit to /signed-out while signed in does not sign the user out`). The cost is a nuisance: the next page load re-fetches what was cleared. Layer 4: send Clear-Site-Data only for a same-origin navigation (`Sec-Fetch-Site`).
 
 ## Observed on the running stack (2026-12-03)

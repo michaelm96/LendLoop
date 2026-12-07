@@ -2289,11 +2289,16 @@ export const MATRIX: Record<string, Row> = {
     status: "gap",
     cause: "app",
     reason:
-      "Sign out (top bar, suspended panel) reaches /signed-out: Clear-Site-Data \"cache\", \"storage\" and a full load (storage, heap cleared in Chromium E2E, top bar). Not covered: expiry, ban, no server; MFA-setup link; other tabs; cache effect; other browsers; cross-site visits clear storage only; Layer 4.",
+      "Every session end in an open tab (Sign out, another tab, a ban, the MFA-setup link) reaches /signed-out: Clear-Site-Data \"cache\", \"storage\" and a full load; storage and heap cleared in Chromium, Firefox and WebKit E2E. Not covered: expiry, no tab or server; cache effect; cross-site visits; Layer 4.",
     evidence: [
       "app/signed-out/route.ts#Clear-Site-Data",
+      "components/SessionEndWatcher.tsx#window.location.replace(\"/signed-out\")",
       "tests/e2e/signout.spec.ts#signing out from the Sign out control clears site data and the page can't come back",
+      "tests/e2e/signout.spec.ts#signing out in one tab sends the other tab to /signed-out with storage cleared",
+      "tests/e2e/signout.spec.ts#a ban sends the signed-in tab to /signed-out within one token refresh",
+      "tests/e2e/signout.spec.ts#the MFA-setup page's sign-out link lands on /signed-out with storage cleared",
       "tests/e2e/signout.spec.ts#the suspended panel's Sign out also clears site data",
+      "playwright.config.ts#testMatch: /signout\\.spec\\.ts/",
       `${DC}#Client storage after a session ends (14.3.1)`,
     ],
   },

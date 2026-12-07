@@ -19,6 +19,12 @@ export default defineConfig({
   retries: 0,
   // No trace here: a trace keeps typed values (passwords, TOTP codes) and session cookies. One spec opts in.
   use: { baseURL: imageUrl ?? "http://localhost:3000" },
+  // Firefox and WebKit run the sign-out spec only (D11): client storage after a session ends (14.3.1).
+  projects: [
+    { name: "chromium" },
+    { name: "firefox", use: { browserName: "firefox" }, testMatch: /signout\.spec\.ts/ },
+    { name: "webkit", use: { browserName: "webkit" }, testMatch: /signout\.spec\.ts/ },
+  ],
   webServer: imageUrl ? undefined : {
     command: "npm run build && npm run start",
     url: "http://localhost:3000",
